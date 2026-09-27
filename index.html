@@ -24,8 +24,8 @@
             <button class="btn tool-btn" id="btn-load-audio"><i class="fas fa-file-audio"></i> <span>Load Audio</span></button>
             <input type="file" id="input-audio" accept="audio/*,video/*,.mp3,.wav,.ogg,.m4a,.mp4,.webm,.aif,.aiff" aria-label="Load Audio File" hidden>
             <button class="btn tool-btn" id="btn-load-lyrics"><i class="fas fa-file-alt"></i> <span>Load Lyrics</span></button>
-            <input type="file" id="input-lyrics" accept=".lrc,.srt,.vtt,.txt,.json,.xml,.ttml,.lyricsfile,.yaml,.yml,.srv1,.srv2,.srv3" aria-label="Load Lyrics File" hidden>
-            <input type="file" id="input-smart-merge" accept=".lrc,.srt,.vtt,.txt,.json,.xml,.ttml,.lyricsfile,.yaml,.yml,.srv1,.srv2,.srv3" aria-label="Load Smart Merge Reference File" hidden>
+            <input type="file" id="input-lyrics" accept=".lrc,.srt,.vtt,.txt,.json,.xml,.ttml,.lyricsfile,.yaml,.yml,.srv1,.srv2,.srv3,.applejson" aria-label="Load Lyrics File" hidden>
+            <input type="file" id="input-smart-merge" accept=".lrc,.srt,.vtt,.txt,.json,.xml,.ttml,.lyricsfile,.yaml,.yml,.srv1,.srv2,.srv3,.applejson" aria-label="Load Smart Merge Reference File" hidden>
 
             <!-- Undo / Redo -->
             <button class="icon-btn" id="btn-undo" title="Undo (Ctrl+Z)"><i class="fas fa-undo"></i></button>
@@ -134,6 +134,7 @@
                     <div class="dropdown-item" data-format="vtt_karaoke"><i class="fas fa-microphone-alt"></i> VTT (Words)</div>
                     <div class="dropdown-item" data-format="ttml_karaoke"><i class="fas fa-microphone-alt"></i> TTML (Words)</div>
                     <div class="dropdown-item" data-format="apple_ttml_karaoke"><i class="fab fa-apple"></i> Apple TTML (Words)</div>
+                    <div class="dropdown-item" data-format="applejson"><i class="fab fa-apple"></i> Apple JSON</div>
                     <div class="dropdown-item" data-format="lyricsfile_yaml"><i class="fas fa-file-code"></i> LyricsFile YAML</div>
                     <div class="dropdown-item" data-format="srv3_karaoke"><i class="fas fa-microphone-alt"></i> YouTube SRV (Words)</div>
                     <div class="dropdown-item" data-format="audacity_karaoke"><i class="fas fa-microphone-alt"></i> Audacity Labels (Words)</div>

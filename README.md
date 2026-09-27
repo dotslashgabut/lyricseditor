@@ -73,6 +73,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 ## 📥 Supported Formats
 
 ### Import
+- Apple JSON (.applejson, .applejson.json, or .json with Apple JSON schema)
 - LRC (Standard & Enhanced with Vocal Agent Tags `v1:`, `v2:`, `v3:`, `ch:`, `bg:`, Background Vocals & Song Parts)
 - SRT (SubRip)
 - VTT (WebVTT)
@@ -86,7 +87,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 
 ### Export
 - **Subtitles**: LRC, SRT, VTT, TTML, Apple TTML (iTunes), Audacity Labels
-- **Karaoke (Word-Level)**: Enhanced LRC, Enhanced LRC (Testing), VTT (Words), TTML (Words), Apple TTML (Words), LRCLIB / LyricsFile (`.lyricsfile.yaml`), YouTube SRV3 (Words), Audacity Labels (Words)
+- **Karaoke (Word-Level)**: Apple JSON (`.applejson.json`), Enhanced LRC, Enhanced LRC (Testing), VTT (Words), TTML (Words), Apple TTML (Words), LRCLIB / LyricsFile (`.lyricsfile.yaml`), YouTube SRV3 (Words), Audacity Labels (Words)
 - **Other**: YouTube SRV1/SRV2/SRV3, JSON (Bidirectional with Confidence), YouTube JSON3, Audacity Labels, LRCLIB (`.lyricsfile`), YAML (`.yaml`), Plain Text (with Song Parts), Plain Text (without Song Parts)
 
 ## 🎵 Audio Precision & Sync
@@ -157,6 +158,16 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | **Esc** | Close Modals / Clear Search focus |
 
 ## 🌟 What's New
+
+### v0.1.4
+
+- **Apple JSON (`.applejson.json`) Import & Export**:
+  - Full bidirectional support for Apple JSON syllable- and line-level lyric format (`.applejson`, `.applejson.json`, or `.json` with Apple JSON schema).
+  - Preserves comprehensive song metadata: `songwriters`, `language`, `leadingSilence`, `lyricOffset`, `audioRole`, `duration`, `agents`, `translations`, and `transliterations`.
+  - Syllable continuation (`part: true/false`) preserved for seamless word connection across all formats.
+  - Multi-channel background vocal support (`background: true`, `backgroundText`) with clean parenthetical display formatting.
+  - Generates bundled secondary formats inside the exported document: `lrc`, `elrc`, `elrcMultiPerson`, `plain`, and standard-compliant `ttmlContent`.
+  - Dedicated **Apple JSON** export option added under Karaoke (Word-Level) in the export menu, defaulting to `${filename}.applejson.json`.
 
 ### v0.1.3
 
