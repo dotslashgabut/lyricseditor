@@ -19,6 +19,10 @@
     agents: [{id:"v1", type:"person", name:"Lead"}],
     songwriters: [],
     appleSongwriters: [],
+    lyricOffset: 0,
+    audioRole: "spatial",
+    translations: [],
+    transliterations: [],
     enableBackgroundExport: true
   };
 
@@ -201,7 +205,7 @@
     try {
       const content = await file.text();
       const ext = file.name.split('.').pop().toLowerCase();
-      const fmt = {lrc:'lrc', ttml:'ttml', xml:'ttml', json:'json', lyricsfile:'lyricsfile', yaml:'lyricsfile', yml:'lyricsfile'}[ext] || (typeof detectFormat === 'function' ? detectFormat(file.name, content) : 'lrc');
+      const fmt = {lrc:'lrc', ttml:'ttml', xml:'ttml', json:'json', applejson:'applejson', lyricsfile:'lyricsfile', yaml:'lyricsfile', yml:'lyricsfile'}[ext] || (typeof detectFormat === 'function' ? detectFormat(file.name, content) : 'lrc');
       if (window.parseMetadata) {
         return window.parseMetadata(content, fmt);
       }

@@ -2,6 +2,7 @@
 
 function detectFormat(filename, content) {
   const t = content.trim();
+  if (t.startsWith('{') && isAppleJSONContent(t)) return 'applejson';
   if (t.startsWith('WEBVTT')) return 'vtt';
   if (t.includes('<tt') && t.includes('xmlns="http://www.w3.org/ns/ttml"')) return 'ttml';
   if (t.includes('<transcript')) return 'srv1';
@@ -10,7 +11,11 @@ function detectFormat(filename, content) {
   if ((t.includes('version:') || t.includes('lyricsfile')) && t.includes('lines:')) return 'lyricsfile';
   if (filename.endsWith('.srt')) return 'srt';
   if (filename.endsWith('.vtt')) return 'vtt';
-  if (filename.endsWith('.json')) return 'json';
+  if (filename.endsWith('.applejson') || filename.endsWith('.applejson.json')) return 'applejson';
+  if (filename.endsWith('.json')) {
+    if (isAppleJSONContent(t)) return 'applejson';
+    return 'json';
+  }
   if (filename.endsWith('.ttml')) return 'ttml';
   if (filename.endsWith('.lyricsfile') || filename.endsWith('.lyricsfile.yaml') || filename.endsWith('.lyricsfile.yml') || ((filename.endsWith('.yaml') || filename.endsWith('.yml')) && t.includes('lines:'))) return 'lyricsfile';
   if (filename.endsWith('.srv1')) return 'srv1';
@@ -28,6 +33,7 @@ function detectFormat(filename, content) {
   if (/^\[\d{2}:\d{2}\.\d{2}\]/.test(t)) return 'lrc';
   if (t.includes('\t') && /^\d+\.\d+/.test(t)) return 'audacity';
   if (t.includes('lines:') && (t.includes('start_ms') || t.includes('words:'))) return 'lyricsfile';
+  if (t.startsWith('{') && isAppleJSONContent(t)) return 'applejson';
   return 'srt';
 }
 
@@ -476,6 +482,9 @@ function parseTXT(content) {
 
 function parseJSON_(content) {
   try {
+    if (isAppleJSONContent(content)) {
+      return parseAppleJSON(content);
+    }
     const p = JSON.parse(content);
     if (p.events) {
       return p.events.filter(e => e.segs || e.utf8).map((e, i) => {
@@ -744,8 +753,52 @@ function parseMetadata(content, format) {
       const m = extractTTMLMetadata(content);
       Object.assign(metadata, m);
     } catch(e) {}
+  } else if (format === 'applejson') {
+    try {
+      const p = typeof content === 'string' ? JSON.parse(content) : content;
+      if (p) {
+        if (p.metadata) {
+          Object.assign(metadata, p.metadata);
+          if (p.metadata.duration) {
+            metadata.durationMs = p.metadata.duration;
+          }
+          if (p.metadata.songwriters) {
+            metadata.songwriters = Array.isArray(p.metadata.songwriters) ? p.metadata.songwriters : [p.metadata.songwriters];
+            metadata.appleSongwriters = [...metadata.songwriters];
+          }
+          if (p.metadata.lyricOffset !== undefined) {
+            metadata.lyricOffset = p.metadata.lyricOffset;
+            metadata.offset = Math.round(p.metadata.lyricOffset * 1000);
+          }
+          if (p.metadata.leadingSilence !== undefined) {
+            metadata.leadingSilence = p.metadata.leadingSilence;
+          }
+          if (p.metadata.audioRole) {
+            metadata.audioRole = p.metadata.audioRole;
+          }
+          if (p.metadata.agents) {
+            metadata.agents = p.metadata.agents;
+          }
+        }
+        if (p.type) {
+          metadata.itunesTiming = p.type === 'Line' ? 'Line' : 'Word';
+          metadata.appleTiming = metadata.itunesTiming;
+        }
+        if (p.ttmlContent && (!metadata.title || !metadata.artist)) {
+          try {
+            const ttmlMeta = extractTTMLMetadata(p.ttmlContent);
+            if (ttmlMeta.title && !metadata.title) metadata.title = ttmlMeta.title;
+            if (ttmlMeta.artist && !metadata.artist) metadata.artist = ttmlMeta.artist;
+            if (ttmlMeta.album && !metadata.album) metadata.album = ttmlMeta.album;
+          } catch(e) {}
+        }
+      }
+    } catch(e) {}
   } else if (format === 'json') {
     try {
+      if (isAppleJSONContent(content)) {
+        return parseMetadata(content, 'applejson');
+      }
       const p = JSON.parse(content);
       if (p && p.metadata) {
         Object.assign(metadata, p.metadata);
@@ -757,6 +810,7 @@ function parseMetadata(content, format) {
   }
   return metadata;
 }
+if (typeof window !== 'undefined') window.parseMetadata = parseMetadata;
 
 
 function decodeHTMLEntities(text) {
@@ -855,6 +909,7 @@ function parseContent(content, format) {
     case 'srt': cues = parseSRT(content); break;
     case 'vtt': cues = parseVTT(content); break;
     case 'json': cues = parseJSON_(content); break;
+    case 'applejson': cues = parseAppleJSON(content); break;
     case 'lyricsfile': cues = parseLyricsFile(content); break;
     case 'ttml': cues = parseTTML(content); break;
     case 'srv1': cues = parseSRV1(content); break;
@@ -917,7 +972,7 @@ function parseTTML(content) {
     let parent = p.parentElement;
     while (parent) {
       if ((parent.localName || parent.tagName || '').toLowerCase() === 'div') {
-        const sp = parent.getAttribute('itunes:song-part') || parent.getAttributeNS('http://music.apple.com/lyric-ttml-internal', 'song-part') || parent.getAttribute('song-part');
+        const sp = parent.getAttribute('itunes:songPart') || parent.getAttributeNS('http://music.apple.com/lyric-ttml-internal', 'songPart') || parent.getAttribute('itunes:song-part') || parent.getAttributeNS('http://music.apple.com/lyric-ttml-internal', 'song-part') || parent.getAttribute('songPart') || parent.getAttribute('song-part');
         if (sp) {
           songPart = sp;
           break;
@@ -1056,6 +1111,8 @@ function parseTTML(content) {
       if (pIsBg && text && !text.startsWith('(')) text = ensureParentheses(text);
     }
 
+    const pKey = p.getAttribute('itunes:key') || p.getAttributeNS('http://music.apple.com/lyric-ttml-internal', 'key') || p.getAttribute('key');
+
     cues.push({
       id: i + 1,
       startMs,
@@ -1065,7 +1122,8 @@ function parseTTML(content) {
       role: pRole || null,
       agent: pAgent || null,
       isBackground: pIsBg,
-      songPart: songPart || null
+      songPart: songPart || null,
+      key: pKey || null
     });
   }
   try {
@@ -2015,6 +2073,7 @@ function exportAs(cues, format, durationMs, options = {}) {
     case 'ttml_karaoke': return stringifyTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'apple_ttml': return stringifyAppleTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'apple_ttml_karaoke': return stringifyAppleTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
+    case 'applejson': return stringifyAppleJSON(exportCues, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'ttml_apple': return stringifyAppleTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'ttml_apple_karaoke': return stringifyAppleTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'srv1': return stringifySRV1(exportCues);
@@ -2143,4 +2202,434 @@ function downloadFile(content, filename) {
   const b = new Blob([content], {type:'text/plain'}), u = URL.createObjectURL(b);
   const a = document.createElement('a'); a.href = u; a.download = filename; a.click();
   URL.revokeObjectURL(u);
+}
+
+function isAppleJSONContent(str) {
+  if (!str) return false;
+  try {
+    const p = typeof str === 'string' ? JSON.parse(str) : str;
+    if (p && typeof p === 'object' && !Array.isArray(p)) {
+      if (p.type === 'Syllable' || p.type === 'Line') return true;
+      if (p.ttmlContent && typeof p.ttmlContent === 'string' && p.ttmlContent.includes('<tt')) return true;
+      if (Array.isArray(p.content)) {
+        if (p.content.length === 0) return !!(p.metadata && (p.metadata.songwriters || p.metadata.audioRole));
+        const first = p.content[0];
+        if (first && first.timestamp !== undefined && (first.structure !== undefined || first.sectionBegin !== undefined || first.backgroundText !== undefined || first.oppositeTurn !== undefined || first.key !== undefined)) {
+          return true;
+        }
+        if (first && Array.isArray(first.text) && first.text.length > 0 && first.text[0].timestamp !== undefined) {
+          return true;
+        }
+      }
+    }
+  } catch(e) {}
+  return false;
+}
+
+function msToAppleTTMLTime(ms) {
+  ms = Math.max(0, Math.round(ms));
+  if (ms < 60000) {
+    return (ms / 1000).toFixed(3);
+  }
+  const m = Math.floor(ms / 60000);
+  const s = ((ms % 60000) / 1000).toFixed(3).padStart(6, '0');
+  if (m < 60) {
+    return `${m}:${s}`;
+  }
+  const h = Math.floor(m / 60);
+  const remM = String(m % 60).padStart(2, '0');
+  return `${h}:${remM}:${s}`;
+}
+
+function parseAppleJSON(content) {
+  let data;
+  try {
+    data = typeof content === 'string' ? JSON.parse(content) : content;
+  } catch(e) {
+    return [];
+  }
+  if (!data) return [];
+
+  // Fallback to embedded ttmlContent or elrc/lrc if content array is missing or empty
+  if (!Array.isArray(data.content) || data.content.length === 0) {
+    if (data.ttmlContent) return parseTTML(data.ttmlContent);
+    if (data.elrc) return parseLRC(data.elrc);
+    if (data.lrc) return parseLRC(data.lrc);
+  }
+
+  const cues = [];
+  const linesList = Array.isArray(data.content) ? data.content : [];
+  let wid = 1;
+
+  linesList.forEach((item, index) => {
+    const startMs = Math.round(item.timestamp !== undefined ? item.timestamp : 0);
+    const endMs = Math.round(item.endtime !== undefined ? item.endtime : (item.timestamp !== undefined && item.duration !== undefined ? item.timestamp + item.duration : startMs + 2000));
+    const songPart = item.structure || null;
+    const agent = item.agent || 'v1';
+    const oppositeTurn = !!item.oppositeTurn;
+
+    const words = [];
+    const hasMainText = Array.isArray(item.text) && item.text.length > 0;
+    const hasBgText = Array.isArray(item.backgroundText) && item.backgroundText.length > 0;
+    const isBgLine = !!item.background && !hasMainText;
+    const forceBgMain = !!item.background && hasMainText && !hasBgText;
+
+    if (hasMainText) {
+      item.text.forEach(w => {
+        const wStart = Math.round(w.timestamp !== undefined ? w.timestamp : startMs);
+        const wEnd = Math.round(w.endtime !== undefined ? w.endtime : (w.duration !== undefined ? wStart + w.duration : endMs));
+        words.push({
+          id: wid++,
+          text: (w.text || "").trim(),
+          startMs: wStart,
+          endMs: wEnd,
+          isBackground: forceBgMain,
+          role: forceBgMain ? 'x-bg' : null,
+          agent: agent,
+          part: !!w.part
+        });
+      });
+    }
+
+    if (hasBgText) {
+      item.backgroundText.forEach(w => {
+        const wStart = Math.round(w.timestamp !== undefined ? w.timestamp : startMs);
+        const wEnd = Math.round(w.endtime !== undefined ? w.endtime : (w.duration !== undefined ? wStart + w.duration : endMs));
+        words.push({
+          id: wid++,
+          text: (w.text || "").trim(),
+          startMs: wStart,
+          endMs: wEnd,
+          isBackground: true,
+          role: 'x-bg',
+          agent: agent,
+          part: !!w.part
+        });
+      });
+    }
+
+    let text = '';
+    if (words.length > 0) {
+      const mainWords = words.filter(w => !w.isBackground);
+      const bgWords = words.filter(w => w.isBackground);
+
+      function wordsToText(wList) {
+        let str = '';
+        for (let i = 0; i < wList.length; i++) {
+          str += wList[i].text;
+          if (!wList[i].part && i < wList.length - 1) {
+            str += ' ';
+          }
+        }
+        return str.trim();
+      }
+
+      const mainText = wordsToText(mainWords);
+      const bgText = wordsToText(bgWords);
+
+      if (mainText && bgText) {
+        text = `${mainText} (${bgText.replace(/^\(/, '').replace(/\)$/, '')})`;
+      } else if (bgText) {
+        text = ensureParentheses(bgText);
+      } else {
+        text = mainText;
+      }
+    } else if (typeof item.text === 'string') {
+      text = item.text.trim();
+      if (isBgLine) text = ensureParentheses(text);
+    }
+
+    cues.push({
+      id: index + 1,
+      startMs,
+      endMs,
+      text,
+      words: words.length > 0 ? words : null,
+      isBackground: isBgLine || forceBgMain,
+      role: (isBgLine || forceBgMain) ? 'x-bg' : null,
+      agent: agent,
+      songPart: songPart,
+      oppositeTurn: oppositeTurn,
+      key: item.key || `L${index + 1}`
+    });
+  });
+
+  return cues;
+}
+
+function stringifyAppleJSON(cues, durationMs, options = {}) {
+  const metadata = options.metadata || {};
+  let songwriters = metadata.songwriters || metadata.appleSongwriters || [];
+  if (typeof songwriters === 'string') {
+    songwriters = songwriters.split('\n').map(s=>s.trim()).filter(Boolean);
+  }
+  
+  let agents = (metadata.agents && metadata.agents.length) ? metadata.agents.map(a => ({
+    id: a.id || 'v1',
+    type: a.type || 'person'
+  })) : [{ id: 'v1', type: 'person' }];
+
+  const totalDur = Math.round(durationMs || (cues.length ? cues[cues.length - 1].endMs : 0));
+  const hasWords = cues.some(c => c.words && c.words.length > 0);
+
+  const metaObj = {
+    songwriters: songwriters,
+    language: metadata.language || metadata.xmlLang || "en",
+    leadingSilence: typeof metadata.leadingSilence === 'number' ? metadata.leadingSilence : (parseFloat(metadata.leadingSilence) || 0),
+    lyricOffset: metadata.lyricOffset !== undefined ? metadata.lyricOffset : (metadata.offset ? metadata.offset / 1000 : 0),
+    audioRole: metadata.audioRole || "spatial",
+    duration: totalDur,
+    agents: agents,
+    translations: metadata.translations || [],
+    transliterations: metadata.transliterations || []
+  };
+
+  const sections = [];
+  let curSec = null;
+  cues.forEach(c => {
+    const part = c.songPart || "";
+    if (!curSec || curSec.part !== part) {
+      curSec = { part, cues: [] };
+      sections.push(curSec);
+    }
+    curSec.cues.push(c);
+  });
+
+  const cueSectionMap = new Map();
+  sections.forEach(sec => {
+    if (sec.cues.length === 0) return;
+    const sectionBegin = sec.cues[0].startMs;
+    const sectionEnd = sec.cues[sec.cues.length - 1].endMs;
+    sec.cues.forEach(c => {
+      cueSectionMap.set(c, { sectionBegin, sectionEnd, part: sec.part });
+    });
+  });
+
+  const content = cues.map((c, idx) => {
+    const secInfo = cueSectionMap.get(c) || { sectionBegin: c.startMs, sectionEnd: c.endMs, part: c.songPart || "" };
+    const lineAgent = c.agent || (agents[0] && agents[0].id) || 'v1';
+    const isCueBg = !!(c.isBackground || c.role === 'x-bg');
+
+    let mainWords = [];
+    let bgWords = [];
+
+    if (c.words && c.words.length > 0) {
+      const validWords = c.words.filter(w => (w.text || "").trim().length > 0 && w.text !== "\\");
+      const wordsToExport = validWords.length > 0 ? validWords : c.words;
+
+      if (isCueBg) {
+        bgWords = wordsToExport;
+      } else {
+        mainWords = wordsToExport.filter(w => !w.isBackground && w.role !== 'x-bg');
+        bgWords = wordsToExport.filter(w => w.isBackground || w.role === 'x-bg');
+      }
+    } else if (c.text && c.text.trim()) {
+      if (isCueBg) {
+        bgWords = [{
+          text: c.text.trim().replace(/^\(/, '').replace(/\)$/, ''),
+          startMs: c.startMs,
+          endMs: c.endMs,
+          part: false
+        }];
+      } else {
+        mainWords = [{
+          text: c.text.trim(),
+          startMs: c.startMs,
+          endMs: c.endMs,
+          part: false
+        }];
+      }
+    }
+
+    function mapWordList(wList, refLineText) {
+      let cursor = 0;
+      return wList.map((w, wIdx) => {
+        let clean = (w.text || "").trim().replace(/^\(/, '').replace(/\)$/, '');
+        const ws = w.startMs !== undefined ? Math.round(w.startMs) : c.startMs;
+        const we = w.endMs !== undefined ? Math.round(w.endMs) : c.endMs;
+        const dur = Math.max(0, we - ws);
+        
+        let isPart = false;
+        if (w.part !== undefined) {
+          isPart = !!w.part;
+        } else if (refLineText && wIdx < wList.length - 1) {
+          const foundIdx = refLineText.indexOf(clean, cursor);
+          if (foundIdx !== -1) {
+            const afterIdx = foundIdx + clean.length;
+            if (afterIdx < refLineText.length && refLineText[afterIdx] !== ' ' && refLineText[afterIdx] !== '\t') {
+              isPart = true;
+            }
+            cursor = afterIdx;
+          }
+        }
+
+        return {
+          text: clean,
+          timestamp: ws,
+          endtime: we,
+          duration: dur,
+          part: isPart
+        };
+      });
+    }
+
+    const textArr = mapWordList(mainWords, c.text);
+    const bgTextArr = mapWordList(bgWords, c.text);
+    const hasBg = bgTextArr.length > 0 || isCueBg;
+
+    return {
+      timestamp: c.startMs,
+      endtime: c.endMs,
+      duration: Math.max(0, c.endMs - c.startMs),
+      structure: c.songPart || secInfo.part || "Verse",
+      text: textArr,
+      background: hasBg,
+      backgroundText: bgTextArr,
+      oppositeTurn: !!c.oppositeTurn,
+      agent: lineAgent,
+      key: c.key || `L${idx + 1}`,
+      sectionBegin: secInfo.sectionBegin,
+      sectionEnd: secInfo.sectionEnd
+    };
+  });
+
+  // Generate LRC
+  const lrcLines = [];
+  if (metadata.by) lrcLines.push(`[by:${metadata.by}]`);
+  cues.forEach(c => {
+    lrcLines.push(`[${msToLrc(c.startMs)}]${c.text}`);
+  });
+  const lrcStr = lrcLines.join('\n');
+
+  // Helper for word span strings in eLRC
+  function renderELRCWords(words) {
+    let str = '';
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      str += `<${msToLrc(w.timestamp)}>${w.text}`;
+      if (!w.part && i < words.length - 1) {
+        str += ' ';
+      }
+    }
+    const lastW = words[words.length - 1];
+    if (lastW && lastW.endtime) {
+      str += `<${msToLrc(lastW.endtime)}>`;
+    }
+    return str;
+  }
+
+  // Generate eLRC & eLRC Multi Person
+  const elrcLines = [];
+  const elrcMultiLines = [];
+  if (metadata.by) {
+    elrcLines.push(`[by:${metadata.by}]`);
+    elrcMultiLines.push(`[by:${metadata.by}]`);
+  }
+
+  content.forEach(item => {
+    const hasMain = item.text.length > 0;
+    const hasBg = item.backgroundText.length > 0;
+
+    if (hasMain) {
+      const wordStr = renderELRCWords(item.text);
+      elrcLines.push(`[${msToLrc(item.timestamp)}]${wordStr}`);
+      elrcMultiLines.push(`[${msToLrc(item.timestamp)}]${item.agent}: ${wordStr}`);
+    }
+    if (hasBg) {
+      const bgWordStr = renderELRCWords(item.backgroundText);
+      elrcLines.push(`[bg: ${bgWordStr}]`);
+      elrcMultiLines.push(`[bg: ${bgWordStr}]`);
+    }
+    if (!hasMain && !hasBg) {
+      elrcLines.push(`[${msToLrc(item.timestamp)}]`);
+      elrcMultiLines.push(`[${msToLrc(item.timestamp)}]${item.agent}: `);
+    }
+  });
+
+  const elrcStr = elrcLines.join('\n');
+  const elrcMultiStr = elrcMultiLines.join('\n');
+
+  // Generate Plain lyrics with song parts
+  const plainSections = [];
+  sections.forEach(sec => {
+    const sLines = sec.cues.map(c => c.text).filter(Boolean);
+    if (sLines.length > 0) {
+      const head = sec.part ? `[${sec.part}]\n` : '';
+      plainSections.push(head + sLines.join('\n'));
+    }
+  });
+  const plainStr = plainSections.join('\n\n');
+
+  // Generate Apple TTML
+  let ttml = `<?xml version="1.0" encoding="UTF-8"?>\n<tt xmlns="http://www.w3.org/ns/ttml" xmlns:itunes="http://music.apple.com/lyric-ttml-internal" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" itunes:timing="${hasWords ? 'Word' : 'Line'}" xml:lang="${metaObj.language}"><head><metadata>`;
+  agents.forEach(a => {
+    ttml += `<ttm:agent type="${escapeXML(a.type || 'person')}" xml:id="${escapeXML(a.id || 'v1')}"/>`;
+  });
+  ttml += `<iTunesMetadata xmlns="http://music.apple.com/lyric-ttml-internal" leadingSilence="${metaObj.leadingSilence.toFixed(3)}"><translations/><songwriters>`;
+  songwriters.forEach(sw => {
+    ttml += `<songwriter>${escapeXML(sw)}</songwriter>`;
+  });
+  ttml += `</songwriters><audio lyricOffset="${metaObj.lyricOffset.toFixed(3)}" role="${escapeXML(metaObj.audioRole)}"/></iTunesMetadata></metadata></head><body dur="${msToAppleTTMLTime(totalDur)}">`;
+
+  sections.forEach(sec => {
+    if (sec.cues.length === 0) return;
+    const secBegin = sec.cues[0].startMs;
+    const secEnd = sec.cues[sec.cues.length - 1].endMs;
+    const partAttr = sec.part ? ` itunes:songPart="${escapeXML(sec.part)}"` : '';
+    ttml += `<div begin="${msToAppleTTMLTime(secBegin)}" end="${msToAppleTTMLTime(secEnd)}"${partAttr}>`;
+
+    sec.cues.forEach(cue => {
+      const item = content[cues.indexOf(cue)];
+      const keyAttr = ` itunes:key="${item.key}"`;
+      const agentAttr = ` ttm:agent="${item.agent}"`;
+      ttml += `<p begin="${msToAppleTTMLTime(cue.startMs)}" end="${msToAppleTTMLTime(cue.endMs)}"${keyAttr}${agentAttr}>`;
+
+      if (item.text.length > 0) {
+        item.text.forEach((w, wIdx) => {
+          ttml += `<span begin="${msToAppleTTMLTime(w.timestamp)}" end="${msToAppleTTMLTime(w.endtime)}">${escapeXML(w.text)}</span>`;
+          if (!w.part && wIdx < item.text.length - 1) {
+            ttml += ' ';
+          }
+        });
+      }
+
+      if (item.backgroundText.length > 0) {
+        if (item.text.length > 0) ttml += ' ';
+        ttml += `<span ttm:role="x-bg">`;
+        item.backgroundText.forEach((w, wIdx) => {
+          let text = w.text;
+          if (wIdx === 0 && !text.startsWith('(')) text = '(' + text;
+          if (wIdx === item.backgroundText.length - 1 && !text.endsWith(')')) text = text + ')';
+          ttml += `<span begin="${msToAppleTTMLTime(w.timestamp)}" end="${msToAppleTTMLTime(w.endtime)}">${escapeXML(text)}</span>`;
+          if (!w.part && wIdx < item.backgroundText.length - 1) {
+            ttml += ' ';
+          }
+        });
+        ttml += `</span>`;
+      }
+
+      if (item.text.length === 0 && item.backgroundText.length === 0 && cue.text) {
+        ttml += escapeXML(cue.text);
+      }
+
+      ttml += `</p>`;
+    });
+
+    ttml += `</div>`;
+  });
+
+  ttml += `</body></tt>`;
+
+  const result = {
+    type: hasWords ? "Syllable" : "Line",
+    metadata: metaObj,
+    content: content,
+    lrc: lrcStr,
+    elrc: elrcStr,
+    elrcMultiPerson: elrcMultiStr,
+    plain: plainStr,
+    ttmlContent: ttml
+  };
+
+  return JSON.stringify(result, null, 2);
 }

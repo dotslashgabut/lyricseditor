@@ -1455,7 +1455,7 @@ function processImportedContent(content, fmt, fileObj = null) {
         lastLyricsFile = fileObj;
         saveFileToDB('lastLyrics', fileObj);
         lyricsFullname = fileObj.name;
-        lyricsFilename = fileObj.name.replace(/\.[^/.]+$/, "");
+        lyricsFilename = fileObj.name.replace(/\.(applejson|lyricsfile)\.(json|yaml|yml)$/i, '').replace(/\.[^/.]+$/, "");
         
         // Update name if no audio is present or if we are using the default "lyrics" name
         if (!audioFilename || originalFilename === 'lyrics') {
@@ -1467,7 +1467,7 @@ function processImportedContent(content, fmt, fileObj = null) {
     lines=parseContent(content,fmt);
     const meta = parseMetadata(content, fmt);
     if (window.appMetadata) {
-        const fields = ['title', 'artist', 'album', 'language', 'author', 'by', 'lyricist', 'offset', 'copyright', 'itunesTiming', 'leadingSilence', 'agents', 'songwriters'];
+        const fields = ['title', 'artist', 'album', 'language', 'author', 'by', 'lyricist', 'offset', 'copyright', 'itunesTiming', 'leadingSilence', 'agents', 'songwriters', 'lyricOffset', 'audioRole', 'translations', 'transliterations'];
         fields.forEach(f => {
             if (meta[f] !== undefined && meta[f] !== null && meta[f] !== '') {
                 window.appMetadata[f] = meta[f];
@@ -1543,7 +1543,7 @@ $('import-segments-smart').onclick = () => {
         lastLyricsFile = pendingFile;
         saveFileToDB('lastLyrics', pendingFile);
         lyricsFullname = pendingFile.name;
-        lyricsFilename = pendingFile.name.replace(/\.[^/.]+$/, "");
+        lyricsFilename = pendingFile.name.replace(/\.(applejson|lyricsfile)\.(json|yaml|yml)$/i, '').replace(/\.[^/.]+$/, "");
         if (!audioFilename || originalFilename === 'lyrics') {
             originalFilename = lyricsFilename;
         }
@@ -1580,13 +1580,14 @@ function performExport(f, isQuick = false) {
     else if (f === 'ttml') targetFormat = 'ttml_karaoke';
     else if (['srv1', 'srv2', 'srv3'].includes(f)) targetFormat = 'srv3_karaoke';
     else if (f === 'json') targetFormat = 'json3';
+    else if (f === 'applejson') targetFormat = 'applejson';
     else if (f === 'txt') targetFormat = 'ttml_karaoke'; // Save work as TTML Karaoke if starting from TXT
   }
 
   // Only use autoEmpty if it's a manual export and the toggle is checked.
   // For Quick Export, we want it to match exactly what's in the editor.
   const autoEmpty = isQuick ? false : ($('toggle-auto-empty-lines') ? $('toggle-auto-empty-lines').checked : false);
-  const ext={lrc:'lrc',lrc_enhanced:'lrc',lrc_enhanced_testing:'lrc',srt:'srt',vtt:'vtt',vtt_karaoke:'vtt',ttml:'ttml',ttml_karaoke:'ttml',apple_ttml:'ttml',apple_ttml_karaoke:'ttml',srv1:'srv1',srv2:'srv2',srv3:'srv3',srv3_karaoke:'srv3',json:'json',json3:'json',lyricsfile:'lyricsfile',lyricsfile_yaml:'lyricsfile.yaml',yaml:'yaml',txt:'txt',txt_parts:'txt',txt_plain:'txt',audacity:'txt',audacity_karaoke:'txt'}[targetFormat]||'txt';
+  const ext={lrc:'lrc',lrc_enhanced:'lrc',lrc_enhanced_testing:'lrc',srt:'srt',vtt:'vtt',vtt_karaoke:'vtt',ttml:'ttml',ttml_karaoke:'ttml',apple_ttml:'ttml',apple_ttml_karaoke:'ttml',applejson:'applejson.json',srv1:'srv1',srv2:'srv2',srv3:'srv3',srv3_karaoke:'srv3',json:'json',json3:'json',lyricsfile:'lyricsfile',lyricsfile_yaml:'lyricsfile.yaml',yaml:'yaml',txt:'txt',txt_parts:'txt',txt_plain:'txt',audacity:'txt',audacity_karaoke:'txt'}[targetFormat]||'txt';
   
   let finalBaseName = originalFilename;
   if (audioFilename && lyricsFilename && audioFilename !== lyricsFilename) {
@@ -1609,7 +1610,9 @@ function performExport(f, isQuick = false) {
     isBackground: !!(l.isBackground || l.role === 'x-bg'),
     role: l.role || null,
     agent: l.agent || null,
-    songPart: l.songPart || null
+    songPart: l.songPart || null,
+    oppositeTurn: !!l.oppositeTurn,
+    key: l.key || null
   })), targetFormat, duration, { autoEmptyLines: autoEmpty, metadata: window.appMetadata }), name);
   showToast(`Exported ${name}`, 'success');
 }
