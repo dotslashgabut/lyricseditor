@@ -4458,6 +4458,7 @@ window.addEventListener('keydown', e => {
     if (e.key === 'd' || e.key === 'D') { e.preventDefault(); setViewMode('default'); }
     if (e.key === 'c' || e.key === 'C') { e.preventDefault(); setViewMode('compact'); }
     if (e.key === 'k' || e.key === 'K') { e.preventDefault(); $('btn-shortcuts').click(); }
+    if (e.key === 'v' || e.key === 'V') { e.preventDefault(); const lpBtn = $('btn-lyrics-preview'); if (lpBtn) lpBtn.click(); }
     if (e.key === 'n' || e.key === 'N') { e.preventDefault(); insertBlankLine(lines.length); }
     if (e.key === 'Delete') { e.preventDefault(); $('btn-delete-selected').click(); }
 
@@ -5053,6 +5054,9 @@ function drawWaveformForLine(container, line) {
 // Global getters for Metadata Editor access
 window.getLastAudioFile = () => lastAudioFile;
 window.getLastLyricsFile = () => lastLyricsFile;
+
+// Live state bridge for the Full Lyrics Preview (lyrics-preview.js) — read-only snapshot, no copies of the lyrics
+window.getLyricsPreviewContext = () => ({ lines, currentTime, duration, isPlaying, audio, audioBuffer, audioFilename, lyricsFilename, lastAudioFile });
 
 // Line Attributes Modal Controller
 let attrEditingLine = null;

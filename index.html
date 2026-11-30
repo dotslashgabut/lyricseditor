@@ -9,8 +9,9 @@
 
     <link rel="stylesheet" href="styles.css">
     <link rel="stylesheet" href="metadata-styles.css">
+    <link rel="stylesheet" href="lyrics-preview.css">
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
 </head>
 
@@ -37,6 +38,9 @@
                 <div class="dropdown-menu" id="tools-menu">
                     <div class="dropdown-section-title">Metadata & Export</div>
                     <div class="dropdown-item" id="tool-metadata-editor" style="color: var(--accent); font-weight: 600;"><i class="fas fa-tags"></i> Metadata Editor...</div>
+                    <div class="dropdown-divider"></div>
+                    <div class="dropdown-section-title">Preview</div>
+                    <div class="dropdown-item" id="tool-lyrics-preview" title="Shortcut: V"><i class="fas fa-display"></i> Full Lyrics Preview (Fullscreen)</div>
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Global Tools</div>
                     <div class="dropdown-item" id="tool-hotfix" style="color: var(--accent); font-weight: 600;"><i class="fas fa-bolt"></i> Hot Fix (Clean & Sync)</div>
@@ -182,6 +186,7 @@
                         <div class="timeline-controls" style="margin-left: 6px; border-left: 1px solid var(--border); padding-left: 8px; display: flex; gap: 6px; align-items: center; flex-shrink: 0;">
                             <button class="icon-btn" id="btn-prev-line" title="Previous Line"><i class="fas fa-chevron-up"></i></button>
                             <button class="icon-btn" id="btn-next-line" title="Next Line"><i class="fas fa-chevron-down"></i></button>
+                            <button class="icon-btn" id="btn-lyrics-preview" title="Full Lyrics Preview (V)"><i class="fas fa-display"></i></button>
                             
                             <!-- Low-Confidence Words Jump Controls -->
                             <div id="confidence-flag-controls" class="confidence-flag-controls" style="display:none; align-items:center; gap:3px; margin-left:4px; background:rgba(245, 158, 11, 0.12); border:1px solid rgba(245, 158, 11, 0.35); border-radius:6px; padding:2px 5px; font-size:10.5px; color:#f59e0b; flex-shrink: 0;" title="Low-Confidence Words (Alt+P / Alt+N to jump)">
@@ -622,6 +627,10 @@
                     <kbd style="background:var(--bg-dark); padding:2px 6px; border-radius:3px; border:1px solid var(--border);">↑ / ↓</kbd>
                 </div>
                 <div class="shortcut-item" style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--border);">
+                    <span style="color:var(--text-muted);">Full Lyrics Preview</span>
+                    <kbd style="background:var(--bg-dark); padding:2px 6px; border-radius:3px; border:1px solid var(--border);">V</kbd>
+                </div>
+                <div class="shortcut-item" style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--border);">
                     <span style="color:var(--text-muted);">First / Last Line</span>
                     <kbd style="background:var(--bg-dark); padding:2px 6px; border-radius:3px; border:1px solid var(--border);">Home / End</kbd>
                 </div>
@@ -839,12 +848,96 @@
         </div>
     </div>
 
+
+    <!-- Full Lyrics Preview (fullscreen) -->
+    <div class="lp-overlay" id="lp-overlay" hidden aria-hidden="true" role="dialog" aria-label="Full lyrics preview">
+        <div class="lp-stage" id="lp-stage" tabindex="-1">
+            <canvas id="lp-canvas"></canvas>
+
+            <div class="lp-topright" id="lp-topright">
+                <button type="button" class="lp-btn" id="lp-settings-btn" title="Preview settings (S)" aria-label="Preview settings"><i class="fas fa-sliders-h"></i></button>
+                <button type="button" class="lp-btn" id="lp-fs-btn" title="Fullscreen (F)" aria-label="Toggle fullscreen"><i class="fas fa-expand"></i></button>
+                <button type="button" class="lp-btn" id="lp-close" title="Close (Esc or V)" aria-label="Close preview"><i class="fas fa-times"></i></button>
+            </div>
+
+            <div class="lp-controls" id="lp-controls">
+                <button type="button" class="lp-btn" id="lp-prev" title="Previous line (&uarr;)" aria-label="Previous line"><i class="fas fa-step-backward"></i></button>
+                <button type="button" class="lp-btn lp-btn-main" id="lp-play" title="Play / Pause (Space)" aria-label="Play or pause"><i class="fas fa-play"></i></button>
+                <button type="button" class="lp-btn" id="lp-next" title="Next line (&darr;)" aria-label="Next line"><i class="fas fa-step-forward"></i></button>
+                <span class="lp-time" id="lp-time">0:00 / 0:00</span>
+            </div>
+
+            <aside class="lp-settings" id="lp-settings" aria-label="Preview settings">
+                <div class="lp-settings-head">
+                    <h3><i class="fas fa-sliders-h"></i>&nbsp; Preview settings</h3>
+                    <button type="button" class="lp-btn" id="lp-settings-close" title="Close settings" aria-label="Close settings"><i class="fas fa-times"></i></button>
+                </div>
+
+                <div class="lp-field">
+                    <span class="lp-label">Theme</span>
+                    <div class="lp-chips" data-key="themeId"><button type="button" data-value="amber"><span class="lp-dot" style="background:#E8A33D"></span>Amber Glow</button><button type="button" data-value="midnight"><span class="lp-dot" style="background:#4D8FE8"></span>Midnight Blue</button><button type="button" data-value="mono"><span class="lp-dot" style="background:#D8D8D8"></span>Mono Noir</button><button type="button" data-value="sunset"><span class="lp-dot" style="background:#FF6B5F"></span>Sunset Punch</button><button type="button" data-value="neon"><span class="lp-dot" style="background:#39FF88"></span>Neon Pulse</button><button type="button" data-value="custom"><span class="lp-dot" style="background:conic-gradient(#f66,#fc4,#6f8,#4cf,#a6f,#f66)"></span>Custom</button></div>
+                    <div id="lp-custom-theme" style="display:none; flex-direction:column; gap:8px; margin-top:4px;">
+                        <div class="lp-row"><label for="lp-accent-color">Accent</label><input type="color" id="lp-accent-color" value="#e8a33d"><input type="text" id="lp-accent-hex" value="#E8A33D" maxlength="7" spellcheck="false" autocomplete="off"></div>
+                        <div class="lp-row"><label for="lp-bg-color">Background</label><input type="color" id="lp-bg-color" value="#14121a"><input type="text" id="lp-bg-hex" value="#14121A" maxlength="7" spellcheck="false" autocomplete="off"></div>
+                    </div>
+                </div>
+
+                <div class="lp-field"><span class="lp-label">Text size</span><div class="lp-seg" data-key="textSize"><button type="button" data-value="sm">Small</button><button type="button" data-value="md">Normal</button><button type="button" data-value="lg">Large</button></div></div>
+                <div class="lp-field"><span class="lp-label">Alignment</span><div class="lp-seg" data-key="textAlign"><button type="button" data-value="left">Left</button><button type="button" data-value="center">Center</button><button type="button" data-value="right">Right</button></div></div>
+                <div class="lp-field"><span class="lp-label">Lyrics edge blur</span><div class="lp-seg" data-key="edgeBlur"><button type="button" data-value="off">Off</button><button type="button" data-value="on">Top &amp; bottom</button></div></div>
+                <div class="lp-field"><span class="lp-label">Word highlight</span><div class="lp-seg" data-key="wordHighlight"><button type="button" data-value="off">Off</button><button type="button" data-value="on">On</button></div></div>
+                <div class="lp-field"><span class="lp-label">Song part labels</span><div class="lp-seg" data-key="songPart"><button type="button" data-value="off">Hide</button><button type="button" data-value="on">Show</button></div></div>
+                <div class="lp-field"><span class="lp-label">Track header</span><div class="lp-seg" data-key="showHeader"><button type="button" data-value="off">Hide</button><button type="button" data-value="on">Show</button></div></div>
+
+                <div class="lp-field">
+                    <span class="lp-label"><span>Background blur</span><span class="lp-val" id="lp-bgblur-val">50%</span></span>
+                    <input type="range" id="lp-bgblur" min="0" max="100" step="5" value="50" aria-label="Background blur">
+                </div>
+
+                <div class="lp-field"><span class="lp-label">Typography</span><div class="lp-chips" data-key="fontPreset"><button type="button" data-value="space" style="font-family:'Space Grotesk',sans-serif">Space Grotesk</button><button type="button" data-value="inter" style="font-family:'Inter',sans-serif">Inter</button><button type="button" data-value="mono" style="font-family:'JetBrains Mono',monospace">JetBrains Mono</button><button type="button" data-value="serif" style="font-family:Georgia,serif">Serif Editorial</button><button type="button" data-value="custom" id="lp-font-custom-chip" style="display:none;"></button></div>
+                    <div class="lp-row">
+                        <button type="button" class="lp-mini" id="lp-font-upload"><i class="fas fa-font"></i> Upload font file</button>
+                        <button type="button" class="lp-mini" id="lp-font-remove" style="display:none;"><i class="fas fa-times"></i> Remove</button>
+                        <input type="file" id="lp-font-input" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2" class="lp-sr" tabindex="-1" aria-label="Upload custom font file">
+                    </div>
+                    <div class="lp-hint" id="lp-font-status" style="display:none;"></div>
+                    <div class="lp-hint">TTF, OTF, WOFF or WOFF2. Your font is remembered in this browser.</div></div>
+
+                <div class="lp-field">
+                    <span class="lp-label">Timing offset (preview only)</span>
+                    <div class="lp-stepper">
+                        <button type="button" class="lp-mini" id="lp-offset-minus" title="Lyrics earlier by 0.05s" aria-label="Minus 0.05 seconds">&minus;</button>
+                        <input type="number" id="lp-offset" value="0.00" min="-5" max="5" step="0.05" aria-label="Preview timing offset in seconds" style="width:84px; text-align:center; padding:6px 8px; font-size:12px; font-family:'JetBrains Mono',monospace; background:rgba(255,255,255,0.06); color:inherit; border:1px solid rgba(255,255,255,0.12); border-radius:6px;">
+                        <button type="button" class="lp-mini" id="lp-offset-plus" title="Lyrics later by 0.05s" aria-label="Plus 0.05 seconds">+</button>
+                        <span class="lp-hint">sec</span>
+                    </div>
+                </div>
+
+                <div class="lp-field">
+                    <span class="lp-label">Cover image</span>
+                    <div class="lp-hint">Source: <span id="lp-cover-status">None</span>. Auto-detected from MP3 (ID3) tags, or upload your own.</div>
+                    <div class="lp-row">
+                        <button type="button" class="lp-mini" id="lp-cover-upload"><i class="fas fa-image"></i> Upload image</button>
+                        <button type="button" class="lp-mini" id="lp-cover-remove" style="display:none;"><i class="fas fa-times"></i> Remove</button>
+                        <input type="file" id="lp-cover-input" accept="image/*" class="lp-sr" tabindex="-1" aria-label="Upload cover image">
+                    </div>
+                </div>
+
+                <div class="lp-field">
+                    <button type="button" class="lp-mini" id="lp-reset"><i class="fas fa-undo"></i> Reset to defaults</button>
+                    <div class="lp-hint">Shortcuts: Space play/pause &middot; &larr;/&rarr; seek 5s &middot; &uarr;/&darr; prev/next line &middot; S settings &middot; F fullscreen &middot; V / Esc close</div>
+                </div>
+            </aside>
+        </div>
+    </div>
+
     <!-- Toast Notifications -->
     <div class="toast-container" id="toast-container" aria-live="polite"></div>
 
     <script src="parser.js"></script>
     <script src="metadata-editor.js"></script>
     <script src="script.js"></script>
+    <script src="lyrics-preview.js"></script>
 
 </body>
 
