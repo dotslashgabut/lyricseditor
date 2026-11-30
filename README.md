@@ -38,6 +38,11 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
 - **Visual Feedback**:
     - **Word-Block Highlighting**: Words illuminate in real-time as the playback cursor passes over them, ensuring perfect synchronization.
     - **Toggle Control**: Easily enable or disable the highlighting feature using the toggle button in the toolbar.
+- **Full Lyrics Preview (Fullscreen)**:
+    - Karaoke-style, full-screen preview of your lyrics, synced live with the editor's playback (play/pause, seek, and prev/next line stay in sync).
+    - Smooth scrolling, word-by-word highlight, song part labels (Verse, Chorus…), background vocals, and instrumental-break indicators.
+    - Open it from the button next to **Next Line**, from **Tools → Full Lyrics Preview (Fullscreen)**, or press **V**.
+    - Customizable themes, text size, alignment, typography (including your own font file), background blur, and cover image. Preview only: it never changes your lyrics.
 - **Playback & Editing**:
     - High-precision audio playback with granular seeking.
     - Advanced looping modes: **Individual Words** (**L**), **Line** (**R**), and **Entire Song** (**O**).
@@ -77,7 +82,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 - LRC (Standard & Enhanced with Vocal Agent Tags `v1:`, `v2:`, `v3:`, `ch:`, `bg:`, Background Vocals & Song Parts)
 - SRT (SubRip)
 - VTT (WebVTT)
-- TTML (Timed Text Markup Language / Apple iTunes / Apple Music)
+- TTML (Timed Text Markup Language / Apple iTunes / Apple Music, including `itunes:song-part` / `itunes:songPart` song parts)
 - LRCLIB & LyricsFile (`.lyricsfile`, `.lyricsfile.yaml`, `.yaml`, `.yml`)
 - Bidirectional JSON (.json with Confidence, Agents, & Song Parts)
 - YouTube XML (SRV1, SRV2, SRV3)
@@ -155,9 +160,41 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | **D / C** | Default View / Compact View Mode |
 | **P** | Toggle Fullscreen |
 | **K** | Open Keyboard Shortcuts help |
+| **V** | Open **Full Lyrics Preview** (fullscreen) |
 | **Esc** | Close Modals / Clear Search focus |
 
+### Full Lyrics Preview
+| Shortcut | Action |
+| :--- | :--- |
+| **Space** | Play / Pause |
+| **Left / Right** | Seek Audio (-5s / +5s) |
+| **Up / Down** | Previous / Next Line |
+| **S** | Toggle Preview Settings |
+| **F** | Toggle Fullscreen |
+| **V** | Close Preview |
+| **Esc** | Close Settings / Close Preview |
+
+> While the preview is open it takes over the keyboard, so editor shortcuts cannot change your lyrics behind it.
+
 ## 🌟 What's New
+
+### v0.1.5
+
+- **TTML Song Part Import (`itunes:song-part` / `itunes:songPart`)**:
+  - Importing a TTML file that contains song part attributes now fills the lyrics tag (Verse, Chorus, Bridge…) on each line, just like importing a `.txt` file with section headers.
+  - The attribute is detected regardless of namespace prefix or spelling (`song-part`, `songPart`, `song_part`) and is read from the line's `<p>`, its enclosing `<div>` (including nested divs), or `<body>`.
+  - More tolerant TTML detection for files that use single-quoted or prefixed namespace declarations.
+- **Full Lyrics Preview (Fullscreen)**:
+  - New fullscreen lyrics preview, rendered on a canvas and driven live by the editor's playback state.
+  - Opens from the new button beside **Next Line**, from **Tools → Full Lyrics Preview (Fullscreen)**, or with the **V** shortcut.
+  - Smooth line scrolling with an eased focus line, word-by-word sweep highlight with a subtle pop, edge blur on inactive lines, song part labels shown once per section, attached background vocals that fade in and out, and animated dots during instrumental breaks.
+  - Footer waveform doubles as a progress bar: click or drag to seek.
+  - Auto-hiding controls (previous line, play/pause, next line, time, settings, fullscreen, close) and keyboard shortcuts.
+  - **Settings**: theme (Amber Glow, Midnight Blue, Mono Noir, Sunset Punch, Neon Pulse, or Custom accent/background), text size, alignment, lyrics edge blur, word highlight, song part labels, track header, background blur, typography (Space Grotesk, Inter, JetBrains Mono, Serif, or an uploaded custom font), preview-only timing offset, and cover image. Settings are remembered between sessions (except the timing offset).
+  - Cover art is picked up automatically from MP3 (ID3) tags, or you can upload your own image.
+  - **Custom font upload**: use any TTF, OTF, WOFF, or WOFF2 file (up to 15 MB) for the lyrics text. The font is remembered in your browser (IndexedDB) and can be removed at any time.
+  - Responsive canvas that follows fullscreen transitions, window resizes, and mobile browser bar changes without stretching.
+  - Added the Space Grotesk font and bolder Inter / JetBrains Mono weights to the Google Fonts request.
 
 ### v0.1.4
 
@@ -369,9 +406,9 @@ To use LyricsEditor without an internet connection, you need to localize externa
    ```
 
 ### 2. Localize Fonts (Optional)
-The app uses the "Inter" font from Google Fonts. For full offline support:
-1. Download "Inter" from [Google Fonts](https://fonts.google.com/specimen/Inter).
-2. Install it on your system or host it locally using `@font-face` in `styles.css`.
+The app uses the "Inter", "JetBrains Mono", and "Space Grotesk" fonts from Google Fonts (the last two are used by the Full Lyrics Preview). For full offline support:
+1. Download [Inter](https://fonts.google.com/specimen/Inter), [JetBrains Mono](https://fonts.google.com/specimen/JetBrains+Mono), and [Space Grotesk](https://fonts.google.com/specimen/Space+Grotesk) from Google Fonts.
+2. Install them on your system or host them locally using `@font-face` in `styles.css`.
 3. Alternatively, remove the Google Fonts link in `index.html` to use system default sans-serif fonts.
 
 ### 3. Run Locally
@@ -383,6 +420,7 @@ Once the files are downloaded, you can simply open `index.html` in any modern we
 
 - **Framework**: No framework (Vanilla JS).
 - **Precision**: Uses `requestAnimationFrame` for high-precision synchronization between audio and UI.
+- **Full Lyrics Preview**: Canvas 2D renderer (`lyrics-preview.js` / `lyrics-preview.css`) that reads the editor's live playback state and uses the Fullscreen API with a full-viewport fallback.
 - **Persistence**: Implements a dual-storage system:
     - **LocalStorage**: Stores text metadata, editing lines, and UI preferences.
     - **IndexedDB**: Persists large binary assets (Audio & Lyrics files) to allow instant re-loading without server-side storage.

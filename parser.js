@@ -4,7 +4,7 @@ function detectFormat(filename, content) {
   const t = content.trim();
   if (t.startsWith('{') && isAppleJSONContent(t)) return 'applejson';
   if (t.startsWith('WEBVTT')) return 'vtt';
-  if (t.includes('<tt') && t.includes('xmlns="http://www.w3.org/ns/ttml"')) return 'ttml';
+  if (/<(\w+:)?tt[\s>]/.test(t) && /xmlns(:\w+)?\s*=\s*["']http:\/\/www\.w3\.org\/ns\/ttml["']/.test(t)) return 'ttml';
   if (t.includes('<transcript')) return 'srv1';
   if (t.includes('<timedtext') && t.includes('format="3"')) return 'srv3';
   if (t.includes('<timedtext')) return 'srv2';
@@ -647,6 +647,30 @@ function partitionBgWords(bgWords, mainWords) {
 
 function getRole(el){ if(!el || !el.getAttribute) return ''; return el.getAttribute('ttm:role') || el.getAttributeNS('http://www.w3.org/ns/ttml#metadata','role') || el.getAttribute('role') || ''; }
 function getAgent(el){ if(!el || !el.getAttribute) return ''; return el.getAttribute('ttm:agent') || el.getAttributeNS('http://www.w3.org/ns/ttml#metadata','agent') || el.getAttribute('agent') || ''; }
+// Reads the song part (Verse/Chorus/...) from any element, regardless of namespace prefix or spelling:
+// itunes:song-part, itunes:songPart, itunes:song_part, songPart, song-part, ...
+function getSongPartAttr(el){
+  if(!el || !el.attributes) return '';
+  for(let i = 0; i < el.attributes.length; i++){
+    const a = el.attributes[i];
+    const local = (a.localName || (a.name || '').split(':').pop() || '').toLowerCase().replace(/[-_]/g, '');
+    if(local === 'songpart'){
+      const v = (a.value || '').trim();
+      if(v) return v;
+    }
+  }
+  return '';
+}
+function resolveSongPart(el){
+  // Closest ancestor-or-self (div, p, body, ...) that declares a song part
+  let node = el;
+  while(node && node.nodeType === 1){
+    const sp = getSongPartAttr(node);
+    if(sp) return sp;
+    node = node.parentNode;
+  }
+  return null;
+}
 function isBackgroundRole(role){ if(!role) return false; const r = role.toLowerCase(); return r === 'x-bg' || r === 'x-background' || r === 'background' || r === 'x-bg-vocal' || r.includes('bg'); }
 
 function extractTTMLMetadata(content) {
@@ -968,18 +992,7 @@ function parseTTML(content) {
     const pAgent = getAgent(p);
     const pIsBg = isBackgroundRole(pRole);
     
-    let songPart = null;
-    let parent = p.parentElement;
-    while (parent) {
-      if ((parent.localName || parent.tagName || '').toLowerCase() === 'div') {
-        const sp = parent.getAttribute('itunes:songPart') || parent.getAttributeNS('http://music.apple.com/lyric-ttml-internal', 'songPart') || parent.getAttribute('itunes:song-part') || parent.getAttributeNS('http://music.apple.com/lyric-ttml-internal', 'song-part') || parent.getAttribute('songPart') || parent.getAttribute('song-part');
-        if (sp) {
-          songPart = sp;
-          break;
-        }
-      }
-      parent = parent.parentElement;
-    }
+    const songPart = resolveSongPart(p);
     const words = [];
     let wordId = 1;
 
