@@ -191,7 +191,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
   - Footer waveform doubles as a progress bar: click or drag to seek.
   - Auto-hiding controls (previous line, play/pause, next line, time, settings, fullscreen, close) and keyboard shortcuts.
   - **Settings**: theme (Amber Glow, Midnight Blue, Mono Noir, Sunset Punch, Neon Pulse, or Custom accent/background), text size, alignment, lyrics edge blur, word highlight, song part labels, track header, background blur, typography (Space Grotesk, Inter, JetBrains Mono, Serif, or an uploaded custom font), preview-only timing offset, and cover image. Settings are remembered between sessions (except the timing offset).
-  - Cover art is picked up automatically from MP3 (ID3) tags, or you can upload your own image.
+  - Cover art is picked up automatically from the audio file's embedded tags (MP3, FLAC, M4A/MP4, OGG Vorbis/Opus, WAV, AIFF), or you can upload your own image.
   - **Custom font upload**: use any TTF, OTF, WOFF, or WOFF2 file (up to 15 MB) for the lyrics text. The font is remembered in your browser (IndexedDB) and can be removed at any time.
   - Responsive canvas that follows fullscreen transitions, window resizes, and mobile browser bar changes without stretching.
   - Added the Space Grotesk font and bolder Inter / JetBrains Mono weights to the Google Fonts request.

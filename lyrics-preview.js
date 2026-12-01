@@ -295,40 +295,226 @@
     } catch (e) { return '#E8A33D'; }
   }
 
+  // Embedded cover art. The container is detected from its magic bytes (never from the file extension):
+  //   MP3 / ID3v2 (also WAV & AIFF 'ID3 ' chunks, FLAC with a leading ID3 tag) · FLAC · OGG Vorbis / Opus · M4A / MP4
+  const MAX_PIC_BYTES = 32 * 1024 * 1024, MAX_MOOV_BYTES = 96 * 1024 * 1024, MAX_OGG_BYTES = 64 * 1024 * 1024;
+  const latin1 = new TextDecoder('latin1');
+  const u32be = (u, o) => ((u[o] << 24) | (u[o + 1] << 16) | (u[o + 2] << 8) | u[o + 3]) >>> 0;
+  const u32le = (u, o) => ((u[o + 3] << 24) | (u[o + 2] << 16) | (u[o + 1] << 8) | u[o]) >>> 0;
+  const ascii = (u, o, n) => latin1.decode(u.subarray(o, o + n));
+  const syncsafe4 = (u, o) => ((u[o] & 0x7f) << 21) | ((u[o + 1] & 0x7f) << 14) | ((u[o + 2] & 0x7f) << 7) | (u[o + 3] & 0x7f);
+  async function readBytes(blob, start, len) { return new Uint8Array(await blob.slice(start, start + len).arrayBuffer()); }
+  function concatBytes(parts) {
+    let n = 0; for (const p of parts) n += p.length;
+    const out = new Uint8Array(n); let o = 0;
+    for (const p of parts) { out.set(p, o); o += p.length; }
+    return out;
+  }
+  function imageBlob(bytes, hintType) {
+    if (!bytes || bytes.length < 8) return null;
+    let type = /^image\//.test(hintType || '') ? hintType : '';
+    if (bytes[0] === 0xFF && bytes[1] === 0xD8) type = 'image/jpeg';
+    else if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) type = 'image/png';
+    else if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) type = 'image/gif';
+    else if (ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WEBP') type = 'image/webp';
+    else if (bytes[0] === 0x42 && bytes[1] === 0x4D) type = 'image/bmp';
+    return type ? new Blob([bytes], { type }) : null;
+  }
+  // Prefer the "front cover" picture (type 3), otherwise the first one found
+  const pickPicture = list => list.find(x => x.picType === 3) || list[0] || null;
+
+  // ID3v2 (MP3, and WAV/AIFF ID3 chunks) — `blob` must start with the 'ID3' header
+  async function coverFromId3(blob) {
+    const head = await readBytes(blob, 0, 10);
+    if (head.length < 10 || ascii(head, 0, 3) !== 'ID3') return null;
+    const ver = head[3], flags = head[5];
+    const size = syncsafe4(head, 6);
+    const u8 = await readBytes(blob, 10, size);
+    const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    let off = 0;
+    if (ver >= 3 && (flags & 0x40) && u8.length > 4) off += (ver === 4 ? syncsafe4(u8, 0) : dv.getUint32(0, false) + 4);
+    const pics = [];
+    while (off + (ver === 2 ? 6 : 10) <= u8.length) {
+      let id, fsz, hdr;
+      if (ver === 2) { id = ascii(u8, off, 3); fsz = (u8[off + 3] << 16) | (u8[off + 4] << 8) | u8[off + 5]; hdr = 6; }
+      else { id = ascii(u8, off, 4); fsz = ver === 4 ? syncsafe4(u8, off + 4) : dv.getUint32(off + 4, false); hdr = 10; }
+      if (!id || id.charCodeAt(0) === 0 || fsz <= 0 || off + hdr + fsz > u8.length) break;
+      if (id === 'APIC' || id === 'PIC') {
+        const end = off + hdr + fsz;
+        let p = off + hdr;
+        const enc = u8[p++];
+        let mime = '';
+        if (ver === 2) { mime = 'image/' + (ascii(u8, p, 3) === 'PNG' ? 'png' : 'jpeg'); p += 3; }
+        else { const m0 = p; while (p < end && u8[p] !== 0) p++; mime = ascii(u8, m0, p - m0); p++; }
+        const picType = u8[p++];
+        if (enc === 1 || enc === 2) { while (p + 1 < end && !(u8[p] === 0 && u8[p + 1] === 0)) p += 2; p += 2; }
+        else { while (p < end && u8[p] !== 0) p++; p++; }
+        if (p < end) pics.push({ picType, mime, data: u8.subarray(p, end) });
+      }
+      off += hdr + fsz;
+    }
+    const best = pickPicture(pics);
+    return best ? imageBlob(best.data, best.mime) : null;
+  }
+
+  // FLAC "PICTURE" structure — shared by FLAC metadata blocks and Ogg METADATA_BLOCK_PICTURE comments
+  function parseFlacPicture(u) {
+    try {
+      let p = 0;
+      const picType = u32be(u, p); p += 4;
+      const mimeLen = u32be(u, p); p += 4;
+      const mime = ascii(u, p, mimeLen); p += mimeLen;
+      const descLen = u32be(u, p); p += 4 + descLen;
+      p += 16; // width, height, colour depth, indexed colours
+      const dataLen = u32be(u, p); p += 4;
+      if (dataLen <= 0 || p + dataLen > u.length) return null;
+      return { picType, mime, data: u.subarray(p, p + dataLen) };
+    } catch (e) { return null; }
+  }
+  async function coverFromFlac(file, start) {
+    let o = start + 4;
+    const pics = [];
+    for (let n = 0; n < 256; n++) {
+      const h = await readBytes(file, o, 4);
+      if (h.length < 4) break;
+      const last = !!(h[0] & 0x80), type = h[0] & 0x7f, len = (h[1] << 16) | (h[2] << 8) | h[3];
+      if (type === 6 && len > 32 && len < MAX_PIC_BYTES) {
+        const pic = parseFlacPicture(await readBytes(file, o + 4, len));
+        if (pic) pics.push(pic);
+      }
+      o += 4 + len;
+      if (last) break;
+    }
+    const best = pickPicture(pics);
+    return best ? imageBlob(best.data, best.mime) : null;
+  }
+
+  // Ogg Vorbis / Opus: the 2nd logical packet holds the Vorbis comments (it may span many pages)
+  async function coverFromOgg(file) {
+    let o = 0, pages = 0, cur = [];
+    const packets = [];
+    while (packets.length < 2 && pages++ < 20000 && o < MAX_OGG_BYTES) {
+      const h = await readBytes(file, o, 27);
+      if (h.length < 27 || ascii(h, 0, 4) !== 'OggS') break;
+      const nseg = h[26];
+      const segs = await readBytes(file, o + 27, nseg);
+      let bodyLen = 0; for (const v of segs) bodyLen += v;
+      const body = await readBytes(file, o + 27 + nseg, bodyLen);
+      let p = 0;
+      for (const lace of segs) {
+        cur.push(body.subarray(p, p + lace)); p += lace;
+        if (lace < 255) { packets.push(concatBytes(cur)); cur = []; if (packets.length >= 2) break; }
+      }
+      o += 27 + nseg + bodyLen;
+    }
+    if (packets.length < 2) return null;
+    const pk = packets[1];
+    let p;
+    if (pk[0] === 3 && ascii(pk, 1, 6) === 'vorbis') p = 7;
+    else if (ascii(pk, 0, 8) === 'OpusTags') p = 8;
+    else return null;
+    p += 4 + u32le(pk, p);            // vendor string
+    const count = u32le(pk, p); p += 4;
+    const pics = [];
+    for (let i = 0; i < count && p + 4 <= pk.length; i++) {
+      const len = u32le(pk, p); p += 4;
+      if (p + len > pk.length) break;
+      let eq = -1;
+      for (let k = p, lim = Math.min(p + len, p + 40); k < lim; k++) { if (pk[k] === 0x3D) { eq = k; break; } }
+      if (eq > p) {
+        const key = ascii(pk, p, eq - p).toUpperCase();
+        if (key === 'METADATA_BLOCK_PICTURE' || key === 'COVERART') {
+          try {
+            const bin = atob(ascii(pk, eq + 1, p + len - eq - 1).replace(/\s+/g, ''));
+            const bytes = new Uint8Array(bin.length);
+            for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
+            if (key === 'COVERART') pics.push({ picType: 3, mime: '', data: bytes });
+            else { const pic = parseFlacPicture(bytes); if (pic) pics.push(pic); }
+          } catch (e) { /* malformed base64 — ignore this comment */ }
+        }
+      }
+      p += len;
+    }
+    const best = pickPicture(pics);
+    return best ? imageBlob(best.data, best.mime) : null;
+  }
+
+  // MP4 / M4A: moov → udta → meta → ilst → covr → data
+  function mp4Find(u, start, end, path) {
+    const [first, ...rest] = path;
+    let o = start;
+    while (o + 8 <= end) {
+      let size = u32be(u, o), hdr = 8;
+      const type = ascii(u, o + 4, 4);
+      if (size === 1) { size = u32be(u, o + 8) * 4294967296 + u32be(u, o + 12); hdr = 16; }
+      else if (size === 0) size = end - o;
+      if (size < hdr || o + size > end) break;
+      if (type === first) {
+        let bs = o + hdr;
+        const be = o + size;
+        if (type === 'meta' && ascii(u, bs + 8, 4) === 'hdlr') bs += 4; // iTunes-style meta is a FullBox
+        if (!rest.length) return [bs, be];
+        const r = mp4Find(u, bs, be, rest);
+        if (r) return r;
+      }
+      o += size;
+    }
+    return null;
+  }
+  async function coverFromMp4(file) {
+    let o = 0;
+    const total = file.size;
+    while (o + 8 <= total) {
+      const h = await readBytes(file, o, 16);
+      let size = u32be(h, 0), hdr = 8;
+      const type = ascii(h, 4, 4);
+      if (size === 1) { size = u32be(h, 8) * 4294967296 + u32be(h, 12); hdr = 16; }
+      else if (size === 0) size = total - o;
+      if (size < hdr) break;
+      if (type === 'moov') {
+        if (size > MAX_MOOV_BYTES) return null;
+        const u = await readBytes(file, o + hdr, size - hdr);
+        const covr = mp4Find(u, 0, u.length, ['udta', 'meta', 'ilst', 'covr']) || mp4Find(u, 0, u.length, ['meta', 'ilst', 'covr']);
+        if (!covr) return null;
+        const data = mp4Find(u, covr[0], covr[1], ['data']);
+        if (!data) return null;
+        return imageBlob(u.subarray(data[0] + 8, data[1]), ''); // skip the 8-byte type/locale prefix of a 'data' box
+      }
+      o += size;
+    }
+    return null;
+  }
+
+  // WAV (RIFF, little-endian) and AIFF (FORM, big-endian) can carry an 'ID3 ' chunk
+  async function coverFromRiffLike(file, bigEndian) {
+    let o = 12;
+    for (let n = 0; n < 1000 && o + 8 <= file.size; n++) {
+      const h = await readBytes(file, o, 8);
+      const id = ascii(h, 0, 4).toLowerCase();
+      const len = bigEndian ? u32be(h, 4) : u32le(h, 4);
+      if (id === 'id3 ') return coverFromId3(file.slice(o + 8, o + 8 + len));
+      o += 8 + len + (len & 1);
+    }
+    return null;
+  }
+
   async function extractEmbeddedCover(file) {
     try {
-      const head = new DataView(await file.slice(0, 10).arrayBuffer());
-      if (head.byteLength < 10 || String.fromCharCode(head.getUint8(0), head.getUint8(1), head.getUint8(2)) !== 'ID3') return null;
-      const ver = head.getUint8(3), flags = head.getUint8(5);
-      const size = ((head.getUint8(6) & 0x7f) << 21) | ((head.getUint8(7) & 0x7f) << 14) | ((head.getUint8(8) & 0x7f) << 7) | (head.getUint8(9) & 0x7f);
-      const buf = await file.slice(10, 10 + size).arrayBuffer();
-      const dv = new DataView(buf), u8 = new Uint8Array(buf);
-      const syncsafe = o => ((u8[o] & 0x7f) << 21) | ((u8[o + 1] & 0x7f) << 14) | ((u8[o + 2] & 0x7f) << 7) | (u8[o + 3] & 0x7f);
-      let off = 0;
-      if (ver >= 3 && (flags & 0x40) && buf.byteLength > 4) off += (ver === 4 ? syncsafe(0) : dv.getUint32(0, false) + 4);
-      while (off + (ver === 2 ? 6 : 10) <= buf.byteLength) {
-        let id, fsz, hdr;
-        if (ver === 2) { id = String.fromCharCode(u8[off], u8[off + 1], u8[off + 2]); fsz = (u8[off + 3] << 16) | (u8[off + 4] << 8) | u8[off + 5]; hdr = 6; }
-        else { id = String.fromCharCode(u8[off], u8[off + 1], u8[off + 2], u8[off + 3]); fsz = ver === 4 ? syncsafe(off + 4) : dv.getUint32(off + 4, false); hdr = 10; }
-        if (!id || id.charCodeAt(0) === 0 || fsz <= 0 || off + hdr + fsz > buf.byteLength) break;
-        if (id === 'APIC' || id === 'PIC') {
-          const end = off + hdr + fsz;
-          let p = off + hdr;
-          const enc = u8[p++];
-          if (ver === 2) p += 3; else { while (p < end && u8[p] !== 0) p++; p++; }
-          p++; // picture type
-          if (enc === 1 || enc === 2) { while (p + 1 < end && !(u8[p] === 0 && u8[p + 1] === 0)) p += 2; p += 2; }
-          else { while (p < end && u8[p] !== 0) p++; p++; }
-          if (p >= end) return null;
-          const data = u8.slice(p, end);
-          let type = 'image/jpeg';
-          if (data[0] === 0x89 && data[1] === 0x50) type = 'image/png';
-          else if (data[0] === 0x47 && data[1] === 0x49) type = 'image/gif';
-          else if (data[0] === 0x52 && data[1] === 0x49) type = 'image/webp';
-          return new Blob([data], { type });
-        }
-        off += hdr + fsz;
+      const head = await readBytes(file, 0, 12);
+      const tag = ascii(head, 0, 4);
+      if (tag.slice(0, 3) === 'ID3') {
+        const viaId3 = await coverFromId3(file);
+        if (viaId3) return viaId3;
+        // Some FLAC / other streams are prefixed with an ID3v2 tag that holds no picture
+        const tagEnd = 10 + syncsafe4(head, 6) + ((head[5] & 0x10) ? 10 : 0);
+        const after = await readBytes(file, tagEnd, 12);
+        return ascii(after, 0, 4) === 'fLaC' ? coverFromFlac(file, tagEnd) : null;
       }
+      if (tag === 'fLaC') return await coverFromFlac(file, 0);
+      if (tag === 'OggS') return await coverFromOgg(file);
+      if (ascii(head, 4, 4) === 'ftyp') return await coverFromMp4(file);
+      if (tag === 'RIFF' && ascii(head, 8, 4) === 'WAVE') return await coverFromRiffLike(file, false);
+      if (tag === 'FORM' && /^AIF[FC]$/.test(ascii(head, 8, 4))) return await coverFromRiffLike(file, true);
     } catch (e) { console.warn('Cover extraction failed', e); }
     return null;
   }
