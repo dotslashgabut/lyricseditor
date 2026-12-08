@@ -29,10 +29,11 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - Interactive waveform-style word blocks.
     - **Real-Time Waveform Background**: Visualizes audio peaks directly behind word blocks for ultra-precise timing.
     - Drag edges to resize or drag the center to move words.
-    - Automatic gap filling and overlapping prevention.
+    - Automatic gap filling and overlapping prevention, with an **Overlap Mode** toggle for when lines are meant to overlap (e.g. duets and background vocals).
+    - Set a line's exact start/end in the Edit Line popup (`HH:MM:SS.xxx`).
 - **Smart Tools**:
-    - **Global Tools**: Shift Time, Find & Replace, Sort by Time, Remove Empty Lines, Fill Gaps with Empty Lines, Fill Gap to End of Audio, Fix Overlaps (Shrink), Fix Jumps (Push Sequential), Merge/Split Selected Lines, Smart Merge (via Ref File), Sync Line to Words, Clear All.
-    - **Word Tools**: Auto-Generate Word Timings, Fill Gaps, Convert Empty Lines to Ghost Words, Convert Ghost Words to Empty Lines, Remove Word Overlaps, Remove Empty Words, Compact Whitespace, Clear Word Timings, Merge Words in Lines, Join Words (No Spaces), Distribute Words Evenly.
+    - **Global Tools**: Shift Time, Find & Replace, Sort by Time, Remove Empty Lines, Fill Gaps with Empty Lines, Fill Gap to End of Audio, Fix Overlaps (Shrink), Fix Overlaps (Shrink, Keep BG Vocals), Fix Jumps (Push Sequential), Merge/Split Selected Lines, Smart Merge (via Ref File), Sync Line to Words, Clear All.
+    - **Word Tools**: Auto-Generate Word Timings, Fill Gaps, Convert Empty Lines to Ghost Words, Convert Ghost Words to Empty Lines, Remove Word Overlaps, Remove Empty Words, Compact Whitespace, Clear Word Timings, Merge Words in Lines, Split Words in Lines, Join Words (No Spaces), Distribute Words Evenly, Distribute Words by Letters.
     - **Text Formatting**: Change Case (Title, Sentence, Upper, Lower), Remove Punctuation.
     - **Hot Fix**: One-click cleanup (compact whitespace, remove empty words, fill gaps).
 - **Visual Feedback**:
@@ -177,6 +178,40 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 > While the preview is open it takes over the keyboard, so editor shortcuts cannot change your lyrics behind it.
 
 ## 🌟 What's New
+
+### v0.1.6
+
+- **Overlap Mode (toggle, left of Hot Fix)**:
+  - New toggle button in the toolbar that lets the start/end timestamps of a line go past the previous or next line while editing. Dragging a line's first or last word (or its edge handles) is no longer stopped at the neighbouring line, and the *Edit Line Text* popup accepts times that overlap neighbours.
+  - Turned off by default; the state is remembered between sessions. With it off, behaviour is unchanged: lines stay within the previous/next line.
+  - Only affects manual editing. *Hot Fix* and the *Fix Overlaps* tools still resolve overlaps when you run them.
+- **Line Start / End in the "Edit Line Text" popup**:
+  - New **Start** and **End** fields with a live duration, in `HH:MM:SS.xxx` format. Shorter forms such as `1:23.456`, `83.456`, or `83,456` are also accepted and are normalised when the field loses focus. Press Enter to apply.
+  - Extending an edge stretches the word(s) on that edge; shrinking an edge compresses all words proportionally, so word blocks keep their relative layout. A side you did not change is never touched.
+  - Validated while typing: invalid times and ranges shorter than 20 ms block *Apply* and highlight the field. With Overlap mode off, a time that would overlap the previous/next line (or go past the audio length) is limited and a warning explains why. The popup also shows whether Overlap mode is on. Everything is one undo step.
+- **Responsive "Edit Line Text" popup**:
+  - Fixed the popup not fitting some screens (phones, landscape, small windows, browser zoom): the dialog now adapts to the viewport, the header and the Apply/Cancel buttons stay visible, and only the middle section scrolls.
+  - Toolbar buttons in the popup collapse to icons on narrow or short screens, and the text boxes scale with the screen height.
+- **Toolbar & Selection Labels**:
+  - **Load Audio** / **Load Lyrics** are now simply **Audio** / **Lyrics** and use an open-folder icon (the tooltips still show the 1 / 2 shortcuts).
+  - The selection checkbox label reads **Select**, and changes to **Selected (N)** when lines are checked.
+- **Fix Overlaps (Shrink, Keep BG Vocals)** (new tool, right below *Fix Overlaps (Shrink)* in the Tools menu):
+  - Every word keeps its own timestamp. Only the word-block sitting on a line's edge is cut, **even when that block is a background (`x-bg`) word**; blocks in the middle of a line are never touched, so main and background words inside one line may still overlap each other.
+  - Works across lines of any kind (main vs main, main vs a standalone background line, background vs background, lines that contain `x-bg` words, and lines that are not next to each other in the list).
+  - The earlier line's last block is cut back to the later line's start (like *Fix Overlaps (Shrink)*). If that would squash whole words to the minimum length while cutting the later line's first block would not (for example a short background line starting under the last word of a main line), the later line's start is cut instead.
+  - A line that sits completely inside another one (or has no room left for 20 ms blocks) cannot be fixed by cutting an edge, so it is left untouched and reported as an overlap that is left.
+  - Shows how many overlaps were fixed (and how many are left), and the change can be undone.
+- **Overlapping lines during playback**:
+  - Every line under the playhead is now highlighted, not just the first one: the active word-block highlight and the red playhead line appear in **both** lines of an overlap.
+  - **Loop current line** (and word repeat) now stays on the line you picked. Clicking a word-block (or the line's play button, or using prev/next/jump to line) on a line that overlaps another line binds the loop to that line, instead of drifting to the other line. A manual seek (progress bar, arrow keys) releases the pick, and the loop binds to the line under the new position. With nothing picked inside an overlap, the most recently started line is used.
+  - The line you picked is also the one that scrolls into view and shows the stop icon on its play button.
+- **Word tools: Split Words in Lines, Distribute Words by Letters, and a fixed Auto-Generate Word Timings**:
+  - **Split Words in Lines** (Tools → Word Tools, right below *Merge Words in Lines*) is the opposite of *Merge Words in Lines*: it splits word blocks that hold several words into one block per word, without editing the text of each line. It also builds word blocks for lines that have none. Uses the selected lines, or all lines if none are selected. New blocks keep the original block's `x-bg`/agent flags and share its time span.
+  - **Distribute Words by Letters** (right below *Distribute Words Evenly*) re-times the word blocks of each line in proportion to their number of letters (letters and digits in any script; punctuation-only words still get a small slice), the same estimate the Full Lyrics Preview uses for lines without word timing. Background (`x-bg`) words keep their own time range and blank/ghost blocks stay where they are.
+  - **Auto-Generate Word Timings** now behaves predictably: it only creates word blocks for lines that have none (existing, possibly hand-edited word blocks are never overwritten), times them by letter count instead of equal slices, respects the selected lines, keeps existing word ids, and no longer fails silently: a message tells how many lines were generated, or that everything already has word blocks and which tool to use to re-time them. Previously it did nothing at all after an import (every line already had word blocks) and ignored the selection.
+  - The Full Lyrics Preview also estimates timing by letter count for lines without word blocks.
+- **Tooltips for every Tools menu item**: hovering an item now explains what it does and whether it works on the selected lines or on all lines.
+- **Toolbar**: the *Overlap* toggle is icon-only on laptop-width screens (1400 px and narrower, e.g. 1280 / 1360 / 1366), and keeps its label on wider screens.
 
 ### v0.1.5
 

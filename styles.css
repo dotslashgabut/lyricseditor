@@ -1705,3 +1705,195 @@ body.show-drop-overlay .drop-overlay {
         transition-duration: 0.01ms !important;
     }
 }
+
+/* ── Overlap mode toggle (toolbar) ── */
+.btn.tool-btn[aria-pressed="true"] {
+    background: rgba(255, 107, 0, 0.14);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+.btn.tool-btn[aria-pressed="true"] i { color: var(--accent); }
+
+/* ── Edit Line Text & Vocals modal: flexible / responsive layout ──
+   Header and footer stay visible, only the body scrolls, so Apply is always reachable
+   (phones, landscape, small windows, browser zoom). */
+#edit-text-modal {
+    padding: 12px;
+    box-sizing: border-box;
+}
+.modal-box.edit-modal-box {
+    width: min(680px, 100%);
+    min-width: 0;
+    max-width: 100%;
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-sizing: border-box;
+}
+.edit-modal-head {
+    flex: 0 0 auto;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    margin-bottom: 10px;
+}
+.edit-modal-head h3 {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 15px;
+    white-space: nowrap;
+}
+.edit-modal-tools {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    flex-wrap: wrap;
+}
+.edit-modal-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    margin: 2px 0;
+    padding-right: 4px;
+}
+.edit-modal-foot {
+    flex: 0 0 auto;
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+    margin-top: 10px;
+    border-top: 1px solid var(--border);
+    padding-top: 10px;
+}
+.edit-main-wrapper { height: clamp(64px, 18vh, 85px); height: clamp(64px, 18dvh, 85px); }
+.edit-bg-wrapper   { height: clamp(48px, 13vh, 65px); height: clamp(48px, 13dvh, 65px); }
+
+/* Line timing fields */
+.edit-timing {
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: var(--bg-dark);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+.edit-timing-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+    gap: 8px 10px;
+    align-items: end;
+}
+.edit-timing-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--text-muted);
+}
+.edit-timing-field > span { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.edit-timing-field input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    height: 32px;
+    padding: 0 10px;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 13px;
+    color: var(--text-main);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    transition: border-color 0.2s;
+}
+.edit-timing-field input:focus { outline: none; border-color: var(--accent); }
+.edit-timing-field input.invalid { border-color: #ff4d4f; }
+.edit-timing-dur {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-weight: 600;
+    padding-bottom: 7px;
+    white-space: nowrap;
+}
+.edit-timing-dur b {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 12px;
+    color: var(--text-main);
+    font-weight: 500;
+}
+.edit-timing-msg { margin-top: 6px; font-size: 11.5px; line-height: 1.4; }
+.edit-timing-msg:empty { display: none; }
+.edit-timing-msg .msg-error { color: #ff7875; }
+.edit-timing-msg .msg-warn { color: #ffc069; }
+.edit-timing-hint { margin-top: 6px; font-size: 10.5px; color: var(--text-muted); line-height: 1.4; }
+
+/* Narrow screens (phones, portrait) */
+@media (max-width: 560px) {
+    .modal-box.edit-modal-box { padding: 14px; }
+    .edit-modal-head h3 { font-size: 14px; white-space: normal; }
+    .edit-tool-label { display: none; }
+    .edit-modal-tools .btn { padding: 6px 10px !important; }
+    .edit-timing-grid { grid-template-columns: 1fr 1fr; }
+    .edit-timing-dur { grid-column: 1 / -1; flex-direction: row; align-items: center; gap: 8px; padding-bottom: 0; }
+}
+
+/* Short screens (phones in landscape): maximise space for the lyrics boxes */
+@media (max-height: 520px) {
+    #edit-text-modal { padding: 6px; }
+    .modal-box.edit-modal-box {
+        padding: 10px 14px;
+        max-height: calc(100vh - 12px);
+        max-height: calc(100dvh - 12px);
+    }
+    .edit-modal-head { margin-bottom: 6px; gap: 4px 10px; }
+    .edit-modal-head h3 { font-size: 13px; }
+    .edit-tool-label { display: none; }
+    .edit-modal-tools .btn { padding: 4px 8px !important; }
+    .edit-timing { padding: 6px 10px; margin-bottom: 8px; }
+    .edit-timing-grid { grid-template-columns: 1fr 1fr auto; gap: 6px 8px; }
+    .edit-timing-dur { flex-direction: column; grid-column: auto; padding-bottom: 5px; }
+    .edit-timing-field input { height: 28px; font-size: 12px; }
+    .edit-timing-hint { display: none; }
+    .edit-main-wrapper { height: clamp(48px, 20vh, 85px); height: clamp(48px, 20dvh, 85px); }
+    .edit-bg-wrapper { height: clamp(40px, 14vh, 65px); height: clamp(40px, 14dvh, 65px); }
+    .edit-modal-info { margin-top: 6px !important; }
+    .edit-modal-foot { margin-top: 6px; padding-top: 6px; }
+}
+
+/* Primary buttons inside dialogs must keep their label. The compact toolbar rule
+   (@media max-width: 1200px) turns every .btn-primary into a 32px icon-only square. */
+.modal-box .btn-primary {
+    width: auto !important;
+    min-width: 0 !important;
+    padding: 0 16px !important;
+    gap: 8px !important;
+}
+.modal-box .btn-primary span { display: inline !important; }
+.modal-box .edit-modal-foot .btn { flex: 0 0 auto; }
+
+/* Overlap toggle: icon-only on laptop-width screens (1280 / 1360 / 1366 px and below) */
+@media (max-width: 1400px) {
+    #btn-allow-overlap {
+        padding: 0 !important;
+        width: 32px !important;
+        min-width: 32px !important;
+        height: 32px !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        gap: 0 !important;
+    }
+    #btn-allow-overlap span { display: none !important; }
+    #btn-allow-overlap i { margin: 0 !important; font-size: 14px !important; }
+}

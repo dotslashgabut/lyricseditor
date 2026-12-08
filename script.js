@@ -46,6 +46,8 @@ let audio = new Audio(), lines = [];
 let currentTime = 0, duration = 0, rafId = null, activeLineId = null, lockedWord = null;
 let isPlaying = false, isRepeat = false, isWordRepeat = false, isSongRepeat = false;
 let isWaveformEnabled = true, isWordHighlightEnabled = true;
+let focusLineId = null; // the line the user explicitly picked (word click, play button, jump...). Wins when lines overlap at the playhead.
+let allowLineOverlap = false; // Overlap mode: lines may be dragged / edited past the previous or next line
 let audioFullname = '', lyricsFullname = '';
 let lastAudioFile = null, lastLyricsFile = null;
 let history = [{lines:[], audioFN:'', lyricsFN:'', audioFull:'', lyricsFull:'', origFN:'lyrics'}], histIdx = 0;
@@ -92,6 +94,7 @@ function loadPrefs() {
 function savePrefs(patch) {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify({ ...loadPrefs(), ...patch })); } catch(e) {}
 }
+allowLineOverlap = !!loadPrefs().allowLineOverlap;
 
 // Modal helpers
 function closeAllModals() {
@@ -442,7 +445,7 @@ function renderTimeline() {
       if (activeLineId === line.id && isPlaying) {
         stopPlay();
       } else {
-        seekMs(line.startMs);
+        seekMs(line.startMs, line.id);
         if(!isPlaying) togglePlay();
       }
     };
@@ -561,7 +564,7 @@ function jumpFlaggedWord(direction = 1) {
 
   const target = flagged[targetIdx];
   currentFlaggedWordId = target.word.id;
-  seekMs(target.word.startMs);
+  seekMs(target.word.startMs, target.line.id, target.word);
 
   const tr = $(`tc-${target.line.id}`);
   if (tr) {
@@ -745,8 +748,8 @@ function bindDrag(el, word, line, tc, isPl = false) {
     const isNextAdjacent = next && Math.abs(snap.ns - snap.e) <= 1;
 
     if(mode==='drag'){
-      let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : -((snap.s - snap.pe) - MIN)) : -(snap.s - (prevLine ? prevLine.endMs : 0));
-      let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : (snap.ns - snap.e) - MIN) : (nextLine ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
+      let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : -((snap.s - snap.pe) - MIN)) : -(snap.s - (prevLine && !allowLineOverlap ? prevLine.endMs : 0));
+      let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : (snap.ns - snap.e) - MIN) : (nextLine && !allowLineOverlap ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
       dt=Math.max(mxL,Math.min(mxR,dt));
 
       // Apply snap to drag (checks start or end)
@@ -775,7 +778,7 @@ function bindDrag(el, word, line, tc, isPl = false) {
       if(next && isNextAdjacent){next.startMs=snap.ns+dt;}
     } else if(mode==='rr'){
       let mxL = -((snap.e - snap.s) - MIN);
-      let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : (snap.ns - snap.e) - MIN) : (nextLine ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
+      let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : (snap.ns - snap.e) - MIN) : (nextLine && !allowLineOverlap ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
       dt=Math.max(mxL,Math.min(mxR,dt));
 
       // Apply snap to resize right
@@ -791,7 +794,7 @@ function bindDrag(el, word, line, tc, isPl = false) {
       word.endMs=snap.e+dt;
       if(next && isNextAdjacent){next.startMs=snap.ns+dt;}
     } else if(mode==='rl'){
-      let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : -((snap.s - snap.pe) - MIN)) : -(snap.s - (prevLine ? prevLine.endMs : 0));
+      let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : -((snap.s - snap.pe) - MIN)) : -(snap.s - (prevLine && !allowLineOverlap ? prevLine.endMs : 0));
       let mxR = (snap.e - snap.s) - MIN;
       dt=Math.max(mxL,Math.min(mxR,dt));
 
@@ -855,7 +858,7 @@ function bindDrag(el, word, line, tc, isPl = false) {
       if(hasDragged){
         pushHistory();
       }else{
-        seekMs(word.startMs);
+        seekMs(word.startMs, line.id, word);
         if(!isPlaying)togglePlay();
       }
       mode=null;
@@ -869,32 +872,47 @@ function togglePlay(){
   else{isPlaying=!isPlaying;playBtn.innerHTML=isPlaying?'<i class="fas fa-pause"></i>':'<i class="fas fa-play"></i>';if(isPlaying){startTick();centerActiveLine();}else cancelAnimationFrame(rafId);}
 }
 
+// ── Overlapping lines: which line is "the current line"? ──
+// Lines can overlap in time (Overlap mode, duets, background-vocal lines). Taking the first match made only the first line
+// light up, and made "loop current line" jump to that first line even when the user had clicked a word of the other one.
+// The picked line wins; otherwise the most recently started line at the playhead.
+function pickLineAt(t) {
+  let newest = null, picked = null;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (t >= l.startMs && t < l.endMs) {
+      if (l.id === focusLineId) picked = l;
+      if (!newest || l.startMs >= newest.startMs) newest = l;
+    }
+  }
+  return picked || newest;
+}
+
+// Line / word loop. Returns the time to jump back to, or null. The loop stays bound to the picked line while it plays.
+function repeatJumpTarget(t) {
+  if (isWordRepeat) {
+    if (!lockedWord || t < lockedWord.startMs || t > lockedWord.endMs + 50) {
+      const l = pickLineAt(t);
+      lockedWord = (l && l.words) ? (l.words.find(w => t >= w.startMs && t < w.endMs) || null) : null;
+    }
+    return (lockedWord && t >= lockedWord.endMs - 15) ? lockedWord.startMs : null;
+  }
+  if (isRepeat) {
+    let l = focusLineId != null ? lines.find(x => x.id === focusLineId) : null;
+    if (!l) { l = pickLineAt(t); focusLineId = l ? l.id : null; }
+    if (l && t >= l.endMs - 15) return l.startMs;
+  }
+  return null;
+}
+
 let lastT=0;
 function startTick(){lastT=performance.now();rafId=requestAnimationFrame(tick);}
 function tick(now){
   if(!isPlaying)return;
   currentTime+=(now-lastT); lastT=now;
-  // Repeat logic
-  const currentLine = lines.find(l => currentTime >= l.startMs && currentTime < l.endMs);
-  
-  if (isWordRepeat && currentLine && currentLine.words) {
-    if (!lockedWord || currentTime < lockedWord.startMs || currentTime > lockedWord.endMs + 50) {
-      lockedWord = currentLine.words.find(word => currentTime >= word.startMs && currentTime < word.endMs);
-    }
-    if (lockedWord && currentTime >= lockedWord.endMs - 15) {
-      currentTime = lockedWord.startMs;
-    }
-  } else if (isRepeat && currentLine) {
-    if (currentTime >= currentLine.endMs - 15) {
-      currentTime = currentLine.startMs;
-    }
-  } else if (isRepeat && activeLineId !== null) {
-    // Fallback for line repeat if currentTime just jumped out of bounds
-    const al = lines.find(l => l.id === activeLineId);
-    if (al && currentTime >= al.endMs - 15) {
-      currentTime = al.startMs;
-    }
-  }
+  // Repeat logic (line / word loop)
+  const jumpTo = repeatJumpTarget(currentTime);
+  if (jumpTo !== null) currentTime = jumpTo;
   
   if (duration > 0 && currentTime >= duration) {
     if (isSongRepeat || isRepeat) {
@@ -916,10 +934,12 @@ function stopPlay(){
   playBtn.innerHTML='<i class="fas fa-play"></i>';updateDisplay();
 }
 
-function seekMs(ms){
+// lineId / word: pass them when the user picked a specific line or word, so overlapping lines resolve to that one.
+function seekMs(ms, lineId = null, word = null){
   if(audio.src)audio.currentTime=ms/1000;
   currentTime=ms;lastT=performance.now();
-  lockedWord = null; // Reset lock on manual seek
+  focusLineId = lineId;  // null = resolve the line from the time
+  lockedWord = word;     // null = lock onto whatever word is at the playhead
   updateDisplay();
 }
 
@@ -932,24 +952,21 @@ function updateDisplay(){
   const knob = $('progress-knob');
   if (knob) knob.style.left = pct+'%';
 
-  // Find active line
-  let newActiveLineId = null;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (currentTime>=line.startMs&&currentTime<line.endMs) { newActiveLineId=line.id; break; }
-  }
+  // Every line under the playhead is active (several when lines overlap); the primary one drives scrolling and the play button
+  const primaryLine = pickLineAt(currentTime);
+  const newActiveLineId = primaryLine ? primaryLine.id : null;
 
   // Update tracks via cached elements (no per-frame getElementById storm)
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const refs = trackEls[line.id];
     if (!refs) continue;
-    const isActive = (line.id === newActiveLineId);
+    const isActive = currentTime >= line.startMs && currentTime < line.endMs;
 
     if (isActive) {
       if (!refs.tr.classList.contains('active')) {
         refs.tr.classList.add('active');
-        if (isPlaying) refs.tr.scrollIntoView({behavior:'smooth',block:'nearest'});
+        if (isPlaying && line.id === newActiveLineId) refs.tr.scrollIntoView({behavior:'smooth',block:'nearest'});
       }
       if (refs.pi) {
         refs.pi.style.display='block';
@@ -1017,19 +1034,9 @@ function startAudioTick(){
   const loop=()=>{
     if(!audio.paused){
       currentTime=audio.currentTime*1000;
-      // Repeat logic with real audio
-      const al = lines.find(l => currentTime >= l.startMs && currentTime < l.endMs);
-      if (isWordRepeat && al && al.words) {
-        if (!lockedWord || currentTime < lockedWord.startMs || currentTime > lockedWord.endMs + 50) {
-          lockedWord = al.words.find(word => currentTime >= word.startMs && currentTime < word.endMs);
-        }
-        if (lockedWord && currentTime >= lockedWord.endMs - 15) audio.currentTime = lockedWord.startMs / 1000;
-      } else if (isRepeat && al) {
-        if (currentTime >= al.endMs - 15) audio.currentTime = al.startMs / 1000;
-      } else if (isRepeat && activeLineId !== null) {
-        const lastL = lines.find(l => l.id === activeLineId);
-        if (lastL && currentTime >= lastL.endMs - 15) audio.currentTime = lastL.startMs / 1000;
-      }
+      // Repeat logic with real audio (line / word loop)
+      const jumpTo = repeatJumpTarget(currentTime);
+      if (jumpTo !== null) audio.currentTime = jumpTo / 1000;
       updateDisplay();
       rafId=requestAnimationFrame(loop);
     }
@@ -1067,7 +1074,11 @@ document.querySelector('.volume-control i').onclick = toggleMute;
 
 function toggleRepeat() {
     isRepeat = !isRepeat;
-    if(isRepeat) { isWordRepeat = false; isSongRepeat = false; }
+    if(isRepeat) {
+        isWordRepeat = false; isSongRepeat = false;
+        const l = pickLineAt(currentTime);
+        focusLineId = l ? l.id : null; // bind the loop to this line (stays put even when another line overlaps it)
+    }
     updateRepeatUI();
 }
 function toggleRepeatWord() {
@@ -2674,6 +2685,135 @@ $('tool-remove-overlaps').onclick=()=>{
     pushHistory(); renderTimeline(); $('tools-menu').classList.remove('open');
 };
 
+// ── Fix Overlaps (Shrink, Keep BG Vocals) ──
+// Like "Fix Overlaps (Shrink)", but every word keeps its own timestamp: only the word-block sitting on a line's EDGE is cut,
+// even when that block is a background (x-bg) word. Blocks in the middle of a line are never touched, so main and background
+// words inside one line may overlap each other as before.
+//  • For two overlapping lines, the earlier line's last block(s) are cut back to the later line's start (like Shrink).
+//  • If that would squash whole words to the minimum length while cutting the later line's FIRST block instead would not
+//    (e.g. a short background line starting under the last word of a main line), the later line's start is cut instead.
+//  • Works across line types: main vs main, main vs standalone background line, background vs background, lines with x-bg words.
+//  • A line that sits completely inside another one (or has no room left for 20 ms blocks) cannot be fixed by cutting an
+//    edge. It is left untouched and reported as "left".
+// Returns { fixed, skipped } where skipped = overlaps that are still there afterwards.
+function fixOverlapsKeepBg(targetLines, minD = 20) {
+  const isBgWord = w => !!(w && (w.isBackground || w.role === 'x-bg'));
+  const hasWords = l => !!(l.words && l.words.length);
+
+  // Cut word-blocks back to `limit` (a line's END edge). Channels (main / x-bg) are handled separately so that
+  // blocks of one channel never stack on top of each other. Only blocks that reach past the limit change.
+  function cutEnd(line, limit, apply) {
+    if (!hasWords(line)) return { ok: limit - line.startMs >= minD, collapsed: 0 };
+    let collapsed = 0;
+    const plan = [];
+    for (const ch of [line.words.filter(w => !isBgWord(w)), line.words.filter(isBgWord)]) {
+      if (!ch.length) continue;
+      const ws = ch.slice().sort((a, b) => a.startMs - b.startMs);
+      if (!ws.some(w => w.endMs > limit)) continue;
+      if (limit - ws[0].startMs < minD * ws.length) return { ok: false, collapsed: Infinity };
+      collapsed += ws.filter(w => w.startMs > limit - minD).length;
+      plan.push(ws);
+    }
+    if (apply) {
+      plan.forEach(ws => {
+        let nextMoved = false;
+        for (let i = ws.length - 1; i >= 0; i--) {
+          const maxEnd = Math.min(limit, nextMoved ? ws[i + 1].startMs : Infinity);
+          let moved = false;
+          if (ws[i].endMs > maxEnd) {
+            ws[i].endMs = maxEnd;
+            if (ws[i].startMs > maxEnd - minD) { ws[i].startMs = maxEnd - minD; moved = true; }
+          }
+          nextMoved = moved;
+        }
+      });
+    }
+    return { ok: true, collapsed };
+  }
+
+  // Cut word-blocks forward to `from` (a line's START edge)
+  function cutStart(line, from, apply) {
+    if (!hasWords(line)) return { ok: line.endMs - from >= minD, collapsed: 0 };
+    let collapsed = 0;
+    const plan = [];
+    for (const ch of [line.words.filter(w => !isBgWord(w)), line.words.filter(isBgWord)]) {
+      if (!ch.length) continue;
+      const ws = ch.slice().sort((a, b) => a.startMs - b.startMs);
+      if (!ws.some(w => w.startMs < from)) continue;
+      if (Math.max(...ws.map(w => w.endMs)) - from < minD * ws.length) return { ok: false, collapsed: Infinity };
+      collapsed += ws.filter(w => w.endMs < from + minD).length;
+      plan.push(ws);
+    }
+    if (apply) {
+      plan.forEach(ws => {
+        let prevMoved = false;
+        for (let i = 0; i < ws.length; i++) {
+          const minStart = Math.max(from, prevMoved ? ws[i - 1].endMs : -Infinity);
+          let moved = false;
+          if (ws[i].startMs < minStart) {
+            ws[i].startMs = minStart;
+            if (ws[i].endMs < minStart + minD) { ws[i].endMs = minStart + minD; moved = true; }
+          }
+          prevMoved = moved;
+        }
+      });
+    }
+    return { ok: true, collapsed };
+  }
+
+  const ordered = () => targetLines.slice().sort((a, b) => a.startMs - b.startMs);
+  let fixed = 0;
+
+  for (let pass = 0; pass < 5; pass++) {
+    let changed = false;
+    const order = ordered();
+    for (let i = 0; i < order.length; i++) {
+      const A = order[i];
+      for (let j = i + 1; j < order.length; j++) {
+        const B = order[j];
+        if (B.startMs >= A.endMs) break;       // sorted by start: nothing further can overlap A
+        if (B.endMs <= A.endMs) continue;       // B sits inside A: an edge cut cannot fix this
+        // Partial overlap: A.start <= B.start < A.end < B.end
+        const o1 = cutEnd(A, B.startMs, false);   // option 1: cut A's last block(s)
+        const o2 = cutStart(B, A.endMs, false);   // option 2: cut B's first block(s)
+        if (!o1.ok && !o2.ok) continue;
+        if (o1.ok && (!o2.ok || o1.collapsed <= o2.collapsed)) {
+          cutEnd(A, B.startMs, true);
+          A.endMs = B.startMs;
+        } else {
+          cutStart(B, A.endMs, true);
+          B.startMs = A.endMs;
+        }
+        fixed++; changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  // Whatever still overlaps could not be fixed by cutting an edge
+  let skipped = 0;
+  const left = ordered();
+  for (let i = 0; i < left.length; i++) {
+    for (let j = i + 1; j < left.length && left[j].startMs < left[i].endMs; j++) skipped++;
+  }
+  return { fixed, skipped };
+}
+// END fixOverlapsKeepBg
+
+$('tool-remove-overlaps-bg').onclick = () => {
+  const { fixed, skipped } = fixOverlapsKeepBg(lines);
+  const leftNote = skipped ? ` ${skipped} overlap${skipped > 1 ? 's' : ''} left: one line sits inside another or there is no room to cut an edge.` : '';
+  if (fixed > 0) {
+    pushHistory(); renderTimeline();
+    showToast(`Fixed ${fixed} overlap${fixed > 1 ? 's' : ''}: every word keeps its timestamp, only the block at the line edge was cut.${leftNote}`, 'success', skipped ? 5600 : undefined);
+  } else if (skipped) {
+    showToast(`Nothing could be cut.${leftNote}`, 'info', 5600);
+  } else {
+    showToast('No overlaps found', 'info');
+  }
+  $('tools-menu').classList.remove('open');
+};
+
 $('tool-sequentialize-cascade').onclick = () => {
     let changed = false;
     for (let i = 0; i < lines.length - 1; i++) {
@@ -2854,7 +2994,130 @@ $('tool-join-words').onclick=()=>{
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
 };
 
-$('tool-auto-karaoke').onclick=()=>{autoFillWords(lines);let wid=1;lines.forEach(l=>{if(l.words)l.words.forEach(w=>w.id=wid++);});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
+// ── Word blocks by letter count ──
+// Same idea as the estimated word timing of the Full Lyrics Preview: a word's share of the time is proportional to its letters.
+function getToolTargetLines() {
+  const ids = Array.from(document.querySelectorAll('.line-checkbox:checked')).map(c => Number(c.dataset.id));
+  return ids.length ? lines.filter(l => ids.includes(l.id)) : lines;
+}
+function wordIdAllocator() {
+  let n = lines.reduce((m, l) => (l.words || []).reduce((mm, w) => Math.max(mm, Number(w.id) || 0), m), 0) + 1;
+  return () => n++;
+}
+const isBgWordObj = w => !!(w && (w.isBackground || w.role === 'x-bg'));
+const isBlankWordObj = w => { const t = (w.text || '').trim(); return !t || t === '\\' || t === '[Empty]'; };
+function letterWeight(text) {
+  const t = String(text == null ? '' : text).trim();
+  let n;
+  try { n = (t.match(/[\p{L}\p{N}]/gu) || []).length; } catch (e) { n = t.replace(/[\s\W_]/g, '').length; }
+  return Math.max(1, n); // punctuation-only words still get a slice
+}
+// Lay `words` (in order) back to back over [start, end]; each gets a share proportional to its letters
+function timeWordsByLetters(words, start, end) {
+  const total = words.reduce((a, w) => a + letterWeight(w.text), 0);
+  const span = end - start;
+  let acc = 0;
+  words.forEach((w, i) => {
+    const s = start + span * acc / total;
+    acc += letterWeight(w.text);
+    w.startMs = Math.round(s);
+    w.endMs = i === words.length - 1 ? Math.round(end) : Math.round(start + span * acc / total);
+  });
+}
+// Re-time the word blocks of one line by letters. Background words keep their own range; blank (ghost) blocks stay where they are.
+function distributeLineByLetters(line) {
+  const ws = line.words;
+  if (!ws || !ws.length) return false;
+  const sig = () => ws.map(w => w.startMs + ':' + w.endMs).join('|');
+  const before = sig();
+  const byStart = (a, b) => a.startMs - b.startMs;
+  const main = ws.filter(w => !isBgWordObj(w)).sort(byStart), bg = ws.filter(isBgWordObj).sort(byStart);
+  const retime = (chan, s, e) => {
+    if (!chan.length) return;
+    if (!chan.some(isBlankWordObj)) { if (e > s) timeWordsByLetters(chan, s, e); return; }
+    let group = [];
+    const flush = () => {
+      if (group.length) { const gs = group[0].startMs, ge = group[group.length - 1].endMs; if (ge > gs) timeWordsByLetters(group, gs, ge); group = []; }
+    };
+    chan.forEach(w => { if (isBlankWordObj(w)) flush(); else group.push(w); });
+    flush();
+  };
+  if (!bg.length) retime(main, line.startMs, line.endMs);
+  else [main, bg].forEach(ch => { if (ch.length) retime(ch, Math.min(...ch.map(w => w.startMs)), Math.max(...ch.map(w => w.endMs))); });
+  return sig() !== before;
+}
+// Split word blocks that hold several words into one block per word. A line without word blocks gets them built from its text.
+// Returns how many word blocks were added.
+function splitWordsInLine(line, newId) {
+  if (!line.words || !line.words.length) {
+    const toks = (line.text || '').trim().split(/\s+/).filter(Boolean);
+    if (!toks.length || !(line.endMs > line.startMs)) return 0;
+    const isBg = !!(line.isBackground || line.role === 'x-bg');
+    line.words = toks.map(t => ({ id: newId(), text: t, startMs: 0, endMs: 0, ...(isBg ? { isBackground: true, role: 'x-bg' } : {}) }));
+    timeWordsByLetters(line.words, line.startMs, line.endMs);
+    return toks.length;
+  }
+  const out = [];
+  let added = 0;
+  line.words.forEach(w => {
+    const text = (w.text || '').trim();
+    const toks = text === '\\' ? [] : text.split(/\s+/).filter(Boolean);
+    if (toks.length < 2) { out.push(w); return; }
+    const parts = toks.map((t, i) => ({ ...w, id: i === 0 ? w.id : newId(), text: t })); // keeps agent / x-bg flags
+    timeWordsByLetters(parts, w.startMs, w.endMs);
+    out.push(...parts);
+    added += toks.length - 1;
+  });
+  if (added) line.words = out;
+  return added;
+}
+
+$('tool-auto-karaoke').onclick = () => {
+  const tgts = getToolTargetLines();
+  const newId = wordIdAllocator();
+  let made = 0, had = 0;
+  tgts.forEach(l => {
+    if (l.words && l.words.length) { had++; return; }
+    if (splitWordsInLine(l, newId)) made++;
+  });
+  const hint = had ? ` ${had} line${had > 1 ? 's' : ''} already ${had > 1 ? 'have' : 'has'} word blocks and ${had > 1 ? 'were' : 'was'} left as is (use "Distribute Words by Letters" to re-time them).` : '';
+  if (made) {
+    pushHistory(); renderTimeline();
+    showToast(`Generated word timings for ${made} line${made > 1 ? 's' : ''}, weighted by letter count.${hint}`, 'success', had ? 5600 : undefined);
+  } else if (had) {
+    showToast(`Nothing to generate: all ${had} line${had > 1 ? 's' : ''} already ${had > 1 ? 'have' : 'has'} word blocks. Use "Distribute Words by Letters" to re-time them, or "Clear All Word Timings" first to rebuild them from the text.`, 'info', 6500);
+  } else {
+    showToast('Nothing to generate: no lines with text', 'info');
+  }
+  $('tools-menu').classList.remove('open');
+};
+$('tool-split-words-in-lines').onclick = () => {
+  const tgts = getToolTargetLines();
+  const newId = wordIdAllocator();
+  let blocks = 0, touched = 0;
+  tgts.forEach(l => { const n = splitWordsInLine(l, newId); if (n) { blocks += n; touched++; } });
+  if (touched) {
+    pushHistory(); renderTimeline();
+    showToast(`Split words in ${touched} line${touched > 1 ? 's' : ''}: ${blocks} word block${blocks > 1 ? 's' : ''} added, timed by letter count`, 'success');
+  } else {
+    showToast('Nothing to split: every word block already holds a single word', 'info');
+  }
+  $('tools-menu').classList.remove('open');
+};
+$('tool-distribute-words-letters').onclick = () => {
+  const tgts = getToolTargetLines();
+  let n = 0;
+  tgts.forEach(l => { if (distributeLineByLetters(l)) n++; });
+  if (n) {
+    pushHistory(); renderTimeline();
+    showToast(`Re-timed the word blocks of ${n} line${n > 1 ? 's' : ''} by letter count`, 'success');
+  } else {
+    showToast('Nothing to re-time: no word blocks, or they already match', 'info');
+  }
+  $('tools-menu').classList.remove('open');
+};
+// END word blocks by letter count
+
 $('tool-fill-gaps').onclick=()=>{
   lines.forEach(c=>{if(c.words&&c.words.length){c.words[0].startMs=c.startMs;for(let i=0;i<c.words.length-1;i++)c.words[i].endMs=c.words[i+1].startMs;c.words[c.words.length-1].endMs=c.endMs;}});
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
@@ -3243,7 +3506,7 @@ function updateSelectionCount() {
     });
 
     if (label) {
-        label.textContent = checked.length === 0 ? "All / None" : `All / None (${checked.length})`;
+        label.textContent = checked.length === 0 ? "Select" : `Selected (${checked.length})`;
     }
     if (delLabel) {
         delLabel.textContent = checked.length === 0 ? "Delete Selected" : `Delete Selected (${checked.length})`;
@@ -3771,8 +4034,138 @@ function separateLineWordsForEdit(line) {
   };
 }
 
+// ── Line timing in the Edit Line modal (HH:MM:SS.xxx) ──
+const LINE_MIN_MS = 20;
+let editTimingOrig = { s: 0, e: 0 };
+
+function formatTimeHMS(ms) {
+  ms = Math.max(0, Math.round(Number(ms) || 0));
+  const h = Math.floor(ms / 3600000), m = Math.floor(ms / 60000) % 60, sc = Math.floor(ms / 1000) % 60, x = ms % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(sc).padStart(2, '0')}.${String(x).padStart(3, '0')}`;
+}
+
+// Accepts HH:MM:SS.xxx, MM:SS.xxx, SS.xxx (also "," as the decimal mark and plain seconds). Returns ms or null.
+function parseTimeInput(str) {
+  const t = String(str == null ? '' : str).trim().replace(',', '.');
+  if (!t) return null;
+  const m = /^(?:(?:(\d+):)?(\d+):)?(\d+)(?:\.(\d+))?$/.exec(t);
+  if (!m) return null;
+  const hasH = m[1] !== undefined, hasM = m[2] !== undefined;
+  const h = hasH ? parseInt(m[1], 10) : 0, mi = hasM ? parseInt(m[2], 10) : 0, sc = parseInt(m[3], 10);
+  if (hasM && sc >= 60) return null;
+  if (hasH && mi >= 60) return null;
+  const frac = m[4] ? Math.round(parseFloat('0.' + m[4]) * 1000) : 0;
+  return ((h * 60 + mi) * 60 + sc) * 1000 + frac;
+}
+
+// Moves the line's edges. A side passed as null is left alone.
+//  • extending an edge stretches the word(s) sitting on that edge
+//  • shrinking an edge compresses all words proportionally, so word blocks keep their relative layout
+function setLineTiming(line, newStart, newEnd) {
+  const ws = (line.words && line.words.length) ? line.words : null;
+  if (!ws) {
+    if (newStart != null) line.startMs = Math.max(0, Math.round(newStart));
+    if (newEnd != null) line.endMs = Math.round(newEnd);
+    return;
+  }
+  const extent = () => ({ s: Math.min(...ws.map(w => w.startMs)), e: Math.max(...ws.map(w => w.endMs)) });
+  const remap = (a0, a1, b0, b1) => {
+    const k = a1 > a0 ? (b1 - b0) / (a1 - a0) : 1;
+    ws.forEach(w => { w.startMs = Math.round(b0 + (w.startMs - a0) * k); w.endMs = Math.round(b0 + (w.endMs - a0) * k); });
+  };
+  let { s, e } = extent();
+  if (newStart != null) {
+    const ns = Math.max(0, Math.round(newStart));
+    if (ns < s) ws.forEach(w => { if (w.startMs === s) w.startMs = ns; });
+    else if (ns > s) remap(s, e, ns, e);
+  }
+  ({ s, e } = extent());
+  if (newEnd != null) {
+    const ne = Math.round(newEnd);
+    if (ne > e) ws.forEach(w => { if (w.endMs === e) w.endMs = ne; });
+    else if (ne < e) remap(s, e, s, ne);
+  }
+  ws.forEach(w => { if (w.endMs - w.startMs < LINE_MIN_MS) w.endMs = w.startMs + LINE_MIN_MS; });
+  const ex = extent();
+  if (newStart != null) line.startMs = ex.s;
+  if (newEnd != null) line.endMs = ex.e;
+}
+
+// Pure validation (no DOM). opts: { allowOverlap, duration }. Only the sides the user actually changed are checked.
+function validateLineTiming(line, allLines, startStr, endStr, orig, opts) {
+  const res = { ok: false, startMs: null, endMs: null, startChanged: false, endChanged: false, errors: [], warnings: [], badStart: false, badEnd: false };
+  const s = parseTimeInput(startStr), e = parseTimeInput(endStr);
+  if (s === null) { res.errors.push('Start time is not valid. Use HH:MM:SS.xxx'); res.badStart = true; }
+  if (e === null) { res.errors.push('End time is not valid. Use HH:MM:SS.xxx'); res.badEnd = true; }
+  if (res.errors.length) return res;
+
+  const idx = allLines.indexOf(line);
+  const prev = idx > 0 ? allLines[idx - 1] : null;
+  const next = (idx >= 0 && idx < allLines.length - 1) ? allLines[idx + 1] : null;
+  res.startChanged = s !== orig.s;
+  res.endChanged = e !== orig.e;
+  let ns = s, ne = e;
+
+  if (!opts.allowOverlap) {
+    if (res.startChanged && prev && ns < prev.endMs) {
+      res.warnings.push(`Start overlaps the previous line (it ends at ${formatTimeHMS(prev.endMs)}) and will be limited to that time. Turn on Overlap mode to allow it.`);
+      ns = prev.endMs;
+    }
+    if (res.endChanged && next && ne > next.startMs) {
+      res.warnings.push(`End overlaps the next line (it starts at ${formatTimeHMS(next.startMs)}) and will be limited to that time. Turn on Overlap mode to allow it.`);
+      ne = next.startMs;
+    }
+  }
+  if (opts.duration > 0 && res.endChanged && ne > opts.duration) {
+    res.warnings.push(`End is beyond the audio length (${formatTimeHMS(opts.duration)}) and will be limited to it.`);
+    ne = opts.duration;
+  }
+  if (ne - ns < LINE_MIN_MS) {
+    res.errors.push(`End must be at least ${LINE_MIN_MS} ms after Start.`);
+    res.badEnd = true;
+    return res;
+  }
+  res.startMs = ns; res.endMs = ne; res.ok = true;
+  return res;
+}
+
+function refreshEditTiming() {
+  const sIn = $('edit-time-start'), eIn = $('edit-time-end');
+  if (!sIn || !eIn || !editingLine) return null;
+  const res = validateLineTiming(editingLine, lines, sIn.value, eIn.value, editTimingOrig, { allowOverlap: allowLineOverlap, duration });
+  sIn.classList.toggle('invalid', res.badStart);
+  eIn.classList.toggle('invalid', res.badEnd);
+  const st = $('edit-overlap-state');
+  if (st) st.textContent = allowLineOverlap ? 'ON' : 'OFF';
+  const durEl = $('edit-time-dur');
+  if (durEl) {
+    const a = res.ok ? res.startMs : parseTimeInput(sIn.value), b = res.ok ? res.endMs : parseTimeInput(eIn.value);
+    durEl.textContent = (a !== null && b !== null && b >= a) ? ((b - a) / 1000).toFixed(3) + 's' : '–';
+  }
+  const msg = $('edit-time-msg');
+  if (msg) {
+    msg.innerHTML = res.errors.map(t => `<div class="msg-error"><i class="fas fa-exclamation-circle"></i> ${escapeHtml(t)}</div>`).join('')
+      + res.warnings.map(t => `<div class="msg-warn"><i class="fas fa-exclamation-triangle"></i> ${escapeHtml(t)}</div>`).join('');
+  }
+  return res;
+}
+
+['edit-time-start', 'edit-time-end'].forEach(id => {
+  const el = $(id);
+  el.addEventListener('input', () => refreshEditTiming());
+  el.addEventListener('blur', () => {
+    const ms = parseTimeInput(el.value);
+    if (ms !== null) { el.value = formatTimeHMS(ms); refreshEditTiming(); }
+  });
+  el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('et-apply').click(); } });
+});
+
 function openEditTextModal(line) {
   editingLine = line;
+  editTimingOrig = { s: Math.round(line.startMs), e: Math.round(line.endMs) };
+  $('edit-time-start').value = formatTimeHMS(line.startMs);
+  $('edit-time-end').value = formatTimeHMS(line.endMs);
+  refreshEditTiming();
   const splitData = separateLineWordsForEdit(line);
 
   if ($('edit-bg-start-input')) $('edit-bg-start-input').value = splitData.startBg;
@@ -3838,6 +4231,18 @@ $('et-apply').onclick = () => {
   if (!editingLine) {
     $('edit-text-modal').style.display = 'none';
     return;
+  }
+
+  // Line timing (Start / End). Applied first so the text edit below maps onto the new timestamps.
+  const tv = refreshEditTiming();
+  if (!tv || !tv.ok) {
+    const bad = (tv && tv.badStart) ? $('edit-time-start') : $('edit-time-end');
+    if (bad) bad.focus();
+    return; // keep the modal open so the problem can be fixed
+  }
+  if (tv.startChanged || tv.endChanged) {
+    setLineTiming(editingLine, tv.startChanged ? tv.startMs : null, tv.endChanged ? tv.endMs : null);
+    if (tv.warnings.length) showToast('Line time was limited to avoid overlapping neighbouring lines (turn on Overlap mode to allow it)', 'info', 4200);
   }
 
   const showStart = $('edit-bg-start-section') && $('edit-bg-start-section').style.display !== 'none';
@@ -4329,6 +4734,25 @@ $('btn-toggle-waveform').onclick = () => {
     saveSession();
 };
 
+function syncOverlapToggle() {
+    const b = $('btn-allow-overlap');
+    if (!b) return;
+    b.setAttribute('aria-pressed', String(allowLineOverlap));
+    b.title = allowLineOverlap
+        ? 'Overlap mode: ON. Lines can be dragged or edited past the previous/next line. Click to turn off.'
+        : 'Overlap mode: OFF. Lines stay within the previous/next line. Click to allow overlapping lines.';
+}
+$('btn-allow-overlap').onclick = () => {
+    allowLineOverlap = !allowLineOverlap;
+    savePrefs({ allowLineOverlap });
+    syncOverlapToggle();
+    if ($('edit-text-modal').style.display !== 'none') refreshEditTiming();
+    showToast(allowLineOverlap
+        ? 'Overlap mode ON: lines can overlap the previous/next line when editing'
+        : 'Overlap mode OFF: lines are limited by the previous/next line', 'info');
+};
+syncOverlapToggle();
+
 $('btn-toggle-highlight').onclick = () => {
     isWordHighlightEnabled = !isWordHighlightEnabled;
     $('btn-toggle-highlight').style.color = isWordHighlightEnabled ? 'var(--accent)' : 'var(--text-muted)';
@@ -4338,7 +4762,8 @@ $('btn-toggle-highlight').onclick = () => {
 
 // Prev/Next Line
 function centerActiveLine() {
-    const active = document.querySelector('.timeline-track.active');
+    const primary = activeLineId != null ? $(`tc-${activeLineId}`) : null;
+    const active = (primary && primary.classList.contains('active')) ? primary : document.querySelector('.timeline-track.active');
     if (active) {
         active.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
@@ -4372,7 +4797,7 @@ function jumpLines(delta) {
     // and we press "Next", it should go to index 0.
     if (activeIdx === -1 && delta > 0) targetIdx = delta - 1;
 
-    seekMs(lines[targetIdx].startMs);
+    seekMs(lines[targetIdx].startMs, lines[targetIdx].id);
     setTimeout(centerActiveLine, 50);
 }
 
@@ -4666,7 +5091,7 @@ $('jl-inc').onclick = () => {
 $('jl-apply').onclick = () => {
     const val = parseInt($('jump-line-input').value);
     if (!isNaN(val) && val > 0 && val <= lines.length) {
-        seekMs(lines[val - 1].startMs);
+        seekMs(lines[val - 1].startMs, lines[val - 1].id);
         setTimeout(centerActiveLine, 50);
         $('jump-line-modal').style.display = 'none';
         $('jump-line-input').value = '';
@@ -4711,7 +5136,7 @@ $('jw-apply').onclick = () => {
                 const wordIdx = val - count - 1;
                 const word = line.words[wordIdx];
                 if (word) {
-                    seekMs(word.startMs);
+                    seekMs(word.startMs, line.id, word);
                     setTimeout(centerActiveLine, 50);
                     $('jump-word-modal').style.display = 'none';
                     $('jump-word-input').value = '';

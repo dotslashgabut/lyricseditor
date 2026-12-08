@@ -221,9 +221,13 @@
           ws.push({ text: t, start: w.startMs / 1000, end: w.endMs / 1000, bg: lineBg || !!(w.isBackground || w.role === 'x-bg') });
         }
       } else if ((l.text || '').trim()) {
+        // No word blocks: estimate the timing by letter count (long words get more time)
         const toks = l.text.trim().split(/\s+/);
-        const s = l.startMs / 1000, e = Math.max(l.endMs / 1000, s + 0.2), d = (e - s) / toks.length;
-        toks.forEach((t, i) => ws.push({ text: t, start: s + d * i, end: s + d * (i + 1), bg: lineBg }));
+        const s = l.startMs / 1000, e = Math.max(l.endMs / 1000, s + 0.2);
+        const wt = toks.map(t => { let n; try { n = (t.match(/[\p{L}\p{N}]/gu) || []).length; } catch (err) { n = t.length; } return Math.max(1, n); });
+        const total = wt.reduce((a, b) => a + b, 0);
+        let acc = 0;
+        toks.forEach((t, i) => { const ws0 = s + (e - s) * acc / total; acc += wt[i]; ws.push({ text: t, start: ws0, end: s + (e - s) * acc / total, bg: lineBg }); });
       }
       if (!ws.length) continue; // empty lines only mark gaps
       ws.forEach(w => { if (!(w.end > w.start)) w.end = w.start + 0.08; });
