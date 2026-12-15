@@ -207,6 +207,39 @@
     });
   }
 
+  // Contiguous BG words (end→start gap <= 15ms) appear together as one phrase while highlighting per-word;
+  // BG words separated by a time gap (> 15ms) split into separate timed blocks so they appear only at their own timestamps.
+  const BG_CONTIGUOUS_TOLERANCE = 0.015; // seconds (15ms)
+
+  function buildBgBlocks(bgWords) {
+    if (!bgWords || !bgWords.length) return [];
+    const sortedBg = bgWords.slice().sort((a, b) => a.start - b.start || a.end - b.end);
+    const groups = [];
+    let curGroup = [sortedBg[0]];
+    let curEnd = sortedBg[0].end;
+
+    for (let i = 1; i < sortedBg.length; i++) {
+      const w = sortedBg[i];
+      if (w.start - curEnd > BG_CONTIGUOUS_TOLERANCE) {
+        groups.push(curGroup);
+        curGroup = [w];
+        curEnd = w.end;
+      } else {
+        curGroup.push(w);
+        if (w.end > curEnd) curEnd = w.end;
+      }
+    }
+    groups.push(curGroup);
+
+    return groups.map(grp => ({
+      start: Math.min(...grp.map(w => w.start)),
+      end: Math.max(...grp.map(w => w.end)),
+      words: finalizeWords(grp),
+      isBg: true,
+      bgLines: []
+    }));
+  }
+
   function buildData(src) {
     const sorted = (src || []).slice().sort((a, b) => a.startMs - b.startMs);
     const built = [];
@@ -222,27 +255,38 @@
         }
       } else if ((l.text || '').trim()) {
         // No word blocks: estimate the timing by letter count (long words get more time)
-        const toks = l.text.trim().split(/\s+/);
-        const s = l.startMs / 1000, e = Math.max(l.endMs / 1000, s + 0.2);
-        const wt = toks.map(t => { let n; try { n = (t.match(/[\p{L}\p{N}]/gu) || []).length; } catch (err) { n = t.length; } return Math.max(1, n); });
-        const total = wt.reduce((a, b) => a + b, 0);
-        let acc = 0;
-        toks.forEach((t, i) => { const ws0 = s + (e - s) * acc / total; acc += wt[i]; ws.push({ text: t, start: ws0, end: s + (e - s) * acc / total, bg: lineBg }); });
+        const rawToks = l.text.trim().split(/\s+/);
+        let inParen = false;
+        const parsedToks = [];
+        for (const rawT of rawToks) {
+          let t = rawT;
+          let opens = 0, closes = 0;
+          while (t.startsWith('(')) { opens++; t = t.slice(1); }
+          while (t.endsWith(')')) { closes++; t = t.slice(0, -1); }
+          if (opens > 0) inParen = true;
+          const isTokBg = lineBg || inParen;
+          if (t) parsedToks.push({ text: t, bg: isTokBg });
+          if (closes > 0) inParen = false;
+        }
+        if (parsedToks.length) {
+          const s = l.startMs / 1000, e = Math.max(l.endMs / 1000, s + 0.2);
+          const wt = parsedToks.map(tk => { let n; try { n = (tk.text.match(/[\p{L}\p{N}]/gu) || []).length; } catch (err) { n = tk.text.length; } return Math.max(1, n); });
+          const total = wt.reduce((a, b) => a + b, 0);
+          let acc = 0;
+          parsedToks.forEach((tk, i) => {
+            const ws0 = s + (e - s) * acc / total;
+            acc += wt[i];
+            ws.push({ text: tk.text, start: ws0, end: s + (e - s) * acc / total, bg: tk.bg });
+          });
+        }
       }
       if (!ws.length) continue; // empty lines only mark gaps
       ws.forEach(w => { if (!(w.end > w.start)) w.end = w.start + 0.08; });
 
       const mainW = ws.filter(w => !w.bg);
       const bgW = ws.filter(w => w.bg).map(w => Object.assign({}, w, { text: w.text.replace(/^\(+/, '').replace(/\)+$/, '') })).filter(w => w.text);
+      const bgBlocks = buildBgBlocks(bgW);
 
-      let bgBlock = null;
-      if (bgW.length) {
-        bgBlock = {
-          start: Math.min(...bgW.map(w => w.start)),
-          end: Math.max(...bgW.map(w => w.end)),
-          words: finalizeWords(bgW), isBg: true, bgLines: []
-        };
-      }
       if (mainW.length) {
         const start = Math.min(l.startMs / 1000, mainW[0].start);
         const end = Math.max(l.endMs / 1000, mainW[mainW.length - 1].end);
@@ -250,14 +294,14 @@
         const part = (l.songPart || '').trim();
         if (part && part !== lastPart) line.part = part;
         lastPart = part;
-        if (bgBlock) {
+        for (const bgBlock of bgBlocks) {
           line.bgLines.push(bgBlock);
           line.start = Math.min(line.start, bgBlock.start);
           line.end = Math.max(line.end, bgBlock.end);
         }
         built.push(line);
-      } else if (bgBlock) {
-        built.push(bgBlock); // standalone background-vocal line
+      } else if (bgBlocks.length) {
+        for (const bgBlock of bgBlocks) built.push(bgBlock); // standalone background-vocal block(s)
       }
     }
     built.sort((a, b) => a.start - b.start);
@@ -276,6 +320,9 @@
     }
     for (let i = 0; i < merged.length; i++) {
       const cur = merged[i], next = merged[i + 1];
+      if (cur.bgLines && cur.bgLines.length > 1) {
+        cur.bgLines.sort((a, b) => a.start - b.start || a.end - b.end);
+      }
       if (next && cur.end > next.start + 0.25 && (cur.end - cur.start > 15)) cur.end = next.start;
     }
     return merged;
@@ -826,7 +873,15 @@
 
         let standaloneBgVis = 1;
         if (lineObj.isBg) {
-          const fadeIn = 0.24, fadeOut = 0.28;
+          let fadeIn = 0.24, fadeOut = 0.28;
+          const prevL = i > 0 ? lines[i - 1] : null;
+          const nextL = i + 1 < lines.length ? lines[i + 1] : null;
+          if (prevL && prevL.isBg && lineObj.start >= prevL.end) {
+            fadeIn = Math.min(fadeIn, Math.max(0.03, (lineObj.start - prevL.end) * 0.48));
+          }
+          if (nextL && nextL.isBg && nextL.start >= lineObj.end) {
+            fadeOut = Math.min(fadeOut, Math.max(0.03, (nextL.start - lineObj.end) * 0.48));
+          }
           if (trackTime >= lineObj.start - fadeIn && trackTime <= lineObj.end + fadeOut) {
             if (trackTime < lineObj.start) standaloneBgVis = easeOutCubic((trackTime - (lineObj.start - fadeIn)) / fadeIn);
             else if (trackTime > lineObj.end) standaloneBgVis = 1 - easeInOutQuad((trackTime - lineObj.end) / fadeOut);
@@ -853,8 +908,18 @@
           const bgSize = Math.max(11, Math.round(baseLyricSize * 0.5));
           const bgRowStep = bgSize * 1.22;
           ctx.font = `600 ${bgSize}px ${displayFont}`;
-          for (const bgLine of lineObj.bgLines) {
-            const fadeIn = 0.24, fadeOut = 0.28;
+          const bgs = lineObj.bgLines;
+          for (let bi = 0; bi < bgs.length; bi++) {
+            const bgLine = bgs[bi];
+            const prevBg = bi > 0 ? bgs[bi - 1] : null;
+            const nextBg = bi + 1 < bgs.length ? bgs[bi + 1] : null;
+            let fadeIn = 0.24, fadeOut = 0.28;
+            if (prevBg && bgLine.start >= prevBg.end) {
+              fadeIn = Math.min(fadeIn, Math.max(0.03, (bgLine.start - prevBg.end) * 0.48));
+            }
+            if (nextBg && nextBg.start >= bgLine.end) {
+              fadeOut = Math.min(fadeOut, Math.max(0.03, (nextBg.start - bgLine.end) * 0.48));
+            }
             let vis = 0;
             if (trackTime >= bgLine.start - fadeIn && trackTime <= bgLine.end + fadeOut) {
               if (trackTime < bgLine.start) vis = easeOutCubic((trackTime - (bgLine.start - fadeIn)) / fadeIn);
@@ -1185,24 +1250,106 @@
   }
 
   let lastCW = 0, lastCH = 0, lastDpr = 0;
-  function resize() {
-    if (!stage) return;
-    const r = stage.getBoundingClientRect();
-    lastCW = stage.clientWidth; lastCH = stage.clientHeight; lastDpr = dpr();
-    if (r.width < 2 || r.height < 2) return;
-    let W = Math.max(2, Math.round(r.width * dpr())), H = Math.max(2, Math.round(r.height * dpr()));
+  let fsResizeTimers = [];
+  let appliedBoxW = '', appliedBoxH = '';
+  const nativeFsEl = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+
+  function clearFsResizeTimers() {
+    while (fsResizeTimers.length) clearTimeout(fsResizeTimers.pop());
+  }
+  function scheduleSettledResizes() {
+    clearFsResizeTimers();
+    [16, 60, 140, 280, 500, 850].forEach(ms => {
+      fsResizeTimers.push(setTimeout(() => { if (isOpen) resize(true); }, ms));
+    });
+  }
+  function stageRectSize() {
+    const docEl = document.documentElement;
+    const vv = window.visualViewport;
+    const unzoomedVv = vv && (!vv.scale || Math.abs(vv.scale - 1) < 0.02);
+    const r = stage ? stage.getBoundingClientRect() : { width: 0, height: 0 };
+    const inStageFs = !!stage && nativeFsEl() === stage;
+    let w = Math.max(
+      window.innerWidth || 0,
+      docEl ? (docEl.clientWidth || 0) : 0,
+      unzoomedVv ? Math.round(vv.width) : 0,
+      inStageFs ? Math.round(r.width || 0) : 0
+    );
+    let h = Math.max(
+      window.innerHeight || 0,
+      docEl ? (docEl.clientHeight || 0) : 0,
+      unzoomedVv ? Math.round(vv.height) : 0,
+      inStageFs ? Math.round(r.height || 0) : 0
+    );
+    if (inStageFs) {
+      const ow = window.outerWidth || 0, oh = window.outerHeight || 0;
+      const dprVal = window.devicePixelRatio || 1;
+      const sw = (window.screen && window.screen.width) || 0;
+      const sh = (window.screen && window.screen.height) || 0;
+      if (ow > 0 && oh > h && Math.abs(ow - w) <= 4) {
+        h = Math.max(h, oh);
+      }
+      if (sw > 0 && sh > h && Math.abs(sw - w) <= 4) {
+        h = Math.max(h, sh);
+      } else if (sw > 0 && sh > 0 && dprVal > 0 && Math.abs(Math.round(sw / dprVal) - w) <= 4) {
+        h = Math.max(h, Math.round(sh / dprVal));
+      }
+    }
+    if ((w <= 0 || h <= 0) && stage) {
+      if (w <= 0) w = r.width || stage.clientWidth || 0;
+      if (h <= 0) h = r.height || stage.clientHeight || 0;
+    }
+    return { w, h };
+  }
+  function syncViewportBox(w, h) {
+    if (!stage || nativeFsEl() !== stage) {
+      if (appliedBoxW || appliedBoxH) clearViewportBox();
+      return;
+    }
+    if (w > 0 && h > 0) {
+      const ws = Math.round(w) + 'px', hs = Math.round(h) + 'px';
+      if (ws === appliedBoxW && hs === appliedBoxH) return;
+      appliedBoxW = ws;
+      appliedBoxH = hs;
+      stage.style.setProperty('width', ws, 'important');
+      stage.style.setProperty('height', hs, 'important');
+    }
+  }
+  function clearViewportBox() {
+    appliedBoxW = '';
+    appliedBoxH = '';
+    [overlay, stage].forEach(el => {
+      if (el && el.style) {
+        el.style.removeProperty('width');
+        el.style.removeProperty('height');
+      }
+    });
+  }
+  function resize(drawImmediate = false) {
+    if (!stage || !canvas) return false;
+    const { w, h } = stageRectSize();
+    if (isOpen) syncViewportBox(w, h);
+    const curDpr = dpr();
+    lastCW = Math.round(w * 100);
+    lastCH = Math.round(h * 100);
+    lastDpr = curDpr;
+    if (w < 2 || h < 2) return false;
+    let W = Math.max(2, Math.round(w * curDpr)), H = Math.max(2, Math.round(h * curDpr));
     const m = Math.max(W, H);
     if (m > 2560) { const k = 2560 / m; W = Math.round(W * k); H = Math.round(H * k); }
-    if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; invalidate(); }
+    if (canvas.width !== W || canvas.height !== H) {
+      canvas.width = W;
+      canvas.height = H;
+      invalidate();
+      if (drawImmediate && isOpen) drawCurrentFrame(true);
+      return true;
+    }
+    return false;
   }
 
-  function frame() {
-    if (!isOpen) return;
-    rafId = requestAnimationFrame(frame);
+  function drawCurrentFrame(force = false) {
     const b = ctxBridge();
-    if (!b) return;
-
-    if (stage.clientWidth !== lastCW || stage.clientHeight !== lastCH || dpr() !== lastDpr) resize();
+    if (!b || !c2d || !canvas.width || !canvas.height) return;
 
     if (b.lines !== dataSrcRef || b.lines.length !== dataSrcLen) {
       dataSrcRef = b.lines; dataSrcLen = b.lines.length;
@@ -1221,7 +1368,7 @@
     if (tt !== lastTimeText) { $('lp-time').textContent = tt; lastTimeText = tt; }
 
     const key = Math.round(ms) + '|' + canvas.width + 'x' + canvas.height + '|' + rev;
-    if (!playing && !needsDraw && key === lastKey) return;
+    if (!force && !playing && !needsDraw && key === lastKey) return;
     lastKey = key; needsDraw = false;
 
     if (playing) tGlobalFrozen = performance.now() / 1000;
@@ -1237,24 +1384,113 @@
     });
   }
 
-  // Native fullscreen (falls back to the CSS full-viewport overlay when unavailable)
-  const nativeFsEl = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+  function frame() {
+    if (!isOpen) return;
+    rafId = requestAnimationFrame(frame);
+    const { w, h } = stageRectSize();
+    if (Math.round(w * 100) !== lastCW || Math.round(h * 100) !== lastCH || dpr() !== lastDpr) resize(false);
+    drawCurrentFrame(false);
+  }
+
+  let previewOwnedFs = false;
+  let closeTimer = 0, closeFsWaitTimer = 0, closeRafId = 0, activeExitFsHandler = null;
+  function clearClosePending() {
+    if (closeTimer) { clearTimeout(closeTimer); closeTimer = 0; }
+    if (closeFsWaitTimer) { clearTimeout(closeFsWaitTimer); closeFsWaitTimer = 0; }
+    if (closeRafId) { cancelAnimationFrame(closeRafId); closeRafId = 0; }
+    if (activeExitFsHandler) {
+      document.removeEventListener('fullscreenchange', activeExitFsHandler);
+      document.removeEventListener('webkitfullscreenchange', activeExitFsHandler);
+      activeExitFsHandler = null;
+    }
+  }
+  function syncStageBackground() {
+    const th = getTheme();
+    [overlay, stage].forEach(el => {
+      if (el && el.style && typeof el.style.setProperty === 'function') {
+        el.style.setProperty('--lp-bg-top', th.bgTop);
+        el.style.setProperty('--lp-bg-bottom', th.bgBottom);
+      }
+    });
+  }
+
+  // Native fullscreen on #lp-stage so the main editor DOM behind the overlay is never mutated
+  function syncFsButtonUI() {
+    const on = !!nativeFsEl();
+    const btn = $('lp-fs-btn');
+    if (btn) { btn.innerHTML = `<i class="fas ${on ? 'fa-compress' : 'fa-expand'}"></i>`; btn.title = on ? 'Exit fullscreen' : 'Fullscreen'; }
+  }
   function enterNativeFs() {
-    const req = stage.requestFullscreen || stage.webkitRequestFullscreen;
-    if (!req) return;
-    try { const p = req.call(stage); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+    const req = stage && (stage.requestFullscreen || stage.webkitRequestFullscreen);
+    if (!req) return null;
+    try {
+      previewOwnedFs = true;
+      const p = req.call(stage);
+      return (p && typeof p.then === 'function') ? p : Promise.resolve();
+    } catch (e) {
+      previewOwnedFs = false;
+      return null;
+    }
   }
   function exitNativeFs() {
     const ex = document.exitFullscreen || document.webkitExitFullscreen;
-    if (!ex || !nativeFsEl()) return;
-    try { const p = ex.call(document); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+    if (!ex || !nativeFsEl() || !previewOwnedFs) return null;
+    previewOwnedFs = false;
+    try {
+      const p = ex.call(document);
+      if (p && typeof p.then === 'function') {
+        p.catch(() => {});
+        return p;
+      }
+      return Promise.resolve();
+    } catch (e) {
+      return null;
+    }
   }
-  function toggleNativeFs() { if (nativeFsEl() === stage) exitNativeFs(); else enterNativeFs(); }
+  function requestPreviewFs() {
+    const p = enterNativeFs();
+    if (!p) {
+      syncFsButtonUI();
+      return;
+    }
+    p.then(() => {
+      if (!isOpen) {
+        previewOwnedFs = false;
+        const ex = document.exitFullscreen || document.webkitExitFullscreen;
+        if (ex && nativeFsEl() === stage) { try { ex.call(document); } catch (_) {} }
+        return;
+      }
+      syncFsButtonUI();
+      resize(true);
+      scheduleSettledResizes();
+    }).catch(() => {
+      previewOwnedFs = false;
+      syncFsButtonUI();
+    });
+  }
+  function toggleNativeFs() {
+    if (nativeFsEl()) {
+      previewOwnedFs = false;
+      clearViewportBox();
+      const ex = document.exitFullscreen || document.webkitExitFullscreen;
+      if (ex) { try { const p = ex.call(document); if (p && p.catch) p.catch(() => {}); } catch (e) {} }
+    } else {
+      requestPreviewFs();
+    }
+  }
   function onFsChange() {
-    const on = nativeFsEl() === stage;
-    const btn = $('lp-fs-btn');
-    if (btn) { btn.innerHTML = `<i class="fas ${on ? 'fa-compress' : 'fa-expand'}"></i>`; btn.title = on ? 'Exit fullscreen (F)' : 'Fullscreen (F)'; }
-    if (isOpen) { resize(); invalidate(); }
+    const fsEl = nativeFsEl();
+    if (!fsEl) {
+      previewOwnedFs = false;
+      clearViewportBox();
+    } else if (!isOpen && fsEl === stage) {
+      previewOwnedFs = false;
+      const ex = document.exitFullscreen || document.webkitExitFullscreen;
+      if (ex) { try { ex.call(document); } catch (_) {} }
+      return;
+    }
+    syncFsButtonUI();
+    if (isOpen) { resize(true); invalidate(); scheduleSettledResizes(); }
   }
   document.addEventListener('fullscreenchange', onFsChange);
   document.addEventListener('webkitfullscreenchange', onFsChange);
@@ -1271,35 +1507,118 @@
     if (isOpen) return;
     const b = ctxBridge();
     if (!b) return;
+    clearClosePending();
     isOpen = true;
     prevFocus = document.activeElement;
+    syncStageBackground();
+
+    const wasHidden = overlay.hidden;
+    if (wasHidden) overlay.classList.remove('lp-visible');
+    overlay.classList.remove('lp-closing');
     overlay.hidden = false;
     overlay.setAttribute('aria-hidden', 'false');
     document.documentElement.classList.add('lp-open');
+
     dataSrcRef = null; lastKey = ''; lastPlayIcon = null; lastTimeText = '';
     syncSettingsUI();
     updateCoverUI();
     loadFonts();
-    enterNativeFs();
-    resize();
+
+    // Draw initial frame synchronously before reveal & fullscreen so there is never an unpainted frame
+    clearViewportBox();
+    resize(false);
     invalidate();
-    showUI();
+    drawCurrentFrame(true);
+
+    void overlay.offsetWidth;
+    overlay.classList.add('lp-visible');
     stage.focus({ preventScroll: true });
-    rafId = requestAnimationFrame(frame);
     if (!b.lines.length && typeof window.showToast === 'function') window.showToast('No lyrics loaded yet — the preview will be empty.', 'info');
+
+    syncFsButtonUI();
+    showUI();
+    cancelAnimationFrame(rafId);
+    rafId = requestAnimationFrame(frame);
+
+    if (nativeFsEl()) {
+      previewOwnedFs = false;
+      scheduleSettledResizes();
+    } else {
+      requestPreviewFs();
+    }
+  }
+
+  function finalizeClosePreview() {
+    clearClosePending();
+    if (isOpen) return;
+    overlay.classList.remove('lp-visible', 'lp-closing');
+    clearViewportBox();
+    overlay.hidden = true;
+    overlay.setAttribute('aria-hidden', 'true');
+    document.documentElement.classList.remove('lp-open');
+    if (typeof window.flushPendingTimelineResize === 'function') window.flushPendingTimelineResize();
+    if (prevFocus && prevFocus.focus) { try { prevFocus.focus({ preventScroll: true }); } catch (e) {} }
+  }
+  function beginOverlayFadeOut() {
+    if (isOpen) return;
+    clearViewportBox();
+    overlay.classList.remove('lp-visible');
+    overlay.classList.add('lp-closing');
+    closeTimer = setTimeout(finalizeClosePreview, 175);
   }
 
   function closePreview() {
     if (!isOpen) return;
     isOpen = false;
+    clearClosePending();
     cancelAnimationFrame(rafId);
     clearTimeout(uiTimer);
+    clearFsResizeTimers();
+    stage.classList.remove('lp-ui');
     $('lp-settings').classList.remove('open');
-    exitNativeFs();
-    overlay.hidden = true;
-    overlay.setAttribute('aria-hidden', 'true');
-    document.documentElement.classList.remove('lp-open');
-    if (prevFocus && prevFocus.focus) { try { prevFocus.focus({ preventScroll: true }); } catch (e) {} }
+
+    const exitingFs = !!(previewOwnedFs && nativeFsEl());
+    if (!exitingFs) {
+      beginOverlayFadeOut();
+      return;
+    }
+
+    let done = false;
+    const onFsExited = () => {
+      if (done || isOpen) return;
+      if (nativeFsEl()) return;
+      done = true;
+      if (activeExitFsHandler) {
+        document.removeEventListener('fullscreenchange', activeExitFsHandler);
+        document.removeEventListener('webkitfullscreenchange', activeExitFsHandler);
+        activeExitFsHandler = null;
+      }
+      if (closeFsWaitTimer) { clearTimeout(closeFsWaitTimer); closeFsWaitTimer = 0; }
+      clearViewportBox();
+      closeRafId = requestAnimationFrame(() => {
+        closeRafId = 0;
+        if (!isOpen) beginOverlayFadeOut();
+      });
+    };
+    activeExitFsHandler = onFsExited;
+    document.addEventListener('fullscreenchange', onFsExited);
+    document.addEventListener('webkitfullscreenchange', onFsExited);
+    closeFsWaitTimer = setTimeout(() => {
+      if (done || isOpen) return;
+      done = true;
+      if (activeExitFsHandler) {
+        document.removeEventListener('fullscreenchange', activeExitFsHandler);
+        document.removeEventListener('webkitfullscreenchange', activeExitFsHandler);
+        activeExitFsHandler = null;
+      }
+      closeFsWaitTimer = 0;
+      beginOverlayFadeOut();
+    }, 240);
+
+    const p = exitNativeFs();
+    if (p && typeof p.then === 'function') {
+      p.then(onFsExited, onFsExited);
+    }
   }
 
   function seekFromPointer(e) {
@@ -1336,6 +1655,7 @@
     $('lp-accent-hex').value = S.customAccent;
     $('lp-bg-color').value = S.customBg.toLowerCase();
     $('lp-bg-hex').value = S.customBg;
+    syncStageBackground();
   }
   function setOffset(v) {
     const n = clamp(Math.round((parseFloat(v) || 0) * 100) / 100, -5, 5);
@@ -1367,6 +1687,7 @@
         S[key] = '#' + h.map(n => n.toString(16).padStart(2, '0')).join('').toUpperCase();
         $(pickId).value = S[key].toLowerCase();
         if (!fromText) $(hexId).value = S[key];
+        syncStageBackground();
         saveSettings(); invalidate();
       };
       $(pickId).addEventListener('input', e => apply(e.target.value, false));
@@ -1451,8 +1772,9 @@
     });
     stage.addEventListener('pointermove', showUI);
     stage.addEventListener('pointerdown', showUI);
-    window.addEventListener('resize', () => { if (isOpen) resize(); });
-    if (window.ResizeObserver) new ResizeObserver(() => { if (isOpen) resize(); }).observe(stage);
+    window.addEventListener('resize', () => { if (isOpen) resize(true); });
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', () => { if (isOpen) resize(true); });
+    if (window.ResizeObserver) new ResizeObserver(() => { if (isOpen) resize(true); }).observe(stage);
 
     // Keyboard: while the preview is open it owns the keyboard (so editor shortcuts can't edit lyrics behind it)
     document.addEventListener('keydown', e => {
@@ -1479,7 +1801,6 @@
       else if (e.key === 'ArrowUp') { e.preventDefault(); if (typeof window.jumpLines === 'function') window.jumpLines(-1); invalidate(); }
       else if (e.key === 'ArrowDown') { e.preventDefault(); if (typeof window.jumpLines === 'function') window.jumpLines(1); invalidate(); }
       else if (k === 's') { $('lp-settings').classList.toggle('open'); }
-      else if (k === 'f') { toggleNativeFs(); }
       else if (k === 'v') { closePreview(); return; }
       showUI();
     }, true);

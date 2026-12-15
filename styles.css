@@ -34,6 +34,7 @@ html, body {
     display: flex;
     flex-direction: column;
     height: 100vh;
+    height: 100dvh;
     margin: 0;
     padding: 0;
     overflow: hidden;
@@ -368,6 +369,7 @@ html, body {
 
 .timeline-scroll-area {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
     padding-right: 6px;
@@ -377,10 +379,129 @@ html, body {
     scrollbar-gutter: stable;
 }
 
-.timeline-scroll-area::-webkit-scrollbar { width: 6px; }
+.timeline-scroll-area.timeline-expanded {
+    overflow-x: auto;
+    align-items: flex-start;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+}
+
+.timeline-scroll-area.timeline-expanded > .timeline-track,
+.timeline-scroll-area.timeline-expanded > .add-line-wrapper {
+    width: var(--timeline-track-width, calc(var(--timeline-scale, 1) * 100%));
+    min-width: var(--timeline-track-width, calc(var(--timeline-scale, 1) * 100%));
+    flex-shrink: 0;
+}
+
+.timeline-scroll-area::-webkit-scrollbar { width: 6px; height: 0px; }
 .timeline-scroll-area::-webkit-scrollbar-track { background: transparent; }
 .timeline-scroll-area::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
 .timeline-scroll-area::-webkit-scrollbar-thumb:hover { background: #555; }
+
+/* ── Expand Width Toggle & Horizontal Bar ── */
+.width-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 30px;
+    padding: 0 9px;
+    background: var(--bg-dark);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-muted);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+    flex-shrink: 0;
+    white-space: nowrap;
+    text-transform: none;
+    letter-spacing: 0;
+    transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease, transform 0.1s ease;
+}
+
+.width-toggle-btn i {
+    font-size: 10.5px;
+    line-height: 1;
+    pointer-events: none;
+}
+
+.width-toggle-btn:hover {
+    background: var(--bg-panel-hover);
+    color: var(--text-main);
+    border-color: #555;
+}
+
+.width-toggle-btn:active {
+    transform: scale(0.94);
+}
+
+.width-toggle-btn.active,
+.width-toggle-btn[aria-pressed="true"] {
+    background: rgba(255, 107, 0, 0.14);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+
+.width-toggle-btn:focus-visible {
+    outline: 2px solid rgba(255, 107, 0, 0.65);
+    outline-offset: 1px;
+}
+
+.timeline-hbar {
+    flex: 0 0 auto;
+    width: 100%;
+    padding: 2px 0 0;
+    user-select: none;
+    touch-action: none;
+}
+
+.timeline-hbar-track {
+    position: relative;
+    width: 100%;
+    height: 12px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    cursor: pointer;
+    overflow: hidden;
+    touch-action: none;
+}
+
+.timeline-hbar-thumb {
+    position: absolute;
+    top: 1px;
+    bottom: 1px;
+    left: 0;
+    min-width: 36px;
+    background: rgba(255, 107, 0, 0.55);
+    border-radius: 999px;
+    cursor: grab;
+    transition: background 0.15s ease;
+    touch-action: none;
+    will-change: transform, width;
+}
+
+.timeline-hbar-track:hover .timeline-hbar-thumb,
+.timeline-hbar.dragging .timeline-hbar-thumb {
+    background: var(--accent);
+}
+
+.timeline-hbar.dragging .timeline-hbar-thumb {
+    cursor: grabbing;
+}
+
+@media (pointer: coarse), (max-width: 768px) {
+    .editor-container {
+        padding: 10px 12px;
+        gap: 8px;
+    }
+    .timeline-hbar-track {
+        height: 16px;
+    }
+}
 
 .placeholder-text {
     text-align: center;
@@ -1291,6 +1412,20 @@ html, body {
         height: 28px;
     }
 
+    .editor-container {
+        padding: 6px 10px;
+        gap: 6px;
+    }
+
+    .timeline-header {
+        padding: 4px 6px;
+        gap: 6px;
+    }
+
+    .timeline-hbar-track {
+        height: 14px;
+    }
+
     .dropdown-menu {
         max-height: 200px;
     }
@@ -1800,22 +1935,146 @@ body.show-drop-overlay .drop-overlay {
     color: var(--text-muted);
 }
 .edit-timing-field > span { display: flex; align-items: center; gap: 6px; font-weight: 600; }
-.edit-timing-field input {
+.time-spinner-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+    width: 100%;
+    min-width: 0;
+}
+.edit-timing-field input,
+.time-spinner-box input {
     width: 100%;
     min-width: 0;
     box-sizing: border-box;
     height: 32px;
-    padding: 0 10px;
+    padding: 0 26px 0 10px;
     font-family: 'JetBrains Mono', ui-monospace, monospace;
     font-size: 13px;
     color: var(--text-main);
     background: var(--bg-panel);
     border: 1px solid var(--border);
     border-radius: 6px;
-    transition: border-color 0.2s;
+    transition: border-color 0.2s, box-shadow 0.2s;
 }
-.edit-timing-field input:focus { outline: none; border-color: var(--accent); }
-.edit-timing-field input.invalid { border-color: #ff4d4f; }
+.edit-timing-field input:focus,
+.time-spinner-box input:focus { outline: none; border-color: var(--accent); }
+.time-spinner-bg input {
+    background: var(--bg-dark);
+    border-color: rgba(138, 96, 255, 0.35);
+}
+.time-spinner-bg input:focus,
+.time-spinner-bg input:focus-visible {
+    outline: none;
+    border-color: #8a60ff !important;
+    box-shadow: 0 0 0 2px rgba(138, 96, 255, 0.25) !important;
+}
+.edit-timing-field input.invalid,
+.time-spinner-box input.invalid { border-color: #ff4d4f !important; }
+.time-spinner-btns {
+    position: absolute;
+    right: 1px;
+    top: 1px;
+    bottom: 1px;
+    width: 21px;
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid var(--border);
+    border-radius: 0 5px 5px 0;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.02);
+}
+.time-spinner-bg .time-spinner-btns {
+    border-left-color: rgba(138, 96, 255, 0.28);
+}
+.time-spin-btn {
+    flex: 1 1 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 0;
+    margin: 0;
+    line-height: 1;
+    transition: background 0.14s ease, color 0.14s ease;
+    user-select: none;
+}
+.time-spin-btn + .time-spin-btn {
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+.time-spin-btn i {
+    font-size: 8.5px;
+    line-height: 1;
+    pointer-events: none;
+}
+.time-spin-btn:hover {
+    background: var(--bg-panel-hover);
+    color: var(--text-main);
+}
+.time-spinner-bg .time-spin-btn:hover {
+    background: rgba(138, 96, 255, 0.22);
+    color: #ddd6fe;
+}
+.time-spin-btn:active {
+    background: rgba(255, 107, 0, 0.22);
+    color: var(--accent);
+}
+.time-spinner-bg .time-spin-btn:active {
+    background: rgba(138, 96, 255, 0.36);
+    color: #fff;
+}
+
+/* Inline Start–End timing controls next to Background Vocal labels */
+.edit-bg-section-head {
+    display: flex;
+    align-items: center;
+    gap: 6px 8px;
+    flex-wrap: wrap;
+    margin-bottom: 5px;
+}
+.edit-bg-section-label {
+    font-size: 11.5px;
+    color: #a78bfa;
+    font-weight: 600;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+.edit-bg-timing-inline {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+}
+.time-spinner-compact {
+    width: 118px;
+    flex: 0 0 auto;
+}
+.time-spinner-compact input {
+    height: 26px;
+    font-size: 11.5px;
+    padding: 0 22px 0 7px;
+}
+.time-spinner-compact .time-spinner-btns {
+    width: 18px;
+}
+.time-spinner-compact .time-spin-btn i {
+    font-size: 7.5px;
+}
+.edit-bg-time-sep {
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    user-select: none;
+}
+.edit-bg-remove-btn {
+    flex: 0 0 auto;
+}
 .edit-timing-dur {
     display: flex;
     flex-direction: column;
@@ -1846,6 +2105,9 @@ body.show-drop-overlay .drop-overlay {
     .edit-modal-tools .btn { padding: 6px 10px !important; }
     .edit-timing-grid { grid-template-columns: 1fr 1fr; }
     .edit-timing-dur { grid-column: 1 / -1; flex-direction: row; align-items: center; gap: 8px; padding-bottom: 0; }
+    .edit-bg-timing-inline { order: 3; width: 100%; margin-left: 0; }
+    .time-spinner-compact { flex: 1 1 0; width: auto; }
+    .edit-bg-remove-btn { margin-left: auto; }
 }
 
 /* Short screens (phones in landscape): maximise space for the lyrics boxes */

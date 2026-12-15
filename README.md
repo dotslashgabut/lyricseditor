@@ -33,7 +33,8 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - Set a line's exact start/end in the Edit Line popup (`HH:MM:SS.xxx`).
 - **Smart Tools**:
     - **Global Tools**: Shift Time, Find & Replace, Sort by Time, Remove Empty Lines, Fill Gaps with Empty Lines, Fill Gap to End of Audio, Fix Overlaps (Shrink), Fix Overlaps (Shrink, Keep BG Vocals), Fix Jumps (Push Sequential), Merge/Split Selected Lines, Smart Merge (via Ref File), Sync Line to Words, Clear All.
-    - **Word Tools**: Auto-Generate Word Timings, Fill Gaps, Convert Empty Lines to Ghost Words, Convert Ghost Words to Empty Lines, Remove Word Overlaps, Remove Empty Words, Compact Whitespace, Clear Word Timings, Merge Words in Lines, Split Words in Lines, Join Words (No Spaces), Distribute Words Evenly, Distribute Words by Letters.
+    - **Background Vocals**: Convert BG Vocals to Main Lines, Remove Background Vocals.
+    - **Word Tools**: Auto-Generate Word Timings, Fill Gaps, Convert Word Blocks to Lines (including ghost blocks to empty lines), Convert Empty Lines to Ghost Words, Convert Ghost Words to Empty Lines, Remove Word Overlaps, Remove Empty Words, Compact Whitespace, Clear Word Timings, Merge Words in Lines, Split Words in Lines, Join Words (No Spaces), Distribute Words Evenly, Distribute Words by Letters.
     - **Text Formatting**: Change Case (Title, Sentence, Upper, Lower), Remove Punctuation.
     - **Hot Fix**: One-click cleanup (compact whitespace, remove empty words, fill gaps).
 - **Visual Feedback**:
@@ -92,7 +93,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 - Plain Text (.txt with automatic Song Part recognition)
 
 ### Export
-- **Subtitles**: LRC, SRT, VTT, TTML, Apple TTML (iTunes), Audacity Labels
+- **Subtitles**: LRC, LRC (Multi-Timestamps), SRT, VTT, TTML, Apple TTML (iTunes), Audacity Labels
 - **Karaoke (Word-Level)**: Apple JSON (`.applejson.json`), Enhanced LRC, Enhanced LRC (Testing), VTT (Words), TTML (Words), Apple TTML (Words), LRCLIB / LyricsFile (`.lyricsfile.yaml`), YouTube SRV3 (Words), Audacity Labels (Words)
 - **Other**: YouTube SRV1/SRV2/SRV3, JSON (Bidirectional with Confidence), YouTube JSON3, Audacity Labels, LRCLIB (`.lyricsfile`), YAML (`.yaml`), Plain Text (with Song Parts), Plain Text (without Song Parts)
 
@@ -171,9 +172,8 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | **Left / Right** | Seek Audio (-5s / +5s) |
 | **Up / Down** | Previous / Next Line |
 | **S** | Toggle Preview Settings |
-| **F** | Toggle Fullscreen |
 | **V** | Close Preview |
-| **Esc** | Close Settings / Close Preview |
+| **Esc** | Exit Fullscreen / Close Settings / Close Preview |
 
 > While the preview is open it takes over the keyboard, so editor shortcuts cannot change your lyrics behind it.
 

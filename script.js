@@ -48,6 +48,7 @@ let isPlaying = false, isRepeat = false, isWordRepeat = false, isSongRepeat = fa
 let isWaveformEnabled = true, isWordHighlightEnabled = true;
 let focusLineId = null; // the line the user explicitly picked (word click, play button, jump...). Wins when lines overlap at the playhead.
 let allowLineOverlap = false; // Overlap mode: lines may be dragged / edited past the previous or next line
+let timelineWidthScale = 1; // 1 | 1.5 | 2 | 3 | 4 — expand width multiplier for lyrics editor area
 let audioFullname = '', lyricsFullname = '';
 let lastAudioFile = null, lastLyricsFile = null;
 let history = [{lines:[], audioFN:'', lyricsFN:'', audioFull:'', lyricsFull:'', origFN:'lyrics'}], histIdx = 0;
@@ -95,6 +96,10 @@ function savePrefs(patch) {
   try { localStorage.setItem(PREFS_KEY, JSON.stringify({ ...loadPrefs(), ...patch })); } catch(e) {}
 }
 allowLineOverlap = !!loadPrefs().allowLineOverlap;
+{
+  const savedScale = Number(loadPrefs().timelineWidthScale);
+  if ([1, 1.5, 2, 3, 4].includes(savedScale)) timelineWidthScale = savedScale;
+}
 
 // Modal helpers
 function closeAllModals() {
@@ -232,9 +237,15 @@ let lastActiveEditInput = null;
 
 function getModalState() {
   return {
+    lineStart: $('edit-time-start') ? $('edit-time-start').value : '',
+    lineEnd: $('edit-time-end') ? $('edit-time-end').value : '',
     startBg: $('edit-bg-start-input') ? $('edit-bg-start-input').value : '',
+    startBgStart: $('edit-bg-start-time-start') ? $('edit-bg-start-time-start').value : '',
+    startBgEnd: $('edit-bg-start-time-end') ? $('edit-bg-start-time-end').value : '',
     main: $('edit-text-input') ? $('edit-text-input').value : '',
     endBg: $('edit-bg-end-input') ? $('edit-bg-end-input').value : '',
+    endBgStart: $('edit-bg-end-time-start') ? $('edit-bg-end-time-start').value : '',
+    endBgEnd: $('edit-bg-end-time-end') ? $('edit-bg-end-time-end').value : '',
     showStart: $('edit-bg-start-section') ? $('edit-bg-start-section').style.display !== 'none' : false,
     showEnd: $('edit-bg-end-section') ? $('edit-bg-end-section').style.display !== 'none' : false
   };
@@ -242,9 +253,15 @@ function getModalState() {
 
 function setModalState(state) {
   if (!state) return;
+  if ($('edit-time-start') && state.lineStart !== undefined) $('edit-time-start').value = state.lineStart;
+  if ($('edit-time-end') && state.lineEnd !== undefined) $('edit-time-end').value = state.lineEnd;
   if ($('edit-bg-start-input')) $('edit-bg-start-input').value = state.startBg || '';
+  if ($('edit-bg-start-time-start') && state.startBgStart !== undefined) $('edit-bg-start-time-start').value = state.startBgStart;
+  if ($('edit-bg-start-time-end') && state.startBgEnd !== undefined) $('edit-bg-start-time-end').value = state.startBgEnd;
   if ($('edit-text-input')) $('edit-text-input').value = state.main || '';
   if ($('edit-bg-end-input')) $('edit-bg-end-input').value = state.endBg || '';
+  if ($('edit-bg-end-time-start') && state.endBgStart !== undefined) $('edit-bg-end-time-start').value = state.endBgStart;
+  if ($('edit-bg-end-time-end') && state.endBgEnd !== undefined) $('edit-bg-end-time-end').value = state.endBgEnd;
 
   if ($('edit-bg-start-section')) $('edit-bg-start-section').style.display = state.showStart ? 'block' : 'none';
   if ($('btn-add-bg-start')) $('btn-add-bg-start').style.display = state.showStart ? 'none' : 'flex';
@@ -253,13 +270,25 @@ function setModalState(state) {
   if ($('btn-add-bg-end')) $('btn-add-bg-end').style.display = state.showEnd ? 'none' : 'flex';
 
   updateEditHighlighters();
+  if (typeof refreshEditTiming === 'function') refreshEditTiming();
 }
 
 function pushModalHistory() {
   const current = getModalState();
   if (modalHistIdx >= 0) {
     const prev = modalHistory[modalHistIdx];
-    if (prev && prev.startBg === current.startBg && prev.main === current.main && prev.endBg === current.endBg && prev.showStart === current.showStart && prev.showEnd === current.showEnd) {
+    if (prev &&
+        prev.lineStart === current.lineStart &&
+        prev.lineEnd === current.lineEnd &&
+        prev.startBg === current.startBg &&
+        prev.startBgStart === current.startBgStart &&
+        prev.startBgEnd === current.startBgEnd &&
+        prev.main === current.main &&
+        prev.endBg === current.endBg &&
+        prev.endBgStart === current.endBgStart &&
+        prev.endBgEnd === current.endBgEnd &&
+        prev.showStart === current.showStart &&
+        prev.showEnd === current.showEnd) {
       return;
     }
   }
@@ -337,6 +366,7 @@ function updateFileUI() {
 function renderTimeline() {
   normalizeLines(lines);
   const oldScroll = container.scrollTop;
+  const oldScrollLeft = container.scrollLeft;
   // Capture currently selected IDs before clearing
   const previouslySelected = new Set();
   document.querySelectorAll('.line-checkbox:checked').forEach(cb => {
@@ -347,6 +377,8 @@ function renderTimeline() {
   container.innerHTML = '';
   trackEls = {};
   if(!lines.length){
+    container.classList.remove('timeline-expanded');
+    if ($('timeline-hbar')) $('timeline-hbar').style.display = 'none';
     container.innerHTML=`
       <div class="placeholder-text">
         <i class="fas fa-cloud-upload-alt" style="font-size: 36px; margin-bottom: 14px; opacity: 0.5;"></i><br>
@@ -498,9 +530,15 @@ function renderTimeline() {
   }
 
   applySearchFilter();
+  updateTimelineExpandedLayout(false);
   updateDisplay();
   updateSelectionCount();
+  const prevBehavior = container.style.scrollBehavior;
+  container.style.scrollBehavior = 'auto';
   container.scrollTop = oldScroll;
+  container.scrollLeft = timelineWidthScale > 1 ? oldScrollLeft : 0;
+  container.style.scrollBehavior = prevBehavior;
+  syncTimelineHBar();
 }
 
 function getWordConfidence(w) {
@@ -568,11 +606,12 @@ function jumpFlaggedWord(direction = 1) {
 
   const tr = $(`tc-${target.line.id}`);
   if (tr) {
-    tr.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    scrollTrackIntoViewVertical(tr, 'center');
   }
 
   const we = $(`w-${target.word.id}`);
   if (we) {
+    scrollWordIntoHorizontalView(we);
     we.classList.add('pulse-focus');
     setTimeout(() => we.classList.remove('pulse-focus'), 1400);
   }
@@ -744,8 +783,9 @@ function bindDrag(el, word, line, tc, isPl = false) {
       snapTargets.push(w.endMs);
     });
 
-    const isPrevAdjacent = prev && Math.abs(snap.s - snap.pe) <= 1;
-    const isNextAdjacent = next && Math.abs(snap.ns - snap.e) <= 1;
+    const sameBgGroup = (a, b) => !isBg || !a.bgPos || !b.bgPos || a.bgPos === b.bgPos;
+    const isPrevAdjacent = prev && Math.abs(snap.s - snap.pe) <= 1 && sameBgGroup(prev, word);
+    const isNextAdjacent = next && Math.abs(snap.ns - snap.e) <= 1 && sameBgGroup(word, next);
 
     if(mode==='drag'){
       let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : -((snap.s - snap.pe) - MIN)) : -(snap.s - (prevLine && !allowLineOverlap ? prevLine.endMs : 0));
@@ -966,7 +1006,7 @@ function updateDisplay(){
     if (isActive) {
       if (!refs.tr.classList.contains('active')) {
         refs.tr.classList.add('active');
-        if (isPlaying && line.id === newActiveLineId) refs.tr.scrollIntoView({behavior:'smooth',block:'nearest'});
+        if (isPlaying && line.id === newActiveLineId) scrollTrackIntoViewVertical(refs.tr, 'nearest');
       }
       if (refs.pi) {
         refs.pi.style.display='block';
@@ -1569,6 +1609,761 @@ $('input-lyrics').onchange=e=>{
   e.target.value = "";
 };
 
+// ── Load Embedded Lyrics from Audio File (MP3 ID3v2/Lyrics3, FLAC, M4A/MP4, OGG/Opus, WAV, AIFF) ──
+function removeId3Unsync(u8) {
+  let count = 0;
+  for (let i = 0; i < u8.length - 1; i++) {
+    if (u8[i] === 0xFF && u8[i + 1] === 0x00) count++;
+  }
+  if (count === 0) return u8;
+  const out = new Uint8Array(u8.length - count);
+  let w = 0;
+  for (let i = 0; i < u8.length; i++) {
+    out[w++] = u8[i];
+    if (u8[i] === 0xFF && i + 1 < u8.length && u8[i + 1] === 0x00) i++;
+  }
+  return out;
+}
+
+function decodeId3Bytes(bytes, enc, fallbackEndian = 'le') {
+  if (!bytes || bytes.length === 0) return '';
+  if (enc === 3) {
+    return new TextDecoder('utf-8').decode(bytes);
+  }
+  if (enc === 2) {
+    const evenLen = bytes.length - (bytes.length % 2);
+    return new TextDecoder('utf-16be').decode(bytes.subarray(0, evenLen));
+  }
+  if (enc === 1) {
+    let sub = bytes;
+    let endian = fallbackEndian;
+    if (sub.length >= 2) {
+      if (sub[0] === 0xFE && sub[1] === 0xFF) {
+        endian = 'be';
+        sub = sub.subarray(2);
+      } else if (sub[0] === 0xFF && sub[1] === 0xFE) {
+        endian = 'le';
+        sub = sub.subarray(2);
+      }
+    }
+    const evenLen = sub.length - (sub.length % 2);
+    return new TextDecoder(endian === 'be' ? 'utf-16be' : 'utf-16le').decode(sub.subarray(0, evenLen));
+  }
+  // enc === 0 (ISO-8859-1, with UTF-8 auto-detection for non-compliant taggers)
+  let hasHigh = false;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] >= 0x80) { hasHigh = true; break; }
+  }
+  if (hasHigh) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch (e) {}
+  }
+  return new TextDecoder('latin1').decode(bytes);
+}
+
+function readId3NullTerminated(u8, startOffset, enc, fallbackEndian = 'le') {
+  if (enc === 1 || enc === 2) {
+    let endian = enc === 2 ? 'be' : fallbackEndian;
+    if (enc === 1 && startOffset + 1 < u8.length) {
+      if (u8[startOffset] === 0xFE && u8[startOffset + 1] === 0xFF) endian = 'be';
+      else if (u8[startOffset] === 0xFF && u8[startOffset + 1] === 0xFE) endian = 'le';
+    }
+    let p = startOffset;
+    while (p + 1 < u8.length) {
+      if (u8[p] === 0 && u8[p + 1] === 0) {
+        return {
+          text: decodeId3Bytes(u8.subarray(startOffset, p), enc, endian),
+          nextPos: p + 2,
+          endian
+        };
+      }
+      p += 2;
+    }
+    return {
+      text: decodeId3Bytes(u8.subarray(startOffset), enc, endian),
+      nextPos: u8.length,
+      endian
+    };
+  }
+  let p = startOffset;
+  while (p < u8.length && u8[p] !== 0) p++;
+  return {
+    text: decodeId3Bytes(u8.subarray(startOffset, p), enc, fallbackEndian),
+    nextPos: Math.min(u8.length, p + 1),
+    endian: fallbackEndian
+  };
+}
+
+function syltEntriesToLrc(entries) {
+  const cleaned = entries.filter(e => e && typeof e.timeMs === 'number' && isFinite(e.timeMs) && e.timeMs >= 0);
+  if (!cleaned.length) return '';
+
+  // Detect whether SYLT entries represent word/syllable tokens separated by '\n' or full lines
+  const withNewline = cleaned.filter(e => /\r|\n/.test(e.text)).length;
+  const isWordLevel = cleaned.length > 2 && withNewline > 0 && withNewline < cleaned.length * 0.85;
+
+  if (!isWordLevel) {
+    return cleaned
+      .map(e => ({ text: e.text.replace(/[\r\n]+/g, ' ').trim(), timeMs: e.timeMs }))
+      .filter(e => e.text.length > 0 || cleaned.length > 1)
+      .map(e => `[${msToLrc(e.timeMs)}]${e.text}`)
+      .join('\n');
+  }
+
+  // Group word/syllable tokens into lines whenever a token begins with (or contains) a newline
+  const lrcLines = [];
+  let currentTokens = [];
+  const flushLine = () => {
+    const valid = currentTokens.filter(t => t.text.trim().length > 0);
+    if (valid.length > 0) {
+      const lineStart = valid[0].timeMs;
+      const body = valid.map(t => `<${msToLrc(t.timeMs)}>${t.text.trim()}`).join(' ');
+      lrcLines.push(`[${msToLrc(lineStart)}]${body}`);
+    }
+    currentTokens = [];
+  };
+
+  cleaned.forEach(entry => {
+    const raw = entry.text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    const parts = raw.split('\n');
+    parts.forEach((part, idx) => {
+      if (idx > 0) flushLine();
+      if (part.trim().length > 0) {
+        currentTokens.push({ text: part, timeMs: entry.timeMs });
+      }
+    });
+  });
+  flushLine();
+  return lrcLines.join('\n');
+}
+
+function scoreEmbeddedLyricsCandidate(rawText, tagName = '') {
+  const cleaned = String(rawText == null ? '' : rawText)
+    .replace(/\uFEFF/g, '')
+    .replace(/\0+/g, '')
+    .trim();
+  if (!cleaned) return null;
+
+  const upperTag = tagName.toUpperCase();
+  let score = 20;
+  if (/<(\w+:)?tt[\s>]/i.test(cleaned) || (cleaned.startsWith('{') && typeof isAppleJSONContent === 'function' && isAppleJSONContent(cleaned))) {
+    score = 55;
+  } else if (/<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>/.test(cleaned) || ((cleaned.includes('version:') || cleaned.includes('lyricsfile')) && cleaned.includes('words:'))) {
+    score = 52;
+  } else if (/^\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/m.test(cleaned) || /^WEBVTT\b/i.test(cleaned) || /\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->/.test(cleaned)) {
+    score = 44;
+  }
+  if (upperTag.includes('SYLT') || upperTag.includes('SYNCED') || upperTag.includes('ELRC') || upperTag.includes('TTML')) score += 4;
+  else if (upperTag.includes('USLT') || upperTag === 'LYRICS' || upperTag.includes('©LYR')) score += 2;
+
+  return { text: cleaned, tagName, score };
+}
+
+function extractLyricsCandidatesFromID3v2(u8) {
+  const candidates = [];
+  if (!u8 || u8.length < 10) return candidates;
+  if (u8[0] !== 0x49 || u8[1] !== 0x44 || u8[2] !== 0x33) return candidates; // "ID3"
+
+  const ver = u8[3];
+  const flags = u8[5];
+  if (ver < 2 || ver > 4) return candidates;
+
+  const tagSize = ((u8[6] & 0x7F) << 21) | ((u8[7] & 0x7F) << 14) | ((u8[8] & 0x7F) << 7) | (u8[9] & 0x7F);
+  let body = u8.subarray(10, Math.min(u8.length, 10 + tagSize));
+  if ((flags & 0x80) && ver <= 3) {
+    body = removeId3Unsync(body);
+  }
+
+  let pos = 0;
+  if (flags & 0x40) {
+    if (body.length < 4) return candidates;
+    if (ver === 4) {
+      const extSz = ((body[0] & 0x7F) << 21) | ((body[1] & 0x7F) << 14) | ((body[2] & 0x7F) << 7) | (body[3] & 0x7F);
+      pos += Math.max(4, extSz);
+    } else if (ver === 3) {
+      const extSz = ((body[0] << 24) >>> 0) + (body[1] << 16) + (body[2] << 8) + body[3];
+      pos += 4 + extSz;
+    }
+  }
+
+  const hdrLen = ver === 2 ? 6 : 10;
+  const allowedTxxx = new Set(['LYRICS', 'SYNCEDLYRICS', 'SYNCED_LYRICS', 'SYNCED LYRICS', 'UNSYNCEDLYRICS', 'UNSYNCED_LYRICS', 'UNSYNCED LYRICS', 'LRC', 'ELRC', 'TTML']);
+
+  while (pos + hdrLen <= body.length) {
+    if (body[pos] === 0) break;
+    let frameId = '';
+    let frameSize = 0;
+    let f2 = 0;
+
+    if (ver === 2) {
+      frameId = String.fromCharCode(body[pos], body[pos + 1], body[pos + 2]);
+      frameSize = (body[pos + 3] << 16) | (body[pos + 4] << 8) | body[pos + 5];
+      pos += 6;
+    } else {
+      frameId = String.fromCharCode(body[pos], body[pos + 1], body[pos + 2], body[pos + 3]);
+      const b4 = body[pos + 4], b5 = body[pos + 5], b6 = body[pos + 6], b7 = body[pos + 7];
+      if (ver === 4 && !((b4 | b5 | b6 | b7) & 0x80)) {
+        frameSize = (b4 << 21) | (b5 << 14) | (b6 << 7) | b7;
+      } else {
+        frameSize = ((b4 << 24) >>> 0) + (b5 << 16) + (b6 << 8) + b7;
+      }
+      f2 = body[pos + 9];
+      pos += 10;
+    }
+
+    if (!/^[A-Z0-9]{3,4}$/.test(frameId) || frameSize <= 0) break;
+    const endPos = Math.min(body.length, pos + frameSize);
+    let fData = body.subarray(pos, endPos);
+    pos = endPos;
+
+    if (ver === 3) {
+      if (f2 & 0xC0) continue; // compressed/encrypted
+      if ((f2 & 0x20) && fData.length > 1) fData = fData.subarray(1);
+    } else if (ver === 4) {
+      if (f2 & 0x0C) continue; // compressed/encrypted
+      if ((f2 & 0x40) && fData.length > 1) fData = fData.subarray(1);
+      if ((f2 & 0x01) && fData.length > 4) fData = fData.subarray(4);
+      if ((f2 & 0x02) || (flags & 0x80)) fData = removeId3Unsync(fData);
+    }
+
+    if (frameId === 'USLT' || frameId === 'ULT') {
+      if (fData.length < 5) continue;
+      const enc = fData[0];
+      const descInfo = readId3NullTerminated(fData, 4, enc, 'le');
+      const lyricsText = decodeId3Bytes(fData.subarray(descInfo.nextPos), enc, descInfo.endian);
+      const cand = scoreEmbeddedLyricsCandidate(lyricsText, 'ID3 USLT');
+      if (cand) candidates.push(cand);
+    } else if (frameId === 'SYLT' || frameId === 'SLT') {
+      if (fData.length < 7) continue;
+      const enc = fData[0];
+      const timeFmt = fData[4];
+      if (timeFmt !== 2) continue; // 2 = milliseconds
+      const descInfo = readId3NullTerminated(fData, 6, enc, 'le');
+      let p = descInfo.nextPos;
+      const entries = [];
+      const dv = new DataView(fData.buffer, fData.byteOffset, fData.byteLength);
+      while (p < fData.length) {
+        const tok = readId3NullTerminated(fData, p, enc, descInfo.endian);
+        p = tok.nextPos;
+        if (p + 4 > fData.length) break;
+        const timeMs = dv.getUint32(p, false);
+        p += 4;
+        entries.push({ text: tok.text, timeMs });
+      }
+      const lrcStr = syltEntriesToLrc(entries);
+      const cand = scoreEmbeddedLyricsCandidate(lrcStr, 'ID3 SYLT');
+      if (cand) candidates.push(cand);
+    } else if (frameId === 'TXXX' || frameId === 'TXX') {
+      if (fData.length < 3) continue;
+      const enc = fData[0];
+      const descInfo = readId3NullTerminated(fData, 1, enc, 'le');
+      const key = descInfo.text.replace(/\0+/g, '').trim().toUpperCase();
+      if (allowedTxxx.has(key)) {
+        const val = decodeId3Bytes(fData.subarray(descInfo.nextPos), enc, descInfo.endian);
+        const cand = scoreEmbeddedLyricsCandidate(val, `ID3 TXXX:${key}`);
+        if (cand) candidates.push(cand);
+      }
+    }
+  }
+  return candidates;
+}
+
+function extractLyricsCandidatesFromVorbisComments(u8, offset = 0) {
+  const candidates = [];
+  if (!u8 || offset + 8 > u8.length) return candidates;
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  let pos = offset;
+  const vendorLen = dv.getUint32(pos, true);
+  pos += 4 + vendorLen;
+  if (pos + 4 > u8.length) return candidates;
+  const numComments = dv.getUint32(pos, true);
+  pos += 4;
+
+  const utf8 = new TextDecoder('utf-8');
+  const allowedKeys = new Set(['SYNCEDLYRICS', 'SYNCED_LYRICS', 'SYNCED LYRICS', 'LYRICS', 'ELRC', 'LRC', 'TTML', 'UNSYNCEDLYRICS', 'UNSYNCED_LYRICS', 'UNSYNCED LYRICS']);
+
+  for (let i = 0; i < numComments && pos + 4 <= u8.length; i++) {
+    const len = dv.getUint32(pos, true);
+    pos += 4;
+    if (len <= 0 || pos + len > u8.length) {
+      pos += Math.max(0, len);
+      continue;
+    }
+    const str = utf8.decode(u8.subarray(pos, pos + len));
+    pos += len;
+    const eq = str.indexOf('=');
+    if (eq > 0) {
+      const key = str.slice(0, eq).trim().toUpperCase();
+      if (allowedKeys.has(key)) {
+        const val = str.slice(eq + 1);
+        const cand = scoreEmbeddedLyricsCandidate(val, key);
+        if (cand) candidates.push(cand);
+      }
+    }
+  }
+  return candidates;
+}
+
+function extractLyricsCandidatesFromOgg(u8) {
+  const candidates = [];
+  const packets = [];
+  let currentParts = [];
+  let totalPartsLen = 0;
+  let pos = 0;
+
+  while (pos + 27 <= u8.length && packets.length < 12) {
+    if (u8[pos] !== 0x4F || u8[pos + 1] !== 0x67 || u8[pos + 2] !== 0x67 || u8[pos + 3] !== 0x53) break; // "OggS"
+    const numSegs = u8[pos + 26];
+    if (pos + 27 + numSegs > u8.length) break;
+    let dataPos = pos + 27 + numSegs;
+
+    for (let i = 0; i < numSegs; i++) {
+      const segLen = u8[pos + 27 + i];
+      if (dataPos + segLen > u8.length) return candidates;
+      if (segLen > 0) {
+        currentParts.push(u8.subarray(dataPos, dataPos + segLen));
+        totalPartsLen += segLen;
+        dataPos += segLen;
+      }
+      if (segLen < 255) {
+        const pkt = new Uint8Array(totalPartsLen);
+        let off = 0;
+        for (const p of currentParts) { pkt.set(p, off); off += p.length; }
+        packets.push(pkt);
+        currentParts = [];
+        totalPartsLen = 0;
+        if (packets.length >= 12) break;
+      }
+    }
+    pos = dataPos;
+  }
+
+  for (const pkt of packets) {
+    // Vorbis comment header: 0x03 + "vorbis"
+    if (pkt.length > 15 && pkt[0] === 0x03 &&
+        pkt[1] === 0x76 && pkt[2] === 0x6F && pkt[3] === 0x72 && pkt[4] === 0x62 && pkt[5] === 0x69 && pkt[6] === 0x73) {
+      candidates.push(...extractLyricsCandidatesFromVorbisComments(pkt, 7));
+    }
+    // Opus comment header: "OpusTags"
+    if (pkt.length > 16 &&
+        pkt[0] === 0x4F && pkt[1] === 0x70 && pkt[2] === 0x75 && pkt[3] === 0x73 &&
+        pkt[4] === 0x54 && pkt[5] === 0x61 && pkt[6] === 0x67 && pkt[7] === 0x73) {
+      candidates.push(...extractLyricsCandidatesFromVorbisComments(pkt, 8));
+    }
+  }
+  return candidates;
+}
+
+function extractLyricsCandidatesFromMP4Box(u8, start = 0, end = u8.length) {
+  const candidates = [];
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const readFourCC = (off) => String.fromCharCode(u8[off], u8[off + 1], u8[off + 2], u8[off + 3]);
+  const allowedFreeform = new Set(['LYRICS', 'SYNCEDLYRICS', 'SYNCED_LYRICS', 'SYNCED LYRICS', 'UNSYNCEDLYRICS', 'UNSYNCED_LYRICS', 'UNSYNCED LYRICS', 'LRC', 'ELRC', 'TTML']);
+
+  function decodeMp4DataAtom(boxStart, boxEnd) {
+    let p = boxStart;
+    while (p + 8 <= boxEnd) {
+      let sz = dv.getUint32(p, false);
+      const tp = readFourCC(p + 4);
+      let hdr = 8;
+      if (sz === 1 && p + 16 <= boxEnd) {
+        sz = dv.getUint32(p + 8, false) * 4294967296 + dv.getUint32(p + 12, false);
+        hdr = 16;
+      } else if (sz === 0) {
+        sz = boxEnd - p;
+      }
+      if (sz < hdr || p + sz > boxEnd) break;
+      if (tp === 'data' && sz > hdr + 8) {
+        const typeInd = dv.getUint32(p + hdr, false);
+        const payload = u8.subarray(p + hdr + 8, p + sz);
+        if (typeInd === 2 || (payload.length >= 2 && payload[0] === 0xFE && payload[1] === 0xFF)) {
+          const sub = (payload[0] === 0xFE && payload[1] === 0xFF) ? payload.subarray(2) : payload;
+          return new TextDecoder('utf-16be').decode(sub.subarray(0, sub.length - (sub.length % 2)));
+        }
+        if (payload.length >= 2 && payload[0] === 0xFF && payload[1] === 0xFE) {
+          const sub = payload.subarray(2);
+          return new TextDecoder('utf-16le').decode(sub.subarray(0, sub.length - (sub.length % 2)));
+        }
+        return new TextDecoder('utf-8').decode(payload);
+      }
+      p += sz;
+    }
+    return '';
+  }
+
+  function walk(s, e, parentType) {
+    let p = s;
+    while (p + 8 <= e) {
+      let sz = dv.getUint32(p, false);
+      const tp = readFourCC(p + 4);
+      let hdr = 8;
+      if (sz === 1 && p + 16 <= e) {
+        sz = dv.getUint32(p + 8, false) * 4294967296 + dv.getUint32(p + 12, false);
+        hdr = 16;
+      } else if (sz === 0) {
+        sz = e - p;
+      }
+      if (sz < hdr || p + sz > e) break;
+      const childEnd = p + sz;
+
+      if (parentType === 'ilst') {
+        if (tp === '\xA9lyr' || tp === 'lyr ' || tp === 'lrc ') {
+          const txt = decodeMp4DataAtom(p + hdr, childEnd);
+          const cand = scoreEmbeddedLyricsCandidate(txt, 'MP4 ©lyr');
+          if (cand) candidates.push(cand);
+        } else if (tp === '----') {
+          let nameStr = '';
+          let q = p + hdr;
+          while (q + 8 <= childEnd) {
+            const csz = dv.getUint32(q, false);
+            const ctp = readFourCC(q + 4);
+            if (csz < 8 || q + csz > childEnd) break;
+            if (ctp === 'name' && csz > 12) {
+              nameStr = new TextDecoder('utf-8').decode(u8.subarray(q + 12, q + csz)).replace(/\0+/g, '').trim().toUpperCase();
+            }
+            q += csz;
+          }
+          if (allowedFreeform.has(nameStr)) {
+            const txt = decodeMp4DataAtom(p + hdr, childEnd);
+            const cand = scoreEmbeddedLyricsCandidate(txt, `MP4 ----:${nameStr}`);
+            if (cand) candidates.push(cand);
+          }
+        }
+      } else if (tp === 'moov' || tp === 'udta' || tp === 'ilst') {
+        walk(p + hdr, childEnd, tp);
+      } else if (tp === 'meta') {
+        // FullBox meta has 4-byte version/flags before child boxes
+        const innerStart = (p + hdr + 4 <= childEnd && dv.getUint32(p + hdr, false) === 0) ? (p + hdr + 4) : (p + hdr);
+        walk(innerStart, childEnd, 'meta');
+      }
+      p += sz;
+    }
+  }
+
+  walk(start, end, '');
+  return candidates;
+}
+
+async function extractEmbeddedLyricsFromAudio(file) {
+  if (!file || typeof file.slice !== 'function') return null;
+  const fileSize = file.size || 0;
+  if (fileSize < 12) return null;
+
+  const candidates = [];
+  const headBuf = await file.slice(0, Math.min(fileSize, 64)).arrayBuffer();
+  const headU8 = new Uint8Array(headBuf);
+  const headDv = new DataView(headBuf);
+  const ascii = (off, len) => {
+    let s = '';
+    for (let i = 0; i < len && off + i < headU8.length; i++) s += String.fromCharCode(headU8[off + i]);
+    return s;
+  };
+
+  let postId3Offset = 0;
+
+  // 1. Check leading ID3v2 header (MP3, or ID3-prefixed FLAC/AAC)
+  if (ascii(0, 3) === 'ID3' && headU8.length >= 10) {
+    const id3Flags = headU8[5];
+    const id3Size = ((headU8[6] & 0x7F) << 21) | ((headU8[7] & 0x7F) << 14) | ((headU8[8] & 0x7F) << 7) | (headU8[9] & 0x7F);
+    const totalId3 = Math.min(fileSize, 10 + id3Size + ((id3Flags & 0x10) ? 10 : 0));
+    const id3Buf = await file.slice(0, totalId3).arrayBuffer();
+    candidates.push(...extractLyricsCandidatesFromID3v2(new Uint8Array(id3Buf)));
+    postId3Offset = totalId3;
+  }
+
+  // Re-read magic after optional leading ID3v2
+  let postMagic = ascii(0, 4);
+  if (postId3Offset > 0 && postId3Offset + 12 <= fileSize) {
+    const pBuf = await file.slice(postId3Offset, postId3Offset + 12).arrayBuffer();
+    const pU8 = new Uint8Array(pBuf);
+    postMagic = String.fromCharCode(pU8[0], pU8[1], pU8[2], pU8[3]);
+  }
+
+  // 2. FLAC ("fLaC") metadata blocks
+  if (postMagic === 'fLaC') {
+    let pos = postId3Offset + 4;
+    let guard = 0;
+    while (pos + 4 <= fileSize && guard++ < 64) {
+      const hdrBuf = await file.slice(pos, pos + 4).arrayBuffer();
+      const hdrU8 = new Uint8Array(hdrBuf);
+      const isLast = (hdrU8[0] & 0x80) !== 0;
+      const blockType = hdrU8[0] & 0x7F;
+      const blockLen = (hdrU8[1] << 16) | (hdrU8[2] << 8) | hdrU8[3];
+      pos += 4;
+      if (blockType > 126 || pos + blockLen > fileSize) break;
+      if (blockType === 4 && blockLen > 0 && blockLen <= 16 * 1024 * 1024) {
+        const vcBuf = await file.slice(pos, pos + blockLen).arrayBuffer();
+        candidates.push(...extractLyricsCandidatesFromVorbisComments(new Uint8Array(vcBuf), 0));
+      }
+      pos += blockLen;
+      if (isLast) break;
+    }
+  }
+
+  // 3. OGG Vorbis / OGG Opus ("OggS")
+  if (ascii(0, 4) === 'OggS') {
+    const oggBuf = await file.slice(0, Math.min(fileSize, 2 * 1024 * 1024)).arrayBuffer();
+    candidates.push(...extractLyricsCandidatesFromOgg(new Uint8Array(oggBuf)));
+  }
+
+  // 4. RIFF WAVE / FORM AIFF chunks (skips huge PCM audio chunks in O(1) via file.slice)
+  const topMagic = ascii(0, 4);
+  const subType = ascii(8, 4);
+  if ((topMagic === 'RIFF' && subType === 'WAVE') || (topMagic === 'FORM' && (subType === 'AIFF' || subType === 'AIFC'))) {
+    const littleEndian = topMagic === 'RIFF';
+    let pos = 12;
+    let guard = 0;
+    while (pos + 8 <= fileSize && guard++ < 128) {
+      const chHdr = await file.slice(pos, pos + 12).arrayBuffer();
+      const chU8 = new Uint8Array(chHdr);
+      const chDv = new DataView(chHdr);
+      const chId = String.fromCharCode(chU8[0], chU8[1], chU8[2], chU8[3]);
+      const chSize = chDv.getUint32(4, littleEndian);
+      const dataStart = pos + 8;
+      if (dataStart + chSize > fileSize) break;
+
+      if ((chId.toUpperCase() === 'ID3 ' || chId.toUpperCase() === 'ID3\0') && chSize >= 10 && chSize <= 16 * 1024 * 1024) {
+        const id3Buf = await file.slice(dataStart, dataStart + chSize).arrayBuffer();
+        candidates.push(...extractLyricsCandidatesFromID3v2(new Uint8Array(id3Buf)));
+      } else if (littleEndian && chId === 'LIST' && chSize >= 12 && chSize <= 4 * 1024 * 1024) {
+        const listType = chU8.length >= 12 ? String.fromCharCode(chU8[8], chU8[9], chU8[10], chU8[11]) : '';
+        if (listType === 'INFO') {
+          const infoBuf = await file.slice(dataStart + 4, dataStart + chSize).arrayBuffer();
+          const infoU8 = new Uint8Array(infoBuf);
+          const infoDv = new DataView(infoBuf);
+          let ip = 0;
+          while (ip + 8 <= infoU8.length) {
+            const sid = String.fromCharCode(infoU8[ip], infoU8[ip + 1], infoU8[ip + 2], infoU8[ip + 3]);
+            const ssz = infoDv.getUint32(ip + 4, true);
+            if (ip + 8 + ssz > infoU8.length) break;
+            if (sid === 'ILYC' || sid === 'LYRI') {
+              const txt = new TextDecoder('utf-8').decode(infoU8.subarray(ip + 8, ip + 8 + ssz));
+              const cand = scoreEmbeddedLyricsCandidate(txt, `RIFF INFO:${sid}`);
+              if (cand) candidates.push(cand);
+            }
+            ip += 8 + ssz + (ssz % 2);
+          }
+        }
+      }
+      pos = dataStart + chSize + (chSize % 2);
+    }
+  }
+
+  // 5. MP4 / M4A ISO BMFF boxes (ftyp / moov / meta — skips mdat without loading audio payload)
+  const secondFourCC = headU8.length >= 8 ? ascii(4, 4) : '';
+  if (secondFourCC === 'ftyp' || secondFourCC === 'moov' || secondFourCC === 'mdat' || secondFourCC === 'free' || secondFourCC === 'wide') {
+    let pos = 0;
+    let guard = 0;
+    while (pos + 8 <= fileSize && guard++ < 128) {
+      const bHdr = await file.slice(pos, Math.min(fileSize, pos + 16)).arrayBuffer();
+      const bU8 = new Uint8Array(bHdr);
+      const bDv = new DataView(bHdr);
+      let sz = bDv.getUint32(0, false);
+      const tp = String.fromCharCode(bU8[4], bU8[5], bU8[6], bU8[7]);
+      let hdr = 8;
+      if (sz === 1 && bHdr.byteLength >= 16) {
+        sz = bDv.getUint32(8, false) * 4294967296 + bDv.getUint32(12, false);
+        hdr = 16;
+      } else if (sz === 0) {
+        sz = fileSize - pos;
+      }
+      if (sz < hdr || pos + sz > fileSize) break;
+      if ((tp === 'moov' || tp === 'meta') && sz <= 32 * 1024 * 1024) {
+        const moovBuf = await file.slice(pos, pos + sz).arrayBuffer();
+        candidates.push(...extractLyricsCandidatesFromMP4Box(new Uint8Array(moovBuf), 0, moovBuf.byteLength));
+      }
+      pos += sz;
+    }
+  }
+
+  // 6. Fallback tail check for MP3 Lyrics3v2 / trailing ID3v2.4
+  if (candidates.length === 0 && fileSize > 32) {
+    const tailLen = Math.min(fileSize, 128 * 1024);
+    const tailBuf = await file.slice(fileSize - tailLen, fileSize).arrayBuffer();
+    const tailStr = new TextDecoder('latin1').decode(new Uint8Array(tailBuf));
+    const lyrBegin = tailStr.indexOf('LYRICSBEGIN');
+    const lyrEnd = tailStr.indexOf('LYRICS200', lyrBegin + 11);
+    if (lyrBegin !== -1 && lyrEnd !== -1) {
+      let p = lyrBegin + 11;
+      while (p + 8 <= lyrEnd) {
+        const fid = tailStr.slice(p, p + 3);
+        const flen = parseInt(tailStr.slice(p + 3, p + 8), 10);
+        if (isNaN(flen) || flen < 0 || p + 8 + flen > lyrEnd) break;
+        if (fid === 'LYR') {
+          const rawBytes = new Uint8Array(tailBuf, p + 8, flen);
+          let txt;
+          try { txt = new TextDecoder('utf-8', { fatal: true }).decode(rawBytes); }
+          catch (e) { txt = new TextDecoder('latin1').decode(rawBytes); }
+          const cand = scoreEmbeddedLyricsCandidate(txt, 'Lyrics3v2');
+          if (cand) candidates.push(cand);
+        }
+        p += 8 + flen;
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0];
+}
+
+function detectEmbeddedLyricsFormat(content) {
+  const t = String(content || '').trim();
+  if (t.startsWith('{') && typeof isAppleJSONContent === 'function' && isAppleJSONContent(t)) return 'applejson';
+  if (/^WEBVTT\b/i.test(t)) return 'vtt';
+  if (/^\s*\[Script Info\]/im.test(t) || (/^\s*\[V4\+?\s*Styles\]/im.test(t) && /^\s*\[Events\]/im.test(t)) || /^\s*Dialogue:\s*\d+,/im.test(t)) return 'ass';
+  if (/<(\w+:)?tt[\s>]/i.test(t)) return 'ttml';
+  if (t.includes('<transcript')) return 'srv1';
+  if (t.includes('<timedtext') && t.includes('format="3"')) return 'srv3';
+  if (t.includes('<timedtext')) return 'srv2';
+  if ((t.includes('version:') || t.includes('lyricsfile')) && t.includes('lines:')) return 'lyricsfile';
+  if (t.startsWith('{') || t.startsWith('[')) {
+    try {
+      const p = JSON.parse(t);
+      if (Array.isArray(p) || (p && (Array.isArray(p.cues) || Array.isArray(p.events)))) return 'json';
+    } catch (e) {}
+  }
+  if (/^\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/m.test(t) || /<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>/.test(t)) return 'lrc';
+  if (/^\d+\s*\r?\n\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->/m.test(t)) return 'srt';
+  if (/^\d+(?:\.\d+)?\t\d+(?:\.\d+)?\t/m.test(t)) return 'audacity';
+  return 'txt';
+}
+
+function getEmbeddedFormatLabel(fmt, content, tagName) {
+  if (fmt === 'lrc') {
+    if (tagName === 'ID3 SYLT') return /<\d{1,3}:\d{2}/.test(content) ? 'ID3 SYLT (Word-Synced)' : 'ID3 SYLT (Synced)';
+    return /<\d{1,3}:\d{2}/.test(content) ? 'Enhanced LRC' : 'Synced LRC';
+  }
+  const labels = {
+    ttml: 'TTML',
+    vtt: 'WebVTT',
+    srt: 'SRT',
+    ass: 'ASS Subtitle',
+    applejson: 'Apple JSON',
+    lyricsfile: 'LyricsFile YAML',
+    json: 'JSON',
+    srv1: 'YouTube SRV1',
+    srv2: 'YouTube SRV2',
+    srv3: 'YouTube SRV3',
+    audacity: 'Audacity Labels',
+    txt: 'Plain Text'
+  };
+  return labels[fmt] || fmt.toUpperCase();
+}
+
+async function loadEmbeddedLyricsFromFile(sourceAudioFile) {
+  if (!sourceAudioFile) {
+    showToast('No audio file is currently loaded.', 'warning');
+    return false;
+  }
+
+  let extracted;
+  try {
+    extracted = await extractEmbeddedLyricsFromAudio(sourceAudioFile);
+  } catch (err) {
+    console.error('Failed to read embedded lyrics:', err);
+    showToast('Failed to read embedded lyrics from "' + sourceAudioFile.name + '".', 'error', 4500);
+    return false;
+  }
+
+  if (!extracted || !extracted.text) {
+    showToast('No embedded lyrics found in "' + sourceAudioFile.name + '".', 'warning', 4500);
+    return false;
+  }
+
+  let content = extracted.text;
+  const fmt = detectEmbeddedLyricsFormat(content);
+  if (fmt === 'lrc') {
+    // Normalize [mm:ss:xx] timestamps (colon before centiseconds/milliseconds) to [mm:ss.xx]
+    content = content
+      .replace(/\[(\d{1,3}:\d{2}):(\d{2,3})\]/g, '[$1.$2]')
+      .replace(/<(\d{1,3}:\d{2}):(\d{2,3})>/g, '<$1.$2>');
+  }
+
+  const previewCues = parseContent(content, fmt);
+  if (!previewCues || previewCues.length === 0) {
+    showToast('Embedded lyrics tag was found in "' + sourceAudioFile.name + '", but no lyric lines could be parsed.', 'warning', 4500);
+    return false;
+  }
+
+  const fmtLabel = getEmbeddedFormatLabel(fmt, content, extracted.tagName);
+  const lineCountLabel = `${previewCues.length} line${previewCues.length === 1 ? '' : 's'}`;
+  const hasCurrentLyrics = Boolean(lyricsFullname) || (lines && lines.length > 0);
+  const currentDesc = lyricsFullname
+    ? ` ("${lyricsFullname}")`
+    : (lines && lines.length > 0 ? ` (${lines.length} line${lines.length === 1 ? '' : 's'} in timeline)` : '');
+
+  const confirmMsg = hasCurrentLyrics
+    ? `Embedded lyrics found in "${sourceAudioFile.name}" (${fmtLabel}, ${lineCountLabel}).\n\nReplace the currently loaded lyrics${currentDesc} with these embedded lyrics?`
+    : `Embedded lyrics found in "${sourceAudioFile.name}" (${fmtLabel}, ${lineCountLabel}).\n\nLoad these embedded lyrics into the editor?`;
+
+  if (!confirm(confirmMsg)) {
+    return false;
+  }
+
+  stopPlay();
+  lastImportFormat = fmt;
+
+  const extMap = {
+    lrc: 'lrc', ttml: 'ttml', vtt: 'vtt', srt: 'srt', ass: 'ass',
+    applejson: 'applejson.json', lyricsfile: 'lyricsfile', json: 'json',
+    srv1: 'srv1', srv2: 'srv2', srv3: 'srv3', audacity: 'txt', txt: 'txt'
+  };
+  const ext = extMap[fmt] || 'lrc';
+  const baseName = sourceAudioFile.name.replace(/\.[^/.]+$/, '');
+  const virtualName = `${baseName} (Embedded).${ext}`;
+  let virtualFile = null;
+  try {
+    virtualFile = new File([content], virtualName, { type: 'text/plain;charset=utf-8' });
+  } catch (e) {
+    virtualFile = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    virtualFile.name = virtualName;
+  }
+
+  const segments = detectSegments(content, fmt);
+  if (segments.length > 1) {
+    showImportSegmentsModal(segments, fmt, virtualFile);
+    return true;
+  }
+
+  processImportedContent(content, fmt, virtualFile);
+  showToast(`Loaded embedded lyrics (${fmtLabel}, ${lines.length} lines) from "${sourceAudioFile.name}"`, 'success', 4000);
+  return true;
+}
+
+if ($('tool-load-embedded-lyrics')) {
+  $('tool-load-embedded-lyrics').onclick = async (e) => {
+    if (e) e.stopPropagation();
+    if ($('tools-menu')) $('tools-menu').classList.remove('open');
+
+    let targetAudio = (audioFullname && lastAudioFile) ? lastAudioFile : null;
+    if (!targetAudio && audioFullname) {
+      targetAudio = await getFileFromDB('lastAudio');
+      if (targetAudio) lastAudioFile = targetAudio;
+    }
+
+    if (targetAudio) {
+      await loadEmbeddedLyricsFromFile(targetAudio);
+    } else if ($('input-embedded-lyrics')) {
+      showToast('No audio loaded — select an audio file to extract embedded lyrics.', 'info', 3500);
+      $('input-embedded-lyrics').click();
+    } else {
+      showToast('No audio file is currently loaded. Load an audio file first.', 'warning', 4000);
+    }
+  };
+}
+
+if ($('input-embedded-lyrics')) {
+  $('input-embedded-lyrics').onchange = async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (f) {
+      await loadEmbeddedLyricsFromFile(f);
+    }
+  };
+}
+
 // Dropdown Menus
 function setupDropdown(btnId, menuId){
   const btn=$(btnId), menu=$(menuId);
@@ -1588,6 +2383,7 @@ function performExport(f, isQuick = false) {
   if (isQuick) {
     if (f === 'lrc') targetFormat = 'lrc_enhanced';
     else if (f === 'vtt') targetFormat = 'vtt_karaoke';
+    else if (f === 'ass') targetFormat = 'ass_karaoke';
     else if (f === 'ttml') targetFormat = 'ttml_karaoke';
     else if (['srv1', 'srv2', 'srv3'].includes(f)) targetFormat = 'srv3_karaoke';
     else if (f === 'json') targetFormat = 'json3';
@@ -1598,7 +2394,7 @@ function performExport(f, isQuick = false) {
   // Only use autoEmpty if it's a manual export and the toggle is checked.
   // For Quick Export, we want it to match exactly what's in the editor.
   const autoEmpty = isQuick ? false : ($('toggle-auto-empty-lines') ? $('toggle-auto-empty-lines').checked : false);
-  const ext={lrc:'lrc',lrc_enhanced:'lrc',lrc_enhanced_testing:'lrc',srt:'srt',vtt:'vtt',vtt_karaoke:'vtt',ttml:'ttml',ttml_karaoke:'ttml',apple_ttml:'ttml',apple_ttml_karaoke:'ttml',applejson:'applejson.json',srv1:'srv1',srv2:'srv2',srv3:'srv3',srv3_karaoke:'srv3',json:'json',json3:'json',lyricsfile:'lyricsfile',lyricsfile_yaml:'lyricsfile.yaml',yaml:'yaml',txt:'txt',txt_parts:'txt',txt_plain:'txt',audacity:'txt',audacity_karaoke:'txt'}[targetFormat]||'txt';
+  const ext={lrc:'lrc',lrc_multi:'lrc',lrc_enhanced:'lrc',lrc_enhanced_testing:'lrc',srt:'srt',vtt:'vtt',vtt_karaoke:'vtt',ass:'ass',ass_karaoke:'ass',ttml:'ttml',ttml_karaoke:'ttml',apple_ttml:'ttml',apple_ttml_karaoke:'ttml',applejson:'applejson.json',srv1:'srv1',srv2:'srv2',srv3:'srv3',srv3_karaoke:'srv3',json:'json',json3:'json',lyricsfile:'lyricsfile',lyricsfile_yaml:'lyricsfile.yaml',yaml:'yaml',txt:'txt',txt_parts:'txt',txt_plain:'txt',audacity:'txt',audacity_karaoke:'txt'}[targetFormat]||'txt';
   
   let finalBaseName = originalFilename;
   if (audioFilename && lyricsFilename && audioFilename !== lyricsFilename) {
@@ -3043,7 +3839,13 @@ function distributeLineByLetters(line) {
     flush();
   };
   if (!bg.length) retime(main, line.startMs, line.endMs);
-  else [main, bg].forEach(ch => { if (ch.length) retime(ch, Math.min(...ch.map(w => w.startMs)), Math.max(...ch.map(w => w.endMs))); });
+  else {
+    const { startBg, endBg } = partitionBgWords(bg, main);
+    const bgGroups = (startBg.length && endBg.length) ? [startBg, endBg] : [bg];
+    [main, ...bgGroups].forEach(ch => {
+      if (ch.length) retime(ch, Math.min(...ch.map(w => w.startMs)), Math.max(...ch.map(w => w.endMs)));
+    });
+  }
   return sig() !== before;
 }
 // Split word blocks that hold several words into one block per word. A line without word blocks gets them built from its text.
@@ -3313,6 +4115,331 @@ if ($('tool-empty-lines-to-ghost-words')) {
 if ($('tool-ghost-words-to-empty-lines')) {
   $('tool-ghost-words-to-empty-lines').onclick = () => {
     convertGhostWordsToEmptyLines();
+    $('tools-menu').classList.remove('open');
+  };
+}
+
+function removeBackgroundVocals() {
+  if (!lines.length) {
+    showToast('No lines loaded.', 'info');
+    return;
+  }
+  const checks = document.querySelectorAll('.line-checkbox:checked');
+  const sIds = new Set(Array.from(checks).map(c => Number(c.dataset.id)));
+  const hasSelection = sIds.size > 0;
+
+  let removedLinesCount = 0;
+  let cleanedLinesCount = 0;
+  const newLines = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (hasSelection && !sIds.has(l.id)) {
+      newLines.push(l);
+      continue;
+    }
+
+    const realWords = (l.words || []).filter(w => !isBlankWordObj(w));
+    const isPureBg = !!(l.isBackground || l.role === 'x-bg') || (realWords.length > 0 && realWords.every(isBgWordObj));
+
+    if (isPureBg) {
+      removedLinesCount++;
+      continue;
+    }
+
+    if (l.words && l.words.some(isBgWordObj)) {
+      const remaining = l.words.filter(w => !isBgWordObj(w));
+      l.words = remaining;
+      l.isBackground = false;
+      l.role = null;
+      l.text = formatLineDisplayText(remaining, false);
+      if (remaining.length > 0) {
+        l.startMs = Math.min(...remaining.map(w => w.startMs));
+        l.endMs = Math.max(l.startMs + 20, Math.max(...remaining.map(w => w.endMs)));
+      }
+      cleanedLinesCount++;
+    }
+    newLines.push(l);
+  }
+
+  if (removedLinesCount > 0 || cleanedLinesCount > 0) {
+    lines = newLines;
+    pushHistory();
+    renderTimeline();
+    const parts = [];
+    if (removedLinesCount > 0) parts.push(`${removedLinesCount} BG line${removedLinesCount > 1 ? 's' : ''} removed`);
+    if (cleanedLinesCount > 0) parts.push(`${cleanedLinesCount} mixed line${cleanedLinesCount > 1 ? 's' : ''} cleaned`);
+    showToast(`Removed background vocals (${parts.join(', ')}).`, 'success');
+  } else {
+    showToast('No background vocals found to remove.', 'info');
+  }
+}
+
+function convertBgVocalsToMainLines() {
+  if (!lines.length) {
+    showToast('No lines loaded.', 'info');
+    return;
+  }
+  const checks = document.querySelectorAll('.line-checkbox:checked');
+  const sIds = new Set(Array.from(checks).map(c => Number(c.dataset.id)));
+  const hasSelection = sIds.size > 0;
+
+  let maxLineId = lines.reduce((m, l) => Math.max(m, Number(l.id) || 0), 0);
+  const allocWordId = wordIdAllocator();
+  let convertedCount = 0;
+  let extractedLinesAdded = 0;
+  const newLines = [];
+
+  function buildMainLineFromBgWords(bgWordList, templateLine, reuseLineId = null) {
+    const cleanedWords = bgWordList
+      .filter(w => !isBlankWordObj(w))
+      .sort((a, b) => a.startMs - b.startMs)
+      .map(w => {
+        const rawT = (w.text || '').trim();
+        const cleanT = rawT.replace(/^\(+/, '').replace(/\)+$/, '') || rawT;
+        const nextW = {
+          ...w,
+          id: reuseLineId !== null ? w.id : allocWordId(),
+          text: cleanT,
+          isBackground: false,
+          role: null,
+          agent: w.agent || templateLine.agent || null
+        };
+        delete nextW.bgPos;
+        delete nextW.tokenIdx;
+        return nextW;
+      })
+      .filter(w => w.text.length > 0);
+
+    if (cleanedWords.length === 0) return null;
+    const sMs = Math.min(...cleanedWords.map(w => w.startMs));
+    const eMs = Math.max(sMs + 20, Math.max(...cleanedWords.map(w => w.endMs)));
+    return {
+      id: reuseLineId !== null ? reuseLineId : (++maxLineId),
+      startMs: sMs,
+      endMs: eMs,
+      text: formatLineDisplayText(cleanedWords, false),
+      words: cleanedWords,
+      isBackground: false,
+      role: null,
+      agent: templateLine.agent || null,
+      ...(templateLine.songPart ? { songPart: templateLine.songPart } : {})
+    };
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (hasSelection && !sIds.has(l.id)) {
+      newLines.push(l);
+      continue;
+    }
+
+    if (!l.words || l.words.length === 0) {
+      if (l.isBackground || l.role === 'x-bg') {
+        l.isBackground = false;
+        l.role = null;
+        l.text = stripOuterParentheses(l.text || '');
+        convertedCount++;
+      }
+      newLines.push(l);
+      continue;
+    }
+
+    const realWords = l.words.filter(w => !isBlankWordObj(w));
+    const lineFlagBg = !!(l.isBackground || l.role === 'x-bg');
+    const hasBgWords = realWords.some(isBgWordObj);
+
+    if (!lineFlagBg && !hasBgWords) {
+      newLines.push(l);
+      continue;
+    }
+
+    const mainWords = lineFlagBg ? [] : l.words.filter(w => !isBgWordObj(w));
+    const realMainWords = mainWords.filter(w => !isBlankWordObj(w));
+    const bgWords = lineFlagBg ? realWords : realWords.filter(isBgWordObj);
+
+    if (realMainWords.length === 0) {
+      const hasBothStartAndEnd = bgWords.some(w => w.bgPos === 'start') && bgWords.some(w => w.bgPos === 'end');
+      if (hasBothStartAndEnd) {
+        const { startBg, endBg } = partitionBgWords(bgWords, []);
+        const lStart = buildMainLineFromBgWords(startBg, l, l.id);
+        const lEnd = buildMainLineFromBgWords(endBg, l, null);
+        if (lStart) { newLines.push(lStart); convertedCount++; }
+        if (lEnd) { newLines.push(lEnd); convertedCount++; extractedLinesAdded++; }
+      } else {
+        const convertedLine = buildMainLineFromBgWords(bgWords, l, l.id);
+        if (convertedLine) {
+          newLines.push(convertedLine);
+          convertedCount++;
+        } else {
+          l.isBackground = false;
+          l.role = null;
+          l.text = stripOuterParentheses(l.text || '');
+          newLines.push(l);
+          convertedCount++;
+        }
+      }
+    } else {
+      const { startBg, endBg } = partitionBgWords(bgWords, realMainWords);
+      l.words = mainWords;
+      l.isBackground = false;
+      l.role = null;
+      l.startMs = Math.min(...mainWords.map(w => w.startMs));
+      l.endMs = Math.max(l.startMs + 20, Math.max(...mainWords.map(w => w.endMs)));
+      l.text = formatLineDisplayText(mainWords, false);
+
+      const emitted = [l];
+      if (startBg.length > 0) {
+        const sLine = buildMainLineFromBgWords(startBg, l, null);
+        if (sLine) { emitted.push(sLine); convertedCount++; extractedLinesAdded++; }
+      }
+      if (endBg.length > 0) {
+        const eLine = buildMainLineFromBgWords(endBg, l, null);
+        if (eLine) { emitted.push(eLine); convertedCount++; extractedLinesAdded++; }
+      }
+      emitted.sort((a, b) => a.startMs - b.startMs);
+      newLines.push(...emitted);
+    }
+  }
+
+  if (convertedCount > 0) {
+    if (extractedLinesAdded > 0 && !hasSelection) {
+      newLines.sort((a, b) => a.startMs - b.startMs);
+    }
+    lines = newLines;
+    pushHistory();
+    renderTimeline();
+    showToast(`Converted ${convertedCount} background vocal group(s) into main lyrics line(s).`, 'success');
+  } else {
+    showToast('No background vocals found to convert.', 'info');
+  }
+}
+
+function convertWordBlocksToLines() {
+  if (!lines.length) {
+    showToast('No lines loaded.', 'info');
+    return;
+  }
+  const checks = document.querySelectorAll('.line-checkbox:checked');
+  const sIds = new Set(Array.from(checks).map(c => Number(c.dataset.id)));
+  const hasSelection = sIds.size > 0;
+
+  let maxLineId = lines.reduce((m, l) => Math.max(m, Number(l.id) || 0), 0);
+  const allocWordId = wordIdAllocator();
+  let touchedLines = 0;
+  let lyricLinesOut = 0;
+  let emptyLinesOut = 0;
+  const newLines = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (hasSelection && !sIds.has(l.id)) {
+      newLines.push(l);
+      continue;
+    }
+
+    let ws = (l.words && l.words.length > 0) ? l.words.slice() : null;
+    if (!ws) {
+      const trimmed = (l.text || '').trim();
+      if (!trimmed || trimmed === '[Empty]') {
+        newLines.push(l);
+        continue;
+      }
+      const isLineBg = !!(l.isBackground || l.role === 'x-bg');
+      const sourceTxt = isLineBg ? stripOuterParentheses(trimmed) : trimmed;
+      const toks = sourceTxt.split(/\s+/).filter(Boolean);
+      if (toks.length <= 1) {
+        newLines.push(l);
+        continue;
+      }
+      ws = toks.map(t => ({
+        id: allocWordId(),
+        text: t,
+        startMs: l.startMs,
+        endMs: Math.max(l.startMs + 20, l.endMs),
+        isBackground: isLineBg,
+        role: isLineBg ? 'x-bg' : null,
+        agent: l.agent || null
+      }));
+      timeWordsByLetters(ws, l.startMs, Math.max(l.startMs + 20, l.endMs));
+    }
+
+    if (ws.length === 1 && !isBlankWordObj(ws[0])) {
+      newLines.push(l);
+      continue;
+    }
+
+    ws.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    ws.forEach(w => {
+      if (isBlankWordObj(w)) {
+        newLines.push({
+          id: ++maxLineId,
+          startMs: w.startMs,
+          endMs: Math.max(w.endMs, w.startMs + 20),
+          text: "",
+          words: []
+        });
+        emptyLinesOut++;
+      } else {
+        const wIsBg = !!(l.isBackground || l.role === 'x-bg' || w.isBackground || w.role === 'x-bg');
+        const rawTxt = (w.text || '').trim();
+        const wordTxt = wIsBg ? (rawTxt.replace(/^\(+/, '').replace(/\)+$/, '') || rawTxt) : rawTxt;
+        const singleW = {
+          ...w,
+          id: allocWordId(),
+          text: wordTxt,
+          startMs: w.startMs,
+          endMs: Math.max(w.endMs, w.startMs + 20),
+          isBackground: wIsBg,
+          role: wIsBg ? 'x-bg' : null,
+          agent: w.agent || l.agent || null
+        };
+        delete singleW.bgPos;
+        delete singleW.tokenIdx;
+
+        newLines.push({
+          id: ++maxLineId,
+          startMs: singleW.startMs,
+          endMs: singleW.endMs,
+          text: wIsBg ? ensureParentheses(wordTxt) : wordTxt,
+          words: [singleW],
+          isBackground: wIsBg,
+          role: wIsBg ? 'x-bg' : null,
+          agent: singleW.agent || null,
+          ...(l.songPart ? { songPart: l.songPart } : {})
+        });
+        lyricLinesOut++;
+      }
+    });
+    touchedLines++;
+  }
+
+  if (touchedLines > 0) {
+    lines = newLines;
+    pushHistory();
+    renderTimeline();
+    const extra = emptyLinesOut > 0 ? ` (${lyricLinesOut} lyric line${lyricLinesOut !== 1 ? 's' : ''}, ${emptyLinesOut} empty line${emptyLinesOut !== 1 ? 's' : ''})` : ` (${lyricLinesOut} lyric line${lyricLinesOut !== 1 ? 's' : ''})`;
+    showToast(`Converted word-blocks from ${touchedLines} line${touchedLines > 1 ? 's' : ''} into lines${extra}.`, 'success');
+  } else {
+    showToast('Nothing to split: target lines already have at most 1 word block and no ghost blocks.', 'info');
+  }
+}
+
+if ($('tool-remove-bg-vocals')) {
+  $('tool-remove-bg-vocals').onclick = () => {
+    removeBackgroundVocals();
+    $('tools-menu').classList.remove('open');
+  };
+}
+if ($('tool-bg-to-main')) {
+  $('tool-bg-to-main').onclick = () => {
+    convertBgVocalsToMainLines();
+    $('tools-menu').classList.remove('open');
+  };
+}
+if ($('tool-words-to-lines')) {
+  $('tool-words-to-lines').onclick = () => {
+    convertWordBlocksToLines();
     $('tools-menu').classList.remove('open');
   };
 }
@@ -3649,6 +4776,11 @@ if ($('btn-add-bg-start')) {
   $('btn-add-bg-start').onclick = () => {
     $('edit-bg-start-section').style.display = 'block';
     $('btn-add-bg-start').style.display = 'none';
+    const def = computeDefaultBgStartRange();
+    editBgStartTimingOrig = { s: null, e: null };
+    if ($('edit-bg-start-time-start')) $('edit-bg-start-time-start').value = formatTimeHMS(def.s);
+    if ($('edit-bg-start-time-end')) $('edit-bg-start-time-end').value = formatTimeHMS(def.e);
+    refreshEditTiming();
     $('edit-bg-start-input').focus();
     lastActiveEditInput = $('edit-bg-start-input');
     updateEditHighlighters();
@@ -3659,8 +4791,11 @@ if ($('btn-add-bg-start')) {
 if ($('btn-remove-bg-start')) {
   $('btn-remove-bg-start').onclick = () => {
     $('edit-bg-start-input').value = '';
+    if ($('edit-bg-start-time-start')) { $('edit-bg-start-time-start').value = ''; $('edit-bg-start-time-start').classList.remove('invalid'); }
+    if ($('edit-bg-start-time-end')) { $('edit-bg-start-time-end').value = ''; $('edit-bg-start-time-end').classList.remove('invalid'); }
     $('edit-bg-start-section').style.display = 'none';
     $('btn-add-bg-start').style.display = 'flex';
+    refreshEditTiming();
     updateEditHighlighters();
     pushModalHistory();
     $('edit-text-input').focus();
@@ -3672,6 +4807,11 @@ if ($('btn-add-bg-end')) {
   $('btn-add-bg-end').onclick = () => {
     $('edit-bg-end-section').style.display = 'block';
     $('btn-add-bg-end').style.display = 'none';
+    const def = computeDefaultBgEndRange();
+    editBgEndTimingOrig = { s: null, e: null };
+    if ($('edit-bg-end-time-start')) $('edit-bg-end-time-start').value = formatTimeHMS(def.s);
+    if ($('edit-bg-end-time-end')) $('edit-bg-end-time-end').value = formatTimeHMS(def.e);
+    refreshEditTiming();
     $('edit-bg-end-input').focus();
     lastActiveEditInput = $('edit-bg-end-input');
     updateEditHighlighters();
@@ -3682,8 +4822,11 @@ if ($('btn-add-bg-end')) {
 if ($('btn-remove-bg-end')) {
   $('btn-remove-bg-end').onclick = () => {
     $('edit-bg-end-input').value = '';
+    if ($('edit-bg-end-time-start')) { $('edit-bg-end-time-start').value = ''; $('edit-bg-end-time-start').classList.remove('invalid'); }
+    if ($('edit-bg-end-time-end')) { $('edit-bg-end-time-end').value = ''; $('edit-bg-end-time-end').classList.remove('invalid'); }
     $('edit-bg-end-section').style.display = 'none';
     $('btn-add-bg-end').style.display = 'flex';
+    refreshEditTiming();
     updateEditHighlighters();
     pushModalHistory();
     $('edit-text-input').focus();
@@ -3884,6 +5027,31 @@ $('sw-dec').onclick = () => {
     }
 };
 
+function isEntirelyParenthesized(str) {
+  if (!str) return false;
+  const s = String(str).trim();
+  if (s.length < 2 || s[0] !== '(' || s[s.length - 1] !== ')') return false;
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')') {
+      depth--;
+      if (depth === 0 && i < s.length - 1) return false;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function stripOuterParentheses(str) {
+  if (!str) return '';
+  let s = String(str).trim();
+  while (isEntirelyParenthesized(s)) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
 function ensureParentheses(text) {
   if (!text) return '';
   let t = text.trim();
@@ -3898,9 +5066,14 @@ function formatLineDisplayText(words, isLineBg) {
   const validWords = words.filter(w => (w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\"));
   if (validWords.length === 0) return '';
 
-  const allBg = isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg'));
+  const hasMainWords = validWords.some(w => !w.isBackground && w.role !== 'x-bg');
+  const hasDistinctBgSections = !hasMainWords &&
+    validWords.some(w => (w.isBackground || w.role === 'x-bg') && w.bgPos === 'start') &&
+    validWords.some(w => (w.isBackground || w.role === 'x-bg') && w.bgPos === 'end');
+
+  const allBg = !hasMainWords && !hasDistinctBgSections && (isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg')));
   if (allBg) {
-    const raw = validWords.map(w => w.text.trim().replace(/^\(/, '').replace(/\)$/, '')).filter(Boolean).join(' ');
+    const raw = validWords.map(w => w.text.trim().replace(/^\(+/, '').replace(/\)+$/, '')).filter(Boolean).join(' ');
     return ensureParentheses(raw);
   }
 
@@ -3909,15 +5082,16 @@ function formatLineDisplayText(words, isLineBg) {
     return validWords.map(w => w.text.trim()).filter(Boolean).join(' ');
   }
 
-  // Mixed line: group into contiguous runs of bg and main words
+  // Mixed line (or separate start/end BG sections): group into contiguous runs
   const runs = [];
   let currentRun = null;
 
   for (let i = 0; i < validWords.length; i++) {
     const w = validWords[i];
     const isBg = !!(w.isBackground || w.role === 'x-bg');
-    if (!currentRun || currentRun.isBg !== isBg) {
-      currentRun = { isBg: isBg, words: [] };
+    const groupKey = isBg ? (w.bgPos || 'bg') : 'main';
+    if (!currentRun || currentRun.groupKey !== groupKey) {
+      currentRun = { isBg: isBg, groupKey: groupKey, words: [] };
       runs.push(currentRun);
     }
     currentRun.words.push(w);
@@ -3925,7 +5099,7 @@ function formatLineDisplayText(words, isLineBg) {
 
   const runTexts = runs.map(run => {
     if (run.isBg) {
-      const text = run.words.map(w => w.text.trim().replace(/^\(/, '').replace(/\)$/, '')).filter(Boolean).join(' ');
+      const text = run.words.map(w => w.text.trim().replace(/^\(+/, '').replace(/\)+$/, '')).filter(Boolean).join(' ');
       return ensureParentheses(text);
     } else {
       return run.words.map(w => w.text.trim()).filter(Boolean).join(' ');
@@ -3937,32 +5111,51 @@ function formatLineDisplayText(words, isLineBg) {
 
 function partitionBgWords(bgWords, mainWords) {
   if (!bgWords || bgWords.length === 0) return { startBg: [], endBg: [] };
-  if (!mainWords || mainWords.length === 0) return { startBg: bgWords, endBg: [] };
+
+  const explicitStart = [];
+  const explicitEnd = [];
+  const untagged = [];
+  bgWords.forEach(w => {
+    if (w.bgPos === 'start') explicitStart.push(w);
+    else if (w.bgPos === 'end') explicitEnd.push(w);
+    else untagged.push(w);
+  });
+
+  if (untagged.length === 0) {
+    return { startBg: explicitStart, endBg: explicitEnd };
+  }
+
+  if (!mainWords || mainWords.length === 0) {
+    return { startBg: [...explicitStart, ...untagged], endBg: explicitEnd };
+  }
 
   const firstMain = mainWords[0];
   const lastMain = mainWords[mainWords.length - 1];
   const effectiveMainEnd = (lastMain.endMs && lastMain.endMs > lastMain.startMs) ? lastMain.endMs : lastMain.startMs + 1000;
   const mainMid = (firstMain.startMs + effectiveMainEnd) / 2;
 
-  // Check if all bgWords have tokenIdx
-  const hasTokenIndices = bgWords.every(w => w.tokenIdx !== undefined) && firstMain.tokenIdx !== undefined && lastMain.tokenIdx !== undefined;
+  // Check if all untagged bgWords have tokenIdx
+  const hasTokenIndices = untagged.every(w => w.tokenIdx !== undefined) && firstMain.tokenIdx !== undefined && lastMain.tokenIdx !== undefined;
 
   if (hasTokenIndices) {
-    const startBg = bgWords.filter(w => w.tokenIdx < firstMain.tokenIdx);
-    const endBg = bgWords.filter(w => w.tokenIdx > lastMain.tokenIdx);
-    const midBg = bgWords.filter(w => w.tokenIdx >= firstMain.tokenIdx && w.tokenIdx <= lastMain.tokenIdx);
-    midBg.forEach(w => {
-      const wMid = (w.startMs + (w.endMs && w.endMs > w.startMs ? w.endMs : w.startMs + 500)) / 2;
-      if (wMid <= mainMid) startBg.push(w);
-      else endBg.push(w);
+    const startBg = [...explicitStart];
+    const endBg = [...explicitEnd];
+    untagged.forEach(w => {
+      if (w.tokenIdx < firstMain.tokenIdx) startBg.push(w);
+      else if (w.tokenIdx > lastMain.tokenIdx) endBg.push(w);
+      else {
+        const wMid = (w.startMs + (w.endMs && w.endMs > w.startMs ? w.endMs : w.startMs + 500)) / 2;
+        if (wMid <= mainMid) startBg.push(w);
+        else endBg.push(w);
+      }
     });
     return { startBg, endBg };
   }
 
-  const startBg = [];
-  const endBg = [];
+  const startBg = [...explicitStart];
+  const endBg = [...explicitEnd];
 
-  bgWords.forEach(w => {
+  untagged.forEach(w => {
     const wMid = (w.startMs + (w.endMs && w.endMs > w.startMs ? w.endMs : w.startMs + 500)) / 2;
     if (w.startMs < firstMain.startMs || (wMid <= mainMid && w.startMs <= lastMain.startMs)) {
       startBg.push(w);
@@ -3976,67 +5169,75 @@ function partitionBgWords(bgWords, mainWords) {
 
 function separateLineWordsForEdit(line) {
   if (!line.words || line.words.length === 0) {
-    let txt = (line.text || "").trim();
+    const txt = (line.text || "").trim();
     if (line.isBackground || line.role === 'x-bg') {
-      return { startBg: '', main: ensureParentheses(txt.replace(/^\((.*)\)$/, '$1')), endBg: '', isPureBg: true };
+      return { startBg: '', main: txt ? ensureParentheses(stripOuterParentheses(txt)) : '', endBg: '', isPureBg: true, startBgRange: null, endBgRange: null };
     }
-    const matchStart = txt.match(/^\(([^\)]+)\)\s*(.*)$/);
-    if (matchStart && matchStart[2]) {
-      return { startBg: ensureParentheses(matchStart[1].trim()), main: matchStart[2].trim(), endBg: '', isPureBg: false };
-    }
-    const matchEnd = txt.match(/^(.*?)\s*\(([^\)]+)\)$/);
-    if (matchEnd && matchEnd[1]) {
-      return { startBg: '', main: matchEnd[1].trim(), endBg: ensureParentheses(matchEnd[2].trim()), isPureBg: false };
-    }
-    return { startBg: '', main: txt, endBg: '', isPureBg: false };
+    return { startBg: '', main: txt, endBg: '', isPureBg: false, startBgRange: null, endBgRange: null };
   }
 
   const isLineBg = !!(line.isBackground || line.role === 'x-bg');
   const validWords = line.words.filter(w => (w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\"));
+  const hasMainWords = validWords.some(w => !w.isBackground && w.role !== 'x-bg');
+  const hasExplicitBgPos = validWords.some(w => (w.isBackground || w.role === 'x-bg') && (w.bgPos === 'start' || w.bgPos === 'end'));
 
-  const allBg = isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg'));
+  const allBg = !hasMainWords && !hasExplicitBgPos && (isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg')));
 
-  function formatWordList(arr) {
+  function formatMainWordList(arr) {
     return arr.map(w => {
-      let t = (w.text !== undefined && w.text !== null && w.text !== "") ? w.text : "\\";
-      return t.replace(/^\(/, '').replace(/\)$/, '');
+      return (w.text !== undefined && w.text !== null && w.text !== "") ? w.text : "\\";
     }).join(' ');
   }
 
   function formatBgWordList(arr) {
     if (!arr || arr.length === 0) return '';
-    const text = formatWordList(arr).trim();
-    return ensureParentheses(text);
+    const text = arr.map(w => {
+      let t = (w.text !== undefined && w.text !== null && w.text !== "") ? w.text : "\\";
+      return t.replace(/^\(+/, '').replace(/\)+$/, '');
+    }).filter(Boolean).join(' ').trim();
+    return text ? ensureParentheses(text) : '';
+  }
+
+  function getWordsRange(arr) {
+    if (!arr || arr.length === 0) return null;
+    return {
+      s: Math.round(Math.min(...arr.map(w => w.startMs))),
+      e: Math.round(Math.max(...arr.map(w => w.endMs)))
+    };
   }
 
   if (allBg) {
-    return { startBg: '', main: ensureParentheses(formatWordList(line.words)), endBg: '', isPureBg: true };
+    return { startBg: '', main: formatBgWordList(line.words), endBg: '', isPureBg: true, startBgRange: null, endBgRange: null };
   }
 
   const mainWords = line.words.filter(w => !w.isBackground && w.role !== 'x-bg');
   const bgWords = line.words.filter(w => (w.isBackground || w.role === 'x-bg') && (w.text || "").trim() !== "\\");
 
   if (bgWords.length === 0) {
-    return { startBg: '', main: formatWordList(mainWords), endBg: '', isPureBg: false };
+    return { startBg: '', main: formatMainWordList(mainWords), endBg: '', isPureBg: false, startBgRange: null, endBgRange: null };
   }
 
-  if (mainWords.length === 0) {
-    return { startBg: '', main: ensureParentheses(formatWordList(bgWords)), endBg: '', isPureBg: true };
+  if (mainWords.length === 0 && !hasExplicitBgPos) {
+    return { startBg: '', main: formatBgWordList(bgWords), endBg: '', isPureBg: true, startBgRange: null, endBgRange: null };
   }
 
   const { startBg: startWords, endBg: endWords } = partitionBgWords(bgWords, mainWords);
 
   return {
     startBg: formatBgWordList(startWords),
-    main: formatWordList(mainWords),
+    main: formatMainWordList(mainWords),
     endBg: formatBgWordList(endWords),
-    isPureBg: false
+    isPureBg: false,
+    startBgRange: getWordsRange(startWords),
+    endBgRange: getWordsRange(endWords)
   };
 }
 
-// ── Line timing in the Edit Line modal (HH:MM:SS.xxx) ──
+// ── Line & Background Vocal timing in the Edit Line modal (HH:MM:SS.xxx) ──
 const LINE_MIN_MS = 20;
 let editTimingOrig = { s: 0, e: 0 };
+let editBgStartTimingOrig = { s: null, e: null };
+let editBgEndTimingOrig = { s: null, e: null };
 
 function formatTimeHMS(ms) {
   ms = Math.max(0, Math.round(Number(ms) || 0));
@@ -4056,6 +5257,69 @@ function parseTimeInput(str) {
   if (hasH && mi >= 60) return null;
   const frac = m[4] ? Math.round(parseFloat('0.' + m[4]) * 1000) : 0;
   return ((h * 60 + mi) * 60 + sc) * 1000 + frac;
+}
+
+function getCurrentModalLineBounds() {
+  const sParsed = $('edit-time-start') ? parseTimeInput($('edit-time-start').value) : null;
+  const eParsed = $('edit-time-end') ? parseTimeInput($('edit-time-end').value) : null;
+  const s = sParsed !== null ? sParsed : (editingLine ? Math.round(editingLine.startMs) : 0);
+  const rawE = eParsed !== null ? eParsed : (editingLine ? Math.round(editingLine.endMs) : s + 2000);
+  const e = Math.max(s + LINE_MIN_MS * 2, rawE);
+  return { s, e };
+}
+
+function computeDefaultBgStartRange() {
+  const { s: lineS, e: lineE } = getCurrentModalLineBounds();
+  const lineDur = Math.max(LINE_MIN_MS * 2, lineE - lineS);
+  const mainWords = (editingLine && editingLine.words ? editingLine.words : [])
+    .filter(w => !w.isBackground && w.role !== 'x-bg')
+    .sort((a, b) => a.startMs - b.startMs);
+
+  const s = lineS;
+  let e;
+  if (mainWords.length > 0 && mainWords[0].startMs > lineS + 60) {
+    e = Math.min(lineE, mainWords[0].startMs);
+  } else {
+    const dur = Math.min(1000, Math.max(LINE_MIN_MS, Math.round(lineDur * 0.35)));
+    e = Math.min(lineE, lineS + dur);
+  }
+
+  const endSecVisible = $('edit-bg-end-section') && $('edit-bg-end-section').style.display !== 'none';
+  if (endSecVisible && $('edit-bg-end-time-start')) {
+    const otherS = parseTimeInput($('edit-bg-end-time-start').value);
+    if (otherS !== null && otherS > s + LINE_MIN_MS * 2 && e >= otherS) {
+      const gap = Math.max(LINE_MIN_MS, Math.min(100, Math.floor((otherS - s) * 0.2)));
+      e = Math.max(s + LINE_MIN_MS, otherS - gap);
+    }
+  }
+  return { s: Math.round(s), e: Math.round(Math.max(s + LINE_MIN_MS, e)) };
+}
+
+function computeDefaultBgEndRange() {
+  const { s: lineS, e: lineE } = getCurrentModalLineBounds();
+  const lineDur = Math.max(LINE_MIN_MS * 2, lineE - lineS);
+  const mainWords = (editingLine && editingLine.words ? editingLine.words : [])
+    .filter(w => !w.isBackground && w.role !== 'x-bg')
+    .sort((a, b) => a.startMs - b.startMs);
+
+  const e = lineE;
+  let s;
+  if (mainWords.length > 0 && lineE > mainWords[mainWords.length - 1].endMs + 60) {
+    s = Math.max(lineS, mainWords[mainWords.length - 1].endMs);
+  } else {
+    const dur = Math.min(1000, Math.max(LINE_MIN_MS, Math.round(lineDur * 0.35)));
+    s = Math.max(lineS, lineE - dur);
+  }
+
+  const startSecVisible = $('edit-bg-start-section') && $('edit-bg-start-section').style.display !== 'none';
+  if (startSecVisible && $('edit-bg-start-time-end')) {
+    const otherE = parseTimeInput($('edit-bg-start-time-end').value);
+    if (otherE !== null && otherE < e - LINE_MIN_MS * 2 && s <= otherE) {
+      const gap = Math.max(LINE_MIN_MS, Math.min(100, Math.floor((e - otherE) * 0.2)));
+      s = Math.min(e - LINE_MIN_MS, otherE + gap);
+    }
+  }
+  return { s: Math.round(Math.min(e - LINE_MIN_MS, s)), e: Math.round(e) };
 }
 
 // Moves the line's edges. A side passed as null is left alone.
@@ -4091,37 +5355,73 @@ function setLineTiming(line, newStart, newEnd) {
   if (newEnd != null) line.endMs = ex.e;
 }
 
+function applyChannelTimeRange(words, targetS, targetE, forceRemap) {
+  if (!words || words.length === 0 || targetS == null || targetE == null) return words;
+  const s0 = Math.max(0, Math.round(targetS));
+  const span = Math.max(LINE_MIN_MS, Math.round(targetE) - s0);
+  const e0 = s0 + span;
+  const curS = Math.min(...words.map(w => w.startMs));
+  const curE = Math.max(...words.map(w => w.endMs));
+  const curSpan = curE - curS;
+  if (!forceRemap && curS === s0 && curE === e0) return words;
+
+  if (curSpan <= 0 || words.length === 1) {
+    timeWordsByLetters(words, s0, e0);
+    return words;
+  }
+
+  const k = span / curSpan;
+  words.forEach(w => {
+    w.startMs = Math.round(s0 + (w.startMs - curS) * k);
+    w.endMs = Math.round(s0 + (w.endMs - curS) * k);
+  });
+  for (let i = 1; i < words.length; i++) {
+    if (words[i].startMs < words[i - 1].endMs) {
+      const mid = Math.round((words[i].startMs + words[i - 1].endMs) / 2);
+      words[i - 1].endMs = mid;
+      words[i].startMs = mid;
+    }
+  }
+  words[0].startMs = s0;
+  words[words.length - 1].endMs = e0;
+  words.forEach(w => {
+    if (w.endMs <= w.startMs) w.endMs = Math.min(e0, w.startMs + 1);
+  });
+  return words;
+}
+
 // Pure validation (no DOM). opts: { allowOverlap, duration }. Only the sides the user actually changed are checked.
-function validateLineTiming(line, allLines, startStr, endStr, orig, opts) {
+function validateLineTiming(line, allLines, startStr, endStr, orig, opts, labelPrefix = '') {
+  const pfx = labelPrefix ? (labelPrefix + ' ') : '';
   const res = { ok: false, startMs: null, endMs: null, startChanged: false, endChanged: false, errors: [], warnings: [], badStart: false, badEnd: false };
   const s = parseTimeInput(startStr), e = parseTimeInput(endStr);
-  if (s === null) { res.errors.push('Start time is not valid. Use HH:MM:SS.xxx'); res.badStart = true; }
-  if (e === null) { res.errors.push('End time is not valid. Use HH:MM:SS.xxx'); res.badEnd = true; }
+  if (s === null) { res.errors.push(`${pfx}Start time is not valid. Use HH:MM:SS.xxx`); res.badStart = true; }
+  if (e === null) { res.errors.push(`${pfx}End time is not valid. Use HH:MM:SS.xxx`); res.badEnd = true; }
   if (res.errors.length) return res;
 
   const idx = allLines.indexOf(line);
   const prev = idx > 0 ? allLines[idx - 1] : null;
   const next = (idx >= 0 && idx < allLines.length - 1) ? allLines[idx + 1] : null;
-  res.startChanged = s !== orig.s;
-  res.endChanged = e !== orig.e;
+  res.startChanged = orig.s === null || s !== orig.s;
+  res.endChanged = orig.e === null || e !== orig.e;
   let ns = s, ne = e;
 
   if (!opts.allowOverlap) {
     if (res.startChanged && prev && ns < prev.endMs) {
-      res.warnings.push(`Start overlaps the previous line (it ends at ${formatTimeHMS(prev.endMs)}) and will be limited to that time. Turn on Overlap mode to allow it.`);
+      res.warnings.push(`${pfx}Start overlaps the previous line (it ends at ${formatTimeHMS(prev.endMs)}) and will be limited to that time. Turn on Overlap mode to allow it.`);
       ns = prev.endMs;
     }
     if (res.endChanged && next && ne > next.startMs) {
-      res.warnings.push(`End overlaps the next line (it starts at ${formatTimeHMS(next.startMs)}) and will be limited to that time. Turn on Overlap mode to allow it.`);
+      res.warnings.push(`${pfx}End overlaps the next line (it starts at ${formatTimeHMS(next.startMs)}) and will be limited to that time. Turn on Overlap mode to allow it.`);
       ne = next.startMs;
     }
   }
   if (opts.duration > 0 && res.endChanged && ne > opts.duration) {
-    res.warnings.push(`End is beyond the audio length (${formatTimeHMS(opts.duration)}) and will be limited to it.`);
+    res.warnings.push(`${pfx}End is beyond the audio length (${formatTimeHMS(opts.duration)}) and will be limited to it.`);
     ne = opts.duration;
   }
   if (ne - ns < LINE_MIN_MS) {
-    res.errors.push(`End must be at least ${LINE_MIN_MS} ms after Start.`);
+    res.errors.push(`${pfx}End must be at least ${LINE_MIN_MS} ms after Start.`);
     res.badEnd = true;
     return res;
   }
@@ -4132,9 +5432,51 @@ function validateLineTiming(line, allLines, startStr, endStr, orig, opts) {
 function refreshEditTiming() {
   const sIn = $('edit-time-start'), eIn = $('edit-time-end');
   if (!sIn || !eIn || !editingLine) return null;
-  const res = validateLineTiming(editingLine, lines, sIn.value, eIn.value, editTimingOrig, { allowOverlap: allowLineOverlap, duration });
+  const opts = { allowOverlap: allowLineOverlap, duration };
+  const res = validateLineTiming(editingLine, lines, sIn.value, eIn.value, editTimingOrig, opts);
   sIn.classList.toggle('invalid', res.badStart);
   eIn.classList.toggle('invalid', res.badEnd);
+
+  const allErrors = [...res.errors];
+  const allWarnings = [...res.warnings];
+
+  let bgStartRes = null;
+  const showStart = $('edit-bg-start-section') && $('edit-bg-start-section').style.display !== 'none';
+  const bssIn = $('edit-bg-start-time-start'), bseIn = $('edit-bg-start-time-end');
+  if (bssIn && bseIn) {
+    if (showStart) {
+      bgStartRes = validateLineTiming(editingLine, lines, bssIn.value, bseIn.value, editBgStartTimingOrig, opts, 'BG (Start)');
+      bssIn.classList.toggle('invalid', bgStartRes.badStart);
+      bseIn.classList.toggle('invalid', bgStartRes.badEnd);
+      bgStartRes.errors.forEach(t => { if (!allErrors.includes(t)) allErrors.push(t); });
+      bgStartRes.warnings.forEach(t => { if (!allWarnings.includes(t)) allWarnings.push(t); });
+    } else {
+      bssIn.classList.remove('invalid');
+      bseIn.classList.remove('invalid');
+    }
+  }
+
+  let bgEndRes = null;
+  const showEnd = $('edit-bg-end-section') && $('edit-bg-end-section').style.display !== 'none';
+  const besIn = $('edit-bg-end-time-start'), beeIn = $('edit-bg-end-time-end');
+  if (besIn && beeIn) {
+    if (showEnd) {
+      bgEndRes = validateLineTiming(editingLine, lines, besIn.value, beeIn.value, editBgEndTimingOrig, opts, 'BG (End)');
+      besIn.classList.toggle('invalid', bgEndRes.badStart);
+      beeIn.classList.toggle('invalid', bgEndRes.badEnd);
+      bgEndRes.errors.forEach(t => { if (!allErrors.includes(t)) allErrors.push(t); });
+      bgEndRes.warnings.forEach(t => { if (!allWarnings.includes(t)) allWarnings.push(t); });
+    } else {
+      besIn.classList.remove('invalid');
+      beeIn.classList.remove('invalid');
+    }
+  }
+
+  // Warn if both BG sections are open and their Start–End windows overlap or touch
+  if (bgStartRes && bgStartRes.ok && bgEndRes && bgEndRes.ok && bgStartRes.endMs > bgEndRes.startMs) {
+    allWarnings.push('BG (Start) and BG (End) time ranges overlap.');
+  }
+
   const st = $('edit-overlap-state');
   if (st) st.textContent = allowLineOverlap ? 'ON' : 'OFF';
   const durEl = $('edit-time-dur');
@@ -4144,20 +5486,113 @@ function refreshEditTiming() {
   }
   const msg = $('edit-time-msg');
   if (msg) {
-    msg.innerHTML = res.errors.map(t => `<div class="msg-error"><i class="fas fa-exclamation-circle"></i> ${escapeHtml(t)}</div>`).join('')
-      + res.warnings.map(t => `<div class="msg-warn"><i class="fas fa-exclamation-triangle"></i> ${escapeHtml(t)}</div>`).join('');
+    msg.innerHTML = allErrors.map(t => `<div class="msg-error"><i class="fas fa-exclamation-circle"></i> ${escapeHtml(t)}</div>`).join('')
+      + allWarnings.map(t => `<div class="msg-warn"><i class="fas fa-exclamation-triangle"></i> ${escapeHtml(t)}</div>`).join('');
   }
+  res.bgStart = bgStartRes;
+  res.bgEnd = bgEndRes;
+  res.allWarnings = allWarnings;
   return res;
 }
 
-['edit-time-start', 'edit-time-end'].forEach(id => {
+function getTimeStepMs(e) {
+  if (e && e.altKey) return 10;
+  if (e && e.shiftKey) return 1000;
+  if (e && (e.ctrlKey || e.metaKey)) return 500;
+  return 100;
+}
+
+function stepTimeInput(el, dir, e, recordHistory = true) {
+  if (!el) return;
+  let cur = parseTimeInput(el.value);
+  if (cur === null) {
+    cur = editingLine ? Math.round(editingLine.startMs) : 0;
+  }
+  const step = getTimeStepMs(e);
+  const next = Math.max(0, cur + dir * step);
+  el.value = formatTimeHMS(next);
+  refreshEditTiming();
+  if (recordHistory) pushModalHistory();
+}
+
+const allEditTimeInputIds = [
+  'edit-time-start',
+  'edit-time-end',
+  'edit-bg-start-time-start',
+  'edit-bg-start-time-end',
+  'edit-bg-end-time-start',
+  'edit-bg-end-time-end'
+];
+
+allEditTimeInputIds.forEach(id => {
   const el = $(id);
+  if (!el) return;
   el.addEventListener('input', () => refreshEditTiming());
   el.addEventListener('blur', () => {
     const ms = parseTimeInput(el.value);
-    if (ms !== null) { el.value = formatTimeHMS(ms); refreshEditTiming(); }
+    if (ms !== null) {
+      el.value = formatTimeHMS(ms);
+      refreshEditTiming();
+      pushModalHistory();
+    }
   });
-  el.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); $('et-apply').click(); } });
+  el.addEventListener('wheel', e => {
+    if (!editingLine) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const dir = e.deltaY < 0 ? 1 : (e.deltaY > 0 ? -1 : 0);
+    if (dir !== 0) stepTimeInput(el, dir, e, true);
+  }, { passive: false });
+  el.addEventListener('keydown', e => {
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      stepTimeInput(el, 1, e, true);
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      stepTimeInput(el, -1, e, true);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      $('et-apply').click();
+    } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      modalUndo();
+    } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+      e.preventDefault();
+      e.stopPropagation();
+      modalRedo();
+    }
+  });
+});
+
+// Up/Down spinner buttons for time boxes (with press-and-hold auto-repeat)
+document.querySelectorAll('#edit-text-modal .time-spin-btn').forEach(btn => {
+  let holdDelay = null;
+  let holdTimer = null;
+  const stopHold = (commitHist) => {
+    if (holdDelay) { clearTimeout(holdDelay); holdDelay = null; }
+    if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+    if (commitHist) pushModalHistory();
+  };
+  btn.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const target = $(btn.dataset.target);
+    if (!target) return;
+    const dir = btn.classList.contains('time-spin-up') ? 1 : -1;
+    let lastMods = { shiftKey: e.shiftKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, altKey: e.altKey };
+    stepTimeInput(target, dir, lastMods, false);
+    stopHold(false);
+    holdDelay = setTimeout(() => {
+      holdTimer = setInterval(() => {
+        stepTimeInput(target, dir, lastMods, false);
+      }, 65);
+    }, 360);
+  });
+  ['pointerup', 'pointercancel'].forEach(ev => btn.addEventListener(ev, () => stopHold(true)));
+  btn.addEventListener('pointerleave', () => {
+    if (holdDelay || holdTimer) stopHold(true);
+  });
 });
 
 function openEditTextModal(line) {
@@ -4165,7 +5600,6 @@ function openEditTextModal(line) {
   editTimingOrig = { s: Math.round(line.startMs), e: Math.round(line.endMs) };
   $('edit-time-start').value = formatTimeHMS(line.startMs);
   $('edit-time-end').value = formatTimeHMS(line.endMs);
-  refreshEditTiming();
   const splitData = separateLineWordsForEdit(line);
 
   if ($('edit-bg-start-input')) $('edit-bg-start-input').value = splitData.startBg;
@@ -4179,6 +5613,30 @@ function openEditTextModal(line) {
   const showEnd = splitData.endBg.length > 0;
   if ($('edit-bg-end-section')) $('edit-bg-end-section').style.display = showEnd ? 'block' : 'none';
   if ($('btn-add-bg-end')) $('btn-add-bg-end').style.display = showEnd ? 'none' : 'flex';
+
+  if (showStart) {
+    const r = splitData.startBgRange || computeDefaultBgStartRange();
+    editBgStartTimingOrig = splitData.startBgRange ? { s: r.s, e: r.e } : { s: null, e: null };
+    if ($('edit-bg-start-time-start')) $('edit-bg-start-time-start').value = formatTimeHMS(r.s);
+    if ($('edit-bg-start-time-end')) $('edit-bg-start-time-end').value = formatTimeHMS(r.e);
+  } else {
+    editBgStartTimingOrig = { s: null, e: null };
+    if ($('edit-bg-start-time-start')) $('edit-bg-start-time-start').value = '';
+    if ($('edit-bg-start-time-end')) $('edit-bg-start-time-end').value = '';
+  }
+
+  if (showEnd) {
+    const r = splitData.endBgRange || computeDefaultBgEndRange();
+    editBgEndTimingOrig = splitData.endBgRange ? { s: r.s, e: r.e } : { s: null, e: null };
+    if ($('edit-bg-end-time-start')) $('edit-bg-end-time-start').value = formatTimeHMS(r.s);
+    if ($('edit-bg-end-time-end')) $('edit-bg-end-time-end').value = formatTimeHMS(r.e);
+  } else {
+    editBgEndTimingOrig = { s: null, e: null };
+    if ($('edit-bg-end-time-start')) $('edit-bg-end-time-start').value = '';
+    if ($('edit-bg-end-time-end')) $('edit-bg-end-time-end').value = '';
+  }
+
+  refreshEditTiming();
 
   $('edit-keep-structure').checked = false;
   lastActiveEditInput = $('edit-text-input');
@@ -4195,54 +5653,35 @@ function openEditTextModal(line) {
   startEditSync();
 }
 
-function parseSectionTokens(inputVal, defaultIsBg = false) {
+function parseMainBoxTokens(inputVal) {
   if (!inputVal) return [];
-  const rawParts = inputVal.replace(/([\\])/g, ' $1 ').split(/\s+/).filter(t => t);
-  const tokens = [];
-  let inParenthesis = false;
+  const rawParts = inputVal.replace(/([\\])/g, ' $1 ').split(/\s+/).filter(Boolean);
+  return rawParts.map(t => ({
+    text: (t === '\\') ? '' : t,
+    rawText: t,
+    isBackground: false
+  }));
+}
 
-  for (let i = 0; i < rawParts.length; i++) {
-    let t = rawParts[i];
-    let openCount = 0;
-    while (t.startsWith('(')) {
-      openCount++;
-      t = t.slice(1);
-    }
-    let closeCount = 0;
-    while (t.endsWith(')')) {
-      closeCount++;
-      t = t.slice(0, -1);
-    }
-    if (openCount > 0) inParenthesis = true;
-    const currentBg = inParenthesis || defaultIsBg;
-    if (t !== '') {
-      tokens.push({
-        text: (t === '\\') ? '' : t,
-        rawText: t,
-        isBackground: currentBg
-      });
-    }
-    if (closeCount > 0) inParenthesis = false;
-  }
-  return tokens;
+function parseBgBoxTokens(inputVal) {
+  if (!inputVal) return [];
+  const inner = stripOuterParentheses(inputVal);
+  if (!inner) return [];
+  const rawParts = inner.replace(/([\\])/g, ' $1 ').split(/\s+/).filter(Boolean);
+  return rawParts.map(t => {
+    const cleaned = (t === '\\') ? '\\' : (t.replace(/^\(+/, '').replace(/\)+$/, '') || t);
+    return {
+      text: (cleaned === '\\') ? '' : cleaned,
+      rawText: cleaned,
+      isBackground: true
+    };
+  });
 }
 
 $('et-apply').onclick = () => {
   if (!editingLine) {
     $('edit-text-modal').style.display = 'none';
     return;
-  }
-
-  // Line timing (Start / End). Applied first so the text edit below maps onto the new timestamps.
-  const tv = refreshEditTiming();
-  if (!tv || !tv.ok) {
-    const bad = (tv && tv.badStart) ? $('edit-time-start') : $('edit-time-end');
-    if (bad) bad.focus();
-    return; // keep the modal open so the problem can be fixed
-  }
-  if (tv.startChanged || tv.endChanged) {
-    setLineTiming(editingLine, tv.startChanged ? tv.startMs : null, tv.endChanged ? tv.endMs : null);
-    if (tv.warnings.length) showToast('Line time was limited to avoid overlapping neighbouring lines (turn on Overlap mode to allow it)', 'info', 4200);
   }
 
   const showStart = $('edit-bg-start-section') && $('edit-bg-start-section').style.display !== 'none';
@@ -4252,28 +5691,62 @@ $('et-apply').onclick = () => {
   const mainVal = $('edit-text-input') ? $('edit-text-input').value.trim() : '';
   let endVal = showEnd && $('edit-bg-end-input') ? $('edit-bg-end-input').value.trim() : '';
 
+  // Validate line & active BG section timings first
+  const tv = refreshEditTiming();
+  if (!tv || !tv.ok) {
+    const bad = (tv && tv.badStart) ? $('edit-time-start') : $('edit-time-end');
+    if (bad) bad.focus();
+    return;
+  }
+  if (showStart && startVal && (!tv.bgStart || !tv.bgStart.ok)) {
+    const bad = (tv.bgStart && tv.bgStart.badStart) ? $('edit-bg-start-time-start') : $('edit-bg-start-time-end');
+    if (bad) bad.focus();
+    return;
+  }
+  if (showEnd && endVal && (!tv.bgEnd || !tv.bgEnd.ok)) {
+    const bad = (tv.bgEnd && tv.bgEnd.badStart) ? $('edit-bg-end-time-start') : $('edit-bg-end-time-end');
+    if (bad) bad.focus();
+    return;
+  }
+
+  const targetLineS = tv.startMs;
+  const targetLineE = tv.endMs;
+  if (tv.startChanged || tv.endChanged) {
+    setLineTiming(editingLine, tv.startChanged ? tv.startMs : null, tv.endChanged ? tv.endMs : null);
+  }
+  const hasOverlapLimitWarn = (tv.allWarnings || tv.warnings || []).some(w => w.includes('overlaps the') || w.includes('beyond the audio length'));
+  if (hasOverlapLimitWarn) {
+    showToast('Timing was limited to avoid overlapping neighbouring lines (turn on Overlap mode to allow it)', 'info', 4200);
+  }
+
   if (startVal) {
-    startVal = ensureParentheses(startVal);
+    startVal = ensureParentheses(stripOuterParentheses(startVal));
     if ($('edit-bg-start-input')) $('edit-bg-start-input').value = startVal;
   }
   if (endVal) {
-    endVal = ensureParentheses(endVal);
+    endVal = ensureParentheses(stripOuterParentheses(endVal));
     if ($('edit-bg-end-input')) $('edit-bg-end-input').value = endVal;
   }
 
-  const isLineBg = !!(editingLine.isBackground || editingLine.role === 'x-bg');
-  const startTokens = parseSectionTokens(startVal, true);
-  const mainTokens = parseSectionTokens(mainVal, isLineBg && !showStart && !showEnd);
-  const endTokens = parseSectionTokens(endVal, true);
+  const allocWordId = wordIdAllocator();
+  const wasLineBg = !!(editingLine.isBackground || editingLine.role === 'x-bg');
+  const hasDedicatedBgSection = (showStart && startVal.length > 0) || (showEnd && endVal.length > 0) || showStart || showEnd;
+  const mainIsPureBg = wasLineBg && !hasDedicatedBgSection && isEntirelyParenthesized(mainVal);
+
+  const startTokens = parseBgBoxTokens(startVal);
+  const mainTokens = mainIsPureBg ? parseBgBoxTokens(mainVal) : parseMainBoxTokens(mainVal);
+  const endTokens = parseBgBoxTokens(endVal);
 
   const newTokens = [];
-  startTokens.forEach(t => newTokens.push({ ...t, tokenIdx: newTokens.length, isStartBg: true }));
-  mainTokens.forEach(t => newTokens.push({ ...t, tokenIdx: newTokens.length, isMain: true }));
-  endTokens.forEach(t => newTokens.push({ ...t, tokenIdx: newTokens.length, isEndBg: true }));
+  startTokens.forEach(t => { t.tokenIdx = newTokens.length; t.bgPos = 'start'; newTokens.push({ ...t, isStartBg: true }); });
+  mainTokens.forEach(t => { t.tokenIdx = newTokens.length; newTokens.push({ ...t, isMain: true }); });
+  endTokens.forEach(t => { t.tokenIdx = newTokens.length; t.bgPos = 'end'; newTokens.push({ ...t, isEndBg: true }); });
 
   if (newTokens.length === 0) {
     editingLine.words = [];
     editingLine.text = "";
+    editingLine.isBackground = false;
+    editingLine.role = null;
     pushHistory(); renderTimeline();
     $('edit-text-modal').style.display = 'none';
     editingLine = null;
@@ -4281,112 +5754,155 @@ $('et-apply').onclick = () => {
   }
 
   const hasBgWords = editingLine.words && editingLine.words.some(w => w.isBackground || w.role === 'x-bg');
-  const isLineOrBg = isLineBg || hasBgWords;
+  const isLineOrBg = wasLineBg || hasBgWords || hasDedicatedBgSection;
 
-  const oldWords = (editingLine.words && editingLine.words.length > 0)
-      ? (isLineOrBg
-          ? editingLine.words.filter(w => w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\")
-          : editingLine.words)
-      : editingLine.text.trim().split(/\s+/).filter(t => t).map((t, i, arr) => {
-          const p = (editingLine.endMs - editingLine.startMs) / arr.length;
-          const tClean = t.replace(/[\(\)]/g, '');
-          return {
-              id: `tmp-${Date.now()}-${i}`,
-              text: tClean,
-              startMs: Math.round(editingLine.startMs + p * i),
-              endMs: Math.round(editingLine.startMs + p * (i + 1)),
-              isBackground: isLineBg || (t.startsWith('(') && t.endsWith(')'))
-          };
-      });
+  let oldWords = [];
+  if (editingLine.words && editingLine.words.length > 0) {
+    oldWords = isLineOrBg
+      ? editingLine.words.filter(w => w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\")
+      : editingLine.words;
+  } else {
+    const fallbackSrc = wasLineBg ? stripOuterParentheses(editingLine.text || '') : (editingLine.text || '').trim();
+    const fallbackToks = fallbackSrc.split(/\s+/).filter(Boolean);
+    oldWords = fallbackToks.map(t => ({
+      id: allocWordId(),
+      text: t,
+      startMs: editingLine.startMs,
+      endMs: Math.max(editingLine.startMs + 20, editingLine.endMs),
+      isBackground: wasLineBg,
+      role: wasLineBg ? 'x-bg' : null
+    }));
+    if (oldWords.length > 0) timeWordsByLetters(oldWords, editingLine.startMs, Math.max(editingLine.startMs + 20, editingLine.endMs));
+  }
+
+  // Classify old words into 3 independent channels: Start BG, Main, End BG
+  const oldMainWords = [];
+  const oldBgWords = [];
+  if (wasLineBg && hasDedicatedBgSection && oldWords.every(w => w.isBackground || w.role === 'x-bg') && !oldWords.some(w => w.bgPos === 'start' || w.bgPos === 'end')) {
+    // Line was previously a pure BG line (e.g. parenthesized main lyric) and user just added a dedicated Start/End BG channel:
+    // treat the pre-existing words as the old Main channel so their word timings stay mapped to Main Lyrics!
+    oldWords.forEach(w => oldMainWords.push({ ...w, isBackground: false, role: null }));
+  } else {
+    oldWords.forEach(w => {
+      if (w.isBackground || w.role === 'x-bg') {
+        oldBgWords.push(w);
+      } else {
+        oldMainWords.push(w);
+      }
+    });
+  }
+  const { startBg: oldStartBgWords, endBg: oldEndBgWords } = mainIsPureBg
+    ? { startBg: [], endBg: [] }
+    : partitionBgWords(oldBgWords, oldMainWords);
+
+  const bgStartRangeChanged = !!(tv.bgStart && (tv.bgStart.startChanged || tv.bgStart.endChanged));
+  const bgEndRangeChanged = !!(tv.bgEnd && (tv.bgEnd.startChanged || tv.bgEnd.endChanged));
 
   const keepStructure = $('edit-keep-structure').checked;
 
-  // 1-to-1 bypass if word counts match exactly AND Keep Word Timings is checked
-  if (newTokens.length === oldWords.length && keepStructure) {
-    const resultWords = oldWords.map((w, i) => {
-      const isBg = newTokens[i].isBackground;
-      return {
-        ...w,
-        text: (newTokens[i].text === '\\') ? "" : newTokens[i].text,
-        isBackground: isBg,
-        role: isBg ? 'x-bg' : null,
-        tokenIdx: i
-      };
-    });
+  // 1-to-1 bypass only when every channel's word count matches and BG timing ranges were not changed
+  if (keepStructure && !bgStartRangeChanged && !bgEndRangeChanged &&
+      newTokens.length === oldWords.length &&
+      startTokens.length === oldStartBgWords.length &&
+      mainTokens.length === (mainIsPureBg ? oldWords.length : oldMainWords.length) &&
+      endTokens.length === oldEndBgWords.length) {
+    const orderedOld = mainIsPureBg ? [...oldWords] : [...oldStartBgWords, ...oldMainWords, ...oldEndBgWords];
+    if (orderedOld.length === newTokens.length) {
+      const resultWords = orderedOld.map((w, i) => {
+        const tok = newTokens[i];
+        const isBg = tok.isBackground;
+        const nextW = {
+          ...w,
+          text: (tok.text === '\\') ? "" : tok.text,
+          isBackground: isBg,
+          role: isBg ? 'x-bg' : null,
+          tokenIdx: i
+        };
+        if (tok.isStartBg) nextW.bgPos = 'start';
+        else if (tok.isEndBg) nextW.bgPos = 'end';
+        else delete nextW.bgPos;
+        return nextW;
+      });
 
-    editingLine.words = resultWords;
-    editingLine.text = formatLineDisplayText(resultWords, isLineBg);
-    pushHistory(); renderTimeline();
-    $('edit-text-modal').style.display = 'none';
-    editingLine = null;
-    return;
+      editingLine.isBackground = mainIsPureBg;
+      editingLine.role = mainIsPureBg ? 'x-bg' : null;
+      editingLine.words = resultWords;
+      editingLine.text = formatLineDisplayText(resultWords, mainIsPureBg);
+      pushHistory(); renderTimeline();
+      $('edit-text-modal').style.display = 'none';
+      editingLine = null;
+      return;
+    }
   }
 
-  // Compute default timings for newly added words
-  const defaultP = (editingLine.endMs - editingLine.startMs) / Math.max(1, newTokens.length);
+  // Build separate token lists for Start BG, Main, and End BG
+  const targetStartBgTokens = [];
+  const targetEndBgTokens = [];
   const targetMainTokens = [];
-  const targetBgTokens = [];
 
-  newTokens.forEach((t, i) => {
-    let defStart = Math.round(editingLine.startMs + defaultP * i);
-    let defEnd = Math.round(editingLine.startMs + defaultP * (i + 1));
+  const bgStartWindow = (tv.bgStart && tv.bgStart.ok) ? { s: tv.bgStart.startMs, e: tv.bgStart.endMs } : computeDefaultBgStartRange();
+  const bgEndWindow = (tv.bgEnd && tv.bgEnd.ok) ? { s: tv.bgEnd.startMs, e: tv.bgEnd.endMs } : computeDefaultBgEndRange();
+  const mainP = (targetLineE - targetLineS) / Math.max(1, mainTokens.length);
 
-    if (t.isStartBg) {
-      defStart = Math.round(editingLine.startMs + (i * 300));
-      defEnd = Math.round(editingLine.startMs + ((i + 1) * 300));
-    } else if (t.isEndBg) {
-      const endOffset = (endTokens.length - (i - startTokens.length - mainTokens.length));
-      defStart = Math.max(editingLine.startMs, Math.round(editingLine.endMs - (endOffset * 300)));
-      defEnd = Math.max(editingLine.startMs, Math.round(editingLine.endMs - ((endOffset - 1) * 300)));
-    }
-
-    const tObj = {
+  startTokens.forEach((t, idx) => {
+    const p = (bgStartWindow.e - bgStartWindow.s) / Math.max(1, startTokens.length);
+    targetStartBgTokens.push({
       text: t.text,
       rawText: t.rawText,
-      isBackground: t.isBackground,
-      tokenIdx: i,
-      defaultStartMs: defStart,
-      defaultEndMs: defEnd
-    };
-
-    if (t.isBackground) {
-      targetBgTokens.push(tObj);
-    } else {
-      targetMainTokens.push(tObj);
-    }
+      isBackground: true,
+      bgPos: 'start',
+      tokenIdx: t.tokenIdx,
+      defaultStartMs: Math.round(bgStartWindow.s + p * idx),
+      defaultEndMs: Math.round(bgStartWindow.s + p * (idx + 1))
+    });
   });
 
-  // Clean text helper for matching words between channels
+  mainTokens.forEach((t, idx) => {
+    targetMainTokens.push({
+      text: t.text,
+      rawText: t.rawText,
+      isBackground: mainIsPureBg,
+      tokenIdx: t.tokenIdx,
+      defaultStartMs: Math.round(targetLineS + mainP * idx),
+      defaultEndMs: Math.round(targetLineS + mainP * (idx + 1))
+    });
+  });
+
+  endTokens.forEach((t, idx) => {
+    const p = (bgEndWindow.e - bgEndWindow.s) / Math.max(1, endTokens.length);
+    targetEndBgTokens.push({
+      text: t.text,
+      rawText: t.rawText,
+      isBackground: true,
+      bgPos: 'end',
+      tokenIdx: t.tokenIdx,
+      defaultStartMs: Math.round(bgEndWindow.s + p * idx),
+      defaultEndMs: Math.round(bgEndWindow.s + p * (idx + 1))
+    });
+  });
+
+  // Clean text helper for matching words within a channel
   function cleanTextForMatch(txt) {
     return (txt || "").replace(/[\(\)]/g, '').toLowerCase().trim();
   }
 
-  // Classify old words by channel
-  const oldMainWords = [];
-  const oldBgWords = [];
-  oldWords.forEach(w => {
-    if (w.isBackground || w.role === 'x-bg') {
-      oldBgWords.push(w);
-    } else {
-      oldMainWords.push(w);
-    }
-  });
-
   function alignChannel(tokens, channelOldWords, isBgChannel) {
     if (tokens.length === 0) return [];
     if (channelOldWords.length === 0) {
-      return tokens.map((tObj, i) => {
-        return {
-          id: `tmp-${Date.now()}-${isBgChannel ? 'bg' : 'main'}-${i}-${Math.random()}`,
-          text: (tObj.text === '\\') ? "" : tObj.text,
-          startMs: tObj.defaultStartMs,
-          endMs: tObj.defaultEndMs,
-          isBackground: isBgChannel,
-          role: isBgChannel ? 'x-bg' : null,
-          agent: editingLine.agent,
-          tokenIdx: tObj.tokenIdx
-        };
-      });
+      const created = tokens.map(tObj => ({
+        id: allocWordId(),
+        text: (tObj.text === '\\') ? "" : tObj.text,
+        startMs: tObj.defaultStartMs,
+        endMs: tObj.defaultEndMs,
+        isBackground: isBgChannel,
+        role: isBgChannel ? 'x-bg' : null,
+        agent: editingLine.agent,
+        tokenIdx: tObj.tokenIdx
+      }));
+      const s0 = tokens[0].defaultStartMs;
+      const e0 = tokens[tokens.length - 1].defaultEndMs;
+      if (e0 > s0) timeWordsByLetters(created, s0, e0);
+      return created;
     }
 
     // If lengths match
@@ -4442,7 +5958,7 @@ $('et-apply').onclick = () => {
               matched[i] = {
                 text: text,
                 duration: 50,
-                id: Date.now() + i + Math.random(),
+                id: allocWordId(),
                 agent: editingLine.agent,
                 tokenIdx: tObj.tokenIdx
               };
@@ -4506,7 +6022,7 @@ $('et-apply').onclick = () => {
           const last = resultWords[resultWords.length - 1];
           const start = last ? last.endMs : (channelOldWords.length ? channelOldWords[channelOldWords.length-1].endMs : editingLine.startMs);
           resultWords.push({ 
-            id: Date.now() + i + Math.random(), 
+            id: allocWordId(), 
             text: text, 
             startMs: start, 
             endMs: Math.max(start + 100, editingLine.endMs),
@@ -4589,22 +6105,22 @@ $('et-apply').onclick = () => {
         if (oldInGap.length > 0) {
           const spanStart = oldInGap[0].startMs;
           const spanEnd = oldInGap[oldInGap.length - 1].endMs;
-          const dur = spanEnd - spanStart;
-          const perW = dur / newInGap.length;
-          newInGap.forEach((tObj, idx) => {
+          const gapBuilt = newInGap.map((tObj, idx) => {
             const isBlank = (tObj.text === "\\");
-            resultWords.push({
-              id: oldInGap[idx] ? oldInGap[idx].id : (Date.now() + Math.random()),
+            return {
+              id: oldInGap[idx] ? oldInGap[idx].id : allocWordId(),
               text: isBlank ? "" : tObj.text,
-              startMs: Math.round(spanStart + perW * idx),
-              endMs: Math.round(spanStart + perW * (idx + 1)),
+              startMs: spanStart,
+              endMs: spanEnd,
               isBackground: isBgChannel,
               role: isBgChannel ? 'x-bg' : null,
               agent: oldInGap[idx] ? oldInGap[idx].agent : editingLine.agent,
               confidence: oldInGap[idx] ? (oldInGap[idx].confidence !== undefined ? oldInGap[idx].confidence : oldInGap[idx].score) : undefined,
               tokenIdx: tObj.tokenIdx
-            });
+            };
           });
+          if (spanEnd > spanStart) timeWordsByLetters(gapBuilt, spanStart, spanEnd);
+          resultWords.push(...gapBuilt);
         } else {
           const newWordMin = 50;
           const existingWordMin = 20;
@@ -4640,20 +6156,21 @@ $('et-apply').onclick = () => {
           }
 
           available = Math.max(minNeeded, insertEnd - insertStart);
-          const perW = available / newInGap.length;
-          newInGap.forEach((tObj, idx) => {
+          const insertedWords = newInGap.map(tObj => {
             const isBlank = (tObj.text === "\\");
-            resultWords.push({
-              id: Date.now() + Math.random(),
+            return {
+              id: allocWordId(),
               text: isBlank ? "" : tObj.text,
-              startMs: Math.round(insertStart + perW * idx),
-              endMs: Math.round(insertStart + perW * (idx + 1)),
+              startMs: Math.round(insertStart),
+              endMs: Math.round(insertStart + available),
               isBackground: isBgChannel,
               role: isBgChannel ? 'x-bg' : null,
               agent: editingLine.agent,
               tokenIdx: tObj.tokenIdx
-            });
+            };
           });
+          timeWordsByLetters(insertedWords, insertStart, insertStart + available);
+          resultWords.push(...insertedWords);
         }
       } else if (oldInGap.length > 0) {
         const lastWord = resultWords.length > 0 ? resultWords[resultWords.length - 1] : null;
@@ -4669,23 +6186,36 @@ $('et-apply').onclick = () => {
     return resultWords;
   }
 
-  const alignedMain = alignChannel(targetMainTokens, oldMainWords, false);
-  const alignedBg = alignChannel(targetBgTokens, oldBgWords, true);
+  const alignedMain = alignChannel(targetMainTokens, mainIsPureBg ? oldWords : oldMainWords, mainIsPureBg);
+  if (!mainIsPureBg) alignedMain.forEach(w => { delete w.bgPos; w.isBackground = false; w.role = null; });
 
-  const startTokenIndices = new Set(startTokens.map(t => t.tokenIdx));
-  const endTokenIndices = new Set(endTokens.map(t => t.tokenIdx));
+  const alignedStartBg = alignChannel(targetStartBgTokens, oldStartBgWords, true);
+  if (alignedStartBg.length > 0) {
+    if (oldStartBgWords.length === 0) {
+      timeWordsByLetters(alignedStartBg, bgStartWindow.s, bgStartWindow.e);
+    } else if (bgStartRangeChanged) {
+      applyChannelTimeRange(alignedStartBg, bgStartWindow.s, bgStartWindow.e, true);
+    }
+    alignedStartBg.forEach(w => { w.bgPos = 'start'; w.isBackground = true; w.role = 'x-bg'; });
+  }
 
-  const alignedStartBg = alignedBg.filter(w => startTokenIndices.has(w.tokenIdx));
-  const alignedEndBg = alignedBg.filter(w => endTokenIndices.has(w.tokenIdx));
-  const otherBg = alignedBg.filter(w => !startTokenIndices.has(w.tokenIdx) && !endTokenIndices.has(w.tokenIdx));
+  const alignedEndBg = alignChannel(targetEndBgTokens, oldEndBgWords, true);
+  if (alignedEndBg.length > 0) {
+    if (oldEndBgWords.length === 0) {
+      timeWordsByLetters(alignedEndBg, bgEndWindow.s, bgEndWindow.e);
+    } else if (bgEndRangeChanged) {
+      applyChannelTimeRange(alignedEndBg, bgEndWindow.s, bgEndWindow.e, true);
+    }
+    alignedEndBg.forEach(w => { w.bgPos = 'end'; w.isBackground = true; w.role = 'x-bg'; });
+  }
 
   let resultWords;
   if (alignedMain.length === 0) {
-    resultWords = [...alignedBg].sort((a, b) => a.startMs - b.startMs);
-  } else if (alignedBg.length === 0) {
+    resultWords = [...alignedStartBg, ...alignedEndBg];
+  } else if (alignedStartBg.length === 0 && alignedEndBg.length === 0) {
     resultWords = [...alignedMain].sort((a, b) => a.startMs - b.startMs);
   } else {
-    resultWords = [...alignedStartBg, ...otherBg, ...alignedMain, ...alignedEndBg];
+    resultWords = [...alignedStartBg, ...alignedMain, ...alignedEndBg];
   }
 
   if (resultWords.length > 0) {
@@ -4695,8 +6225,10 @@ $('et-apply').onclick = () => {
     editingLine.endMs = Math.max(...allEnds);
   }
 
+  editingLine.isBackground = mainIsPureBg;
+  editingLine.role = mainIsPureBg ? 'x-bg' : null;
   editingLine.words = resultWords;
-  editingLine.text = formatLineDisplayText(resultWords, isLineBg);
+  editingLine.text = formatLineDisplayText(resultWords, mainIsPureBg);
   pushHistory(); renderTimeline();
   $('edit-text-modal').style.display = 'none';
   editingLine = null;
@@ -4760,12 +6292,266 @@ $('btn-toggle-highlight').onclick = () => {
     updateDisplay();
 };
 
-// Prev/Next Line
+// Prev/Next Line & Timeline Width Expander
+function scrollTrackIntoViewVertical(tr, block = 'nearest') {
+    if (!tr || !container) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = tr.getBoundingClientRect();
+    if (!cRect.height) return;
+    const relTop = tRect.top - cRect.top + container.scrollTop;
+    if (block === 'center') {
+        const targetTop = Math.max(0, relTop - (cRect.height - tRect.height) / 2);
+        container.scrollTo({ top: targetTop, behavior: 'smooth' });
+    } else {
+        const viewTop = container.scrollTop;
+        const viewBottom = viewTop + cRect.height;
+        const itemTop = relTop;
+        const itemBottom = relTop + tRect.height;
+        if (itemTop < viewTop) {
+            container.scrollTo({ top: Math.max(0, itemTop - 8), behavior: 'smooth' });
+        } else if (itemBottom > viewBottom) {
+            container.scrollTo({ top: Math.max(0, itemBottom - cRect.height + 8), behavior: 'smooth' });
+        }
+    }
+}
+
+function scrollWordIntoHorizontalView(wordEl) {
+    if (!wordEl || !container || timelineWidthScale <= 1) return;
+    const cRect = container.getBoundingClientRect();
+    const wRect = wordEl.getBoundingClientRect();
+    if (!cRect.width) return;
+    const relLeft = wRect.left - cRect.left + container.scrollLeft;
+    const targetLeft = Math.max(0, relLeft - (cRect.width - wRect.width) / 2);
+    container.scrollTo({ left: targetLeft, behavior: 'smooth' });
+}
+
+const TIMELINE_WIDTH_STEPS = [1, 1.5, 2, 3, 4];
+
+function syncTimelineWidthButtons() {
+    const btn = $('btn-expand-width');
+    const lbl = $('expand-width-label');
+    if (lbl) lbl.textContent = `${timelineWidthScale}x`;
+    if (!btn) return;
+    const isExpanded = timelineWidthScale > 1;
+    const idx = TIMELINE_WIDTH_STEPS.indexOf(timelineWidthScale);
+    const nextStep = TIMELINE_WIDTH_STEPS[(idx >= 0 ? idx + 1 : 1) % TIMELINE_WIDTH_STEPS.length];
+    btn.classList.toggle('active', isExpanded);
+    btn.setAttribute('aria-pressed', String(isExpanded));
+    btn.title = `Expand timeline width: ${timelineWidthScale}x (Click for ${nextStep}x)`;
+}
+
+function syncTimelineHBar() {
+    const hbar = $('timeline-hbar');
+    const track = $('timeline-hbar-track');
+    const thumb = $('timeline-hbar-thumb');
+    if (!hbar || !track || !thumb || !container) return;
+
+    const show = timelineWidthScale > 1 && lines.length > 0;
+    if (!show) {
+        if (hbar.style.display !== 'none') hbar.style.display = 'none';
+        return;
+    }
+    if (hbar.style.display === 'none') hbar.style.display = 'block';
+
+    const scrollW = container.scrollWidth;
+    const clientW = container.clientWidth;
+    const maxScroll = Math.max(0, scrollW - clientW);
+    const trackW = track.clientWidth;
+    if (trackW <= 0 || scrollW <= 0) return;
+
+    const ratio = Math.min(1, clientW / scrollW);
+    const thumbW = Math.max(36, Math.min(trackW, Math.round(trackW * ratio)));
+    const maxThumbLeft = Math.max(0, trackW - thumbW);
+    const progress = maxScroll > 0 ? Math.max(0, Math.min(1, container.scrollLeft / maxScroll)) : 0;
+    const thumbLeft = Math.round(progress * maxThumbLeft);
+
+    thumb.style.width = thumbW + 'px';
+    thumb.style.transform = `translateX(${thumbLeft}px)`;
+    hbar.setAttribute('aria-valuenow', String(Math.round(progress * 100)));
+}
+
+function updateTimelineExpandedLayout(redrawWaveforms = true) {
+    if (!container) return;
+    syncTimelineWidthButtons();
+    if (timelineWidthScale <= 1 || !lines.length) {
+        container.classList.remove('timeline-expanded');
+        container.style.removeProperty('--timeline-scale');
+        container.style.removeProperty('--timeline-track-width');
+        container.scrollLeft = 0;
+        syncTimelineHBar();
+        if (redrawWaveforms && audioBuffer && isWaveformEnabled) observeWaveforms();
+        return;
+    }
+
+    const screenW = Math.max(
+        window.innerWidth || 0,
+        document.documentElement ? (document.documentElement.clientWidth || 0) : 0,
+        container.clientWidth || 0
+    );
+    const expandedPx = Math.max(Math.round(screenW * timelineWidthScale), Math.round((container.clientWidth || 0) * timelineWidthScale));
+    container.classList.add('timeline-expanded');
+    container.style.setProperty('--timeline-scale', String(timelineWidthScale));
+    if (expandedPx > 0) {
+        container.style.setProperty('--timeline-track-width', expandedPx + 'px');
+    }
+    syncTimelineHBar();
+    if (redrawWaveforms && audioBuffer && isWaveformEnabled) {
+        observeWaveforms();
+    }
+}
+
+function setTimelineWidthScale(nextScale) {
+    const scale = Number(nextScale);
+    if (![1, 1.5, 2, 3, 4].includes(scale) || !container) return;
+
+    const viewW = container.clientWidth || 0;
+    const oldScrollW = container.scrollWidth || 0;
+    const centerRatio = (timelineWidthScale > 1 && oldScrollW > 0)
+        ? (container.scrollLeft + viewW / 2) / oldScrollW
+        : 0;
+    const wasExpanded = timelineWidthScale > 1;
+
+    timelineWidthScale = scale;
+    savePrefs({ timelineWidthScale: scale });
+    updateTimelineExpandedLayout(true);
+
+    const prevBehavior = container.style.scrollBehavior;
+    container.style.scrollBehavior = 'auto';
+    if (scale <= 1) {
+        container.scrollLeft = 0;
+    } else if (wasExpanded && centerRatio > 0) {
+        const newScrollW = container.scrollWidth || 0;
+        container.scrollLeft = Math.max(0, Math.round(centerRatio * newScrollW - viewW / 2));
+    }
+    container.style.scrollBehavior = prevBehavior;
+    syncTimelineHBar();
+}
+
+(function initTimelineWidthAndHBar() {
+    const toggleBtn = $('btn-expand-width');
+    if (toggleBtn) {
+        toggleBtn.addEventListener('click', () => {
+            const idx = TIMELINE_WIDTH_STEPS.indexOf(timelineWidthScale);
+            const nextScale = TIMELINE_WIDTH_STEPS[(idx >= 0 ? idx + 1 : 1) % TIMELINE_WIDTH_STEPS.length];
+            setTimelineWidthScale(nextScale);
+        });
+    }
+
+    if (container) {
+        container.addEventListener('scroll', syncTimelineHBar, { passive: true });
+    }
+
+    const hbar = $('timeline-hbar');
+    const track = $('timeline-hbar-track');
+    const thumb = $('timeline-hbar-thumb');
+    if (hbar && track && thumb && container) {
+        let dragging = false;
+        let startX = 0;
+        let startScrollLeft = 0;
+
+        const onPointerMove = e => {
+            if (!dragging) return;
+            const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
+            const maxThumbLeft = Math.max(1, track.clientWidth - thumb.offsetWidth);
+            const dx = e.clientX - startX;
+            container.scrollLeft = Math.max(0, Math.min(maxScroll, startScrollLeft + (dx / maxThumbLeft) * maxScroll));
+            syncTimelineHBar();
+        };
+
+        const endDrag = () => {
+            if (!dragging) return;
+            dragging = false;
+            hbar.classList.remove('dragging');
+            container.style.scrollBehavior = '';
+            document.removeEventListener('pointermove', onPointerMove);
+            document.removeEventListener('pointerup', endDrag);
+            document.removeEventListener('pointercancel', endDrag);
+        };
+
+        track.addEventListener('pointerdown', e => {
+            if (e.button !== undefined && e.button !== 0) return;
+            e.preventDefault();
+            const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
+            if (maxScroll <= 0) return;
+
+            container.style.scrollBehavior = 'auto';
+            if (e.target !== thumb) {
+                const rect = track.getBoundingClientRect();
+                const thumbW = thumb.offsetWidth;
+                const maxThumbLeft = Math.max(1, rect.width - thumbW);
+                const targetThumbLeft = Math.max(0, Math.min(maxThumbLeft, (e.clientX - rect.left) - thumbW / 2));
+                container.scrollLeft = (targetThumbLeft / maxThumbLeft) * maxScroll;
+                syncTimelineHBar();
+            }
+
+            dragging = true;
+            startX = e.clientX;
+            startScrollLeft = container.scrollLeft;
+            hbar.classList.add('dragging');
+            try { track.setPointerCapture(e.pointerId); } catch (_) {}
+            document.addEventListener('pointermove', onPointerMove);
+            document.addEventListener('pointerup', endDrag);
+            document.addEventListener('pointercancel', endDrag);
+        });
+
+        hbar.addEventListener('wheel', e => {
+            if (timelineWidthScale <= 1) return;
+            const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+            if (delta !== 0) {
+                e.preventDefault();
+                const prev = container.style.scrollBehavior;
+                container.style.scrollBehavior = 'auto';
+                container.scrollLeft += delta;
+                container.style.scrollBehavior = prev;
+                syncTimelineHBar();
+            }
+        }, { passive: false });
+    }
+
+    let resizeTimer = null;
+    let pendingResizeAfterPreview = false;
+    let lastViewportW = window.innerWidth || 0;
+    const isLyricsPreviewVisible = () => {
+        const lp = $('lp-overlay');
+        return !!(lp && !lp.hidden);
+    };
+    const onViewportResize = () => {
+        if (isLyricsPreviewVisible()) {
+            pendingResizeAfterPreview = true;
+            return;
+        }
+        const curW = window.innerWidth || 0;
+        const widthChanged = Math.abs(curW - lastViewportW) >= 1;
+        lastViewportW = curW;
+        pendingResizeAfterPreview = false;
+        if (!widthChanged && timelineWidthScale <= 1) return;
+        updateTimelineExpandedLayout(false);
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+            if (!isLyricsPreviewVisible()) updateTimelineExpandedLayout(true);
+        }, 120);
+    };
+    window.flushPendingTimelineResize = () => {
+        if (!pendingResizeAfterPreview || isLyricsPreviewVisible()) return;
+        pendingResizeAfterPreview = false;
+        const curW = window.innerWidth || 0;
+        const widthChanged = Math.abs(curW - lastViewportW) >= 1;
+        lastViewportW = curW;
+        if (widthChanged || timelineWidthScale > 1) {
+            updateTimelineExpandedLayout(true);
+        }
+    };
+    window.addEventListener('resize', onViewportResize);
+    window.addEventListener('orientationchange', onViewportResize);
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', onViewportResize);
+    syncTimelineWidthButtons();
+})();
+
 function centerActiveLine() {
     const primary = activeLineId != null ? $(`tc-${activeLineId}`) : null;
     const active = (primary && primary.classList.contains('active')) ? primary : document.querySelector('.timeline-track.active');
     if (active) {
-        active.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        scrollTrackIntoViewVertical(active, 'center');
     }
 }
 
@@ -5137,7 +6923,11 @@ $('jw-apply').onclick = () => {
                 const word = line.words[wordIdx];
                 if (word) {
                     seekMs(word.startMs, line.id, word);
-                    setTimeout(centerActiveLine, 50);
+                    setTimeout(() => {
+                        centerActiveLine();
+                        const we = $(`w-${word.id}`);
+                        if (we) scrollWordIntoHorizontalView(we);
+                    }, 50);
                     $('jump-word-modal').style.display = 'none';
                     $('jump-word-input').value = '';
                     found = true;
@@ -5157,6 +6947,7 @@ $('jump-word-input').onkeydown = (e) => {
 
 // Handle Esc key or other fullscreen exits
 document.addEventListener('fullscreenchange', () => {
+    if (document.fullscreenElement === $('lp-stage')) return;
     if (!document.fullscreenElement) {
         $('btn-fullscreen').innerHTML = '<i class="fas fa-expand"></i>';
     } else {
@@ -5194,7 +6985,7 @@ document.addEventListener('drop', e => {
     let lyricsToLoad = null, lyricsCount = 0;
 
     const audioExts = ['mp3', 'wav', 'ogg', 'm4a', 'flac', 'webm', 'mp4', 'aif', 'aiff'];
-    const lyricsExts = ['lrc', 'srt', 'vtt', 'txt', 'json', 'xml', 'ttml', 'lyricsfile', 'yaml', 'yml', 'srv1', 'srv2', 'srv3'];
+    const lyricsExts = ['lrc', 'srt', 'vtt', 'ass', 'ssa', 'txt', 'json', 'xml', 'ttml', 'lyricsfile', 'yaml', 'yml', 'srv1', 'srv2', 'srv3', 'applejson'];
 
     for (const f of files) {
         const ext = f.name.split('.').pop().toLowerCase();
@@ -5398,7 +7189,7 @@ function drawWaveformForLine(container, line) {
         return false;
     }
     
-    const width = container.clientWidth;
+    const width = Math.min(4096, container.clientWidth);
     const height = container.clientHeight;
     
     if (width <= 0 || height <= 0) return false;
@@ -5407,7 +7198,10 @@ function drawWaveformForLine(container, line) {
     const cacheKey = `${line.id}-${line.startMs}-${line.endMs}-${width}-${height}`;
     if (waveformCache.has(cacheKey)) {
         container.style.backgroundImage = `url(${waveformCache.get(cacheKey)})`;
-        return;
+        container.style.backgroundSize = '100% 100%';
+        container.style.backgroundRepeat = 'no-repeat';
+        container.style.backgroundPosition = '0 0';
+        return true;
     }
 
     const canvas = document.createElement('canvas');
