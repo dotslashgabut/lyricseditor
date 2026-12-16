@@ -205,7 +205,7 @@
     try {
       const content = await file.text();
       const ext = file.name.split('.').pop().toLowerCase();
-      const fmt = {lrc:'lrc', ttml:'ttml', xml:'ttml', json:'json', applejson:'applejson', lyricsfile:'lyricsfile', yaml:'lyricsfile', yml:'lyricsfile'}[ext] || (typeof detectFormat === 'function' ? detectFormat(file.name, content) : 'lrc');
+      const fmt = {lrc:'lrc', ass:'ass', ssa:'ass', ttml:'ttml', xml:'ttml', json:'json', applejson:'applejson', lyricsfile:'lyricsfile', yaml:'lyricsfile', yml:'lyricsfile'}[ext] || (typeof detectFormat === 'function' ? detectFormat(file.name, content) : 'lrc');
       if (window.parseMetadata) {
         return window.parseMetadata(content, fmt);
       }

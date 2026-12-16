@@ -3,7 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
     <title>Free & Open Source Premium Lyrics & Subtitle Editor (LRC, eLRC, TTML Apple, Audacity Labels, SRT, etc.)</title>
     <meta name="description" content="Professional word-level lyrics and subtitle editor with intuitive drag-and-drop timeline. Sync LRC, SRT, VTT, TTML, and YouTube formats with high-precision timing.">
 
@@ -37,11 +37,12 @@
             <div class="logo">
                 <img src="favicon.svg" alt="Logo" style="width: 24px; height: 24px; filter: drop-shadow(0 0 5px rgba(255,107,0,0.4));"> <span>LyricsEditor</span>
             </div>
-            <button class="btn tool-btn" id="btn-load-audio"><i class="fas fa-file-audio"></i> <span>Load Audio</span></button>
+            <button class="btn tool-btn" id="btn-load-audio" title="Load Audio (1)" aria-label="Load Audio"><i class="fas fa-folder-open"></i> <span>Audio</span></button>
             <input type="file" id="input-audio" accept="audio/*,video/*,.mp3,.wav,.ogg,.m4a,.mp4,.webm,.aif,.aiff" aria-label="Load Audio File" hidden>
-            <button class="btn tool-btn" id="btn-load-lyrics"><i class="fas fa-file-alt"></i> <span>Load Lyrics</span></button>
-            <input type="file" id="input-lyrics" accept=".lrc,.srt,.vtt,.txt,.json,.xml,.ttml,.lyricsfile,.yaml,.yml,.srv1,.srv2,.srv3,.applejson" aria-label="Load Lyrics File" hidden>
-            <input type="file" id="input-smart-merge" accept=".lrc,.srt,.vtt,.txt,.json,.xml,.ttml,.lyricsfile,.yaml,.yml,.srv1,.srv2,.srv3,.applejson" aria-label="Load Smart Merge Reference File" hidden>
+            <button class="btn tool-btn" id="btn-load-lyrics" title="Load Lyrics (2)" aria-label="Load Lyrics"><i class="fas fa-folder-open"></i> <span>Lyrics</span></button>
+            <input type="file" id="input-lyrics" accept=".lrc,.srt,.vtt,.ass,.ssa,.txt,.json,.xml,.ttml,.lyricsfile,.yaml,.yml,.srv1,.srv2,.srv3,.applejson" aria-label="Load Lyrics File" hidden>
+            <input type="file" id="input-smart-merge" accept=".lrc,.srt,.vtt,.ass,.ssa,.txt,.json,.xml,.ttml,.lyricsfile,.yaml,.yml,.srv1,.srv2,.srv3,.applejson" aria-label="Load Smart Merge Reference File" hidden>
+            <input type="file" id="input-embedded-lyrics" accept="audio/*,video/*,.mp3,.flac,.wav,.ogg,.opus,.m4a,.mp4,.aif,.aiff" aria-label="Load Embedded Lyrics from Audio File" hidden>
 
             <!-- Undo / Redo -->
             <button class="icon-btn" id="btn-undo" title="Undo (Ctrl+Z)"><i class="fas fa-undo"></i></button>
@@ -52,50 +53,59 @@
                 <button class="btn tool-btn" id="btn-tools"><i class="fas fa-sliders-h"></i> <span>Tools</span></button>
                 <div class="dropdown-menu" id="tools-menu">
                     <div class="dropdown-section-title">Metadata & Export</div>
-                    <div class="dropdown-item" id="tool-metadata-editor" style="color: var(--accent); font-weight: 600;"><i class="fas fa-tags"></i> Metadata Editor...</div>
+                    <div class="dropdown-item" id="tool-metadata-editor" style="color: var(--accent); font-weight: 600;" title="Edit the song metadata (title, artist, album, language, agents, songwriters...) that is written into exported files"><i class="fas fa-tags"></i> Metadata Editor...</div>
+                    <div class="dropdown-item" id="tool-load-embedded-lyrics" title="Extract and load embedded lyrics from the currently loaded audio file (MP3, FLAC, M4A/MP4, OGG/Opus, WAV, AIFF), replacing the current lyrics after confirmation"><i class="fas fa-file-audio"></i> Load Embedded Lyrics...</div>
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Preview</div>
                     <div class="dropdown-item" id="tool-lyrics-preview" title="Shortcut: V"><i class="fas fa-display"></i> Full Lyrics Preview (Fullscreen)</div>
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Global Tools</div>
-                    <div class="dropdown-item" id="tool-hotfix" style="color: var(--accent); font-weight: 600;"><i class="fas fa-bolt"></i> Hot Fix (Clean & Sync)</div>
-                    <div class="dropdown-item" id="tool-shift-time"><i class="fas fa-clock"></i> Shift Time...</div>
-                    <div class="dropdown-item" id="tool-find-replace"><i class="fas fa-exchange-alt"></i> Find & Replace</div>
-                    <div class="dropdown-item" id="tool-sort-rows"><i class="fas fa-sort-numeric-down"></i> Sort Rows by Time</div>
-                    <div class="dropdown-item" id="tool-remove-empty-lines"><i class="fas fa-trash-alt"></i> Remove Empty Lines</div>
-                    <div class="dropdown-item" id="tool-fill-gap-to-start"><i class="fas fa-step-backward"></i> Fill Gap to Start of Audio</div>
-                    <div class="dropdown-item" id="tool-fill-gaps-with-lines"><i class="fas fa-plus-square"></i> Fill Gaps Between Lines</div>
-                    <div class="dropdown-item" id="tool-fill-gap-to-end"><i class="fas fa-step-forward"></i> Fill Gap to End of Audio</div>
-                    <div class="dropdown-item" id="tool-fill-all-gaps"><i class="fas fa-fill-drip"></i> Fill All Gaps (Start, Middle, End)</div>
-                    <div class="dropdown-item" id="tool-remove-overlaps"><i class="fas fa-history"></i> Fix Overlaps (Shrink)</div>
-                    <div class="dropdown-item" id="tool-sequentialize-cascade"><i class="fas fa-layer-group"></i> Fix Jumps (Push Sequential)</div>
-                    <div class="dropdown-item" id="tool-merge-lines"><i class="fas fa-object-group"></i> Merge Selected Lines</div>
-                    <div class="dropdown-item" id="tool-smart-merge"><i class="fas fa-wand-magic-sparkles"></i> Smart Merge (via Ref File)...</div>
-                    <div class="dropdown-item" id="tool-smart-replace"><i class="fas fa-language"></i> Smart Replace Text (via Ref File)...</div>
-                    <div class="dropdown-item" id="tool-smart-combined"><i class="fas fa-wand-magic-sparkles"></i> Smart Merge + Replace Text (via Ref File)...</div>
-                    <div class="dropdown-item" id="tool-split-lines"><i class="fas fa-cut"></i> Split Selected Lines</div>
-                    <div class="dropdown-item" id="tool-sync-line-words"><i class="fas fa-expand-arrows-alt"></i> Sync Line to Words</div>
-                    <div class="dropdown-item" id="tool-clear-all" style="color: #ff4d4f;"><i class="fas fa-trash-alt" style="color: #ff4d4f;"></i> Clear All Lines</div>
+                    <div class="dropdown-item" id="tool-hotfix" style="color: var(--accent); font-weight: 600;" title="One-click cleanup: tidy spaces, merge empty word blocks, shrink lines that overlap the next one, and make word blocks fill each line (word merging and gap filling skip lines with background vocals)"><i class="fas fa-bolt"></i> Hot Fix (Clean & Sync)</div>
+                    <div class="dropdown-item" id="tool-shift-time" title="Move the timestamps of the selected lines (all lines if none are selected) earlier or later by a number of milliseconds"><i class="fas fa-clock"></i> Shift Time...</div>
+                    <div class="dropdown-item" id="tool-find-replace" title="Find and replace text in the lyrics"><i class="fas fa-exchange-alt"></i> Find & Replace</div>
+                    <div class="dropdown-item" id="tool-sort-rows" title="Sort all lines by their start time"><i class="fas fa-sort-numeric-down"></i> Sort Rows by Time</div>
+                    <div class="dropdown-item" id="tool-remove-empty-lines" title="Delete lines that have no text and no word blocks (empty gap lines)"><i class="fas fa-trash-alt"></i> Remove Empty Lines</div>
+                    <div class="dropdown-item" id="tool-fill-gap-to-start" title="Insert an empty line from 00:00 up to the first line when there is a gap before it"><i class="fas fa-step-backward"></i> Fill Gap to Start of Audio</div>
+                    <div class="dropdown-item" id="tool-fill-gaps-with-lines" title="Insert an empty line into every gap between two consecutive lines"><i class="fas fa-plus-square"></i> Fill Gaps Between Lines</div>
+                    <div class="dropdown-item" id="tool-fill-gap-to-end" title="Insert an empty line from the end of the last line to the end of the audio (audio must be loaded)"><i class="fas fa-step-forward"></i> Fill Gap to End of Audio</div>
+                    <div class="dropdown-item" id="tool-fill-all-gaps" title="Fill the gap before the first line, every gap between lines and the gap after the last line with empty lines"><i class="fas fa-fill-drip"></i> Fill All Gaps (Start, Middle, End)</div>
+                    <div class="dropdown-item" id="tool-remove-overlaps" title="Shrink every line that overlaps the next one so it ends where the next line starts (its word blocks are trimmed too)"><i class="fas fa-history"></i> Fix Overlaps (Shrink)</div>
+                    <div class="dropdown-item" id="tool-remove-overlaps-bg" title="Like Fix Overlaps (Shrink), but every word keeps its timestamp: only the block at a line's edge is cut (even x-bg), also between a main line and a background-vocal line"><i class="fas fa-microphone-lines"></i> Fix Overlaps (Shrink, Keep BG Vocals)</div>
+                    <div class="dropdown-item" id="tool-sequentialize-cascade" title="Fix overlaps by pushing the overlapped line and every line after it later by the overlap amount, keeping all durations, instead of shrinking"><i class="fas fa-layer-group"></i> Fix Jumps (Push Sequential)</div>
+                    <div class="dropdown-item" id="tool-merge-lines" title="Merge the selected lines (select at least 2) into one line, keeping all their word blocks"><i class="fas fa-object-group"></i> Merge Selected Lines</div>
+                    <div class="dropdown-item" id="tool-smart-merge" title="Re-organise the line breaks to match a reference lyric file (LRC, TXT...) while keeping your word timestamps"><i class="fas fa-wand-magic-sparkles"></i> Smart Merge (via Ref File)...</div>
+                    <div class="dropdown-item" id="tool-smart-replace" title="Fix word text and join fragmented word blocks to match a reference lyric file, keeping your line structure"><i class="fas fa-language"></i> Smart Replace Text (via Ref File)...</div>
+                    <div class="dropdown-item" id="tool-smart-combined" title="Smart Merge and Smart Replace in one go: re-group lines and refine/join word blocks using a reference lyric file"><i class="fas fa-wand-magic-sparkles"></i> Smart Merge + Replace Text (via Ref File)...</div>
+                    <div class="dropdown-item" id="tool-split-lines" title="Split the selected line(s) in two, at the largest time gap or after a chosen word number"><i class="fas fa-cut"></i> Split Selected Lines</div>
+                    <div class="dropdown-item" id="tool-sync-line-words" title="Set each line's start and end to the start of its first word block and the end of its last word block"><i class="fas fa-expand-arrows-alt"></i> Sync Line to Words</div>
+                    <div class="dropdown-item" id="tool-clear-all" style="color: #ff4d4f;" title="Remove every line from the timeline (asks for confirmation)"><i class="fas fa-trash-alt" style="color: #ff4d4f;"></i> Clear All Lines</div>
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Text Formatting</div>
-                    <div class="dropdown-item" id="tool-format-text"><i class="fas fa-font"></i> Change Case / Format...</div>
-                    <div class="dropdown-item" id="tool-remove-punct"><i class="fas fa-eraser"></i> Remove Punctuation</div>
+                    <div class="dropdown-item" id="tool-format-text" title="Change the case (Title, Sentence, UPPER, lower) of the selected lines, or of all lines if none are selected"><i class="fas fa-font"></i> Change Case / Format...</div>
+                    <div class="dropdown-item" id="tool-remove-punct" title="Remove punctuation characters from every line and word block"><i class="fas fa-eraser"></i> Remove Punctuation</div>
+                    <div class="dropdown-divider"></div>
+                    <div class="dropdown-section-title">Background Vocals</div>
+                    <div class="dropdown-item" id="tool-bg-to-main" title="Convert background vocals into main lyrics lines (selected lines, or all if none are selected)"><i class="fas fa-microphone"></i> Convert BG Vocals to Main Lines</div>
+                    <div class="dropdown-item" id="tool-remove-bg-vocals" title="Remove background vocal lines and inline background vocal words (selected lines, or all if none are selected)"><i class="fas fa-microphone-slash"></i> Remove Background Vocals</div>
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Word Tools</div>
-                    <div class="dropdown-item" id="tool-auto-karaoke"><i class="fas fa-wand-magic-sparkles"></i> Auto-Generate Word Timings</div>
-                    <div class="dropdown-item" id="tool-fill-gaps"><i class="fas fa-arrows-alt-h"></i> Fill Gaps Between Words</div>
-                    <div class="dropdown-item" id="tool-empty-lines-to-ghost-words"><i class="fas fa-ghost"></i> Convert Empty Lines to Ghost Words</div>
-                    <div class="dropdown-item" id="tool-ghost-words-to-empty-lines"><i class="fas fa-grip-lines"></i> Convert Ghost Words to Empty Lines</div>
-                    <div class="dropdown-item" id="tool-remove-word-overlaps"><i class="fas fa-compress-arrows-alt"></i> Remove Word Overlaps</div>
-                    <div class="dropdown-item" id="tool-remove-empty"><i class="fas fa-eraser"></i> Remove Empty Words</div>
-                    <div class="dropdown-item" id="tool-compact-ws"><i class="fas fa-text-width"></i> Compact Whitespace</div>
-                    <div class="dropdown-item" id="tool-clear-words"><i class="fas fa-ban"></i> Clear All Word Timings</div>
-                    <div class="dropdown-item" id="tool-merge-words-in-lines"><i class="fas fa-object-group"></i> Merge Words in Lines</div>
-                    <div class="dropdown-item" id="tool-join-words"><i class="fas fa-compress-arrows-alt"></i> Join Words (No Spaces)</div>
-                    <div class="dropdown-item" id="tool-distribute-words"><i class="fas fa-align-justify"></i> Distribute Words Evenly</div>
+                    <div class="dropdown-item" id="tool-auto-karaoke" title="Create word blocks from the line text for lines that have none, timed by letter count. Uses the selected lines (all lines if none are selected) and keeps existing word blocks"><i class="fas fa-wand-magic-sparkles"></i> Auto-Generate Word Timings</div>
+                    <div class="dropdown-item" id="tool-fill-gaps" title="Make word blocks touch: each word ends where the next one starts, the first starts at the line start and the last ends at the line end"><i class="fas fa-arrows-alt-h"></i> Fill Gaps Between Words</div>
+                    <div class="dropdown-item" id="tool-words-to-lines" title="Turn every word block into its own lyrics line, and ghost (blank) word blocks into empty lines (selected lines, or all if none are selected)"><i class="fas fa-bars-staggered"></i> Convert Word Blocks to Lines</div>
+                    <div class="dropdown-item" id="tool-empty-lines-to-ghost-words" title="Turn empty gap lines into ghost (blank) word blocks at the end of the previous lyric line (selected lines, or all if none are selected)"><i class="fas fa-ghost"></i> Convert Empty Lines to Ghost Words</div>
+                    <div class="dropdown-item" id="tool-ghost-words-to-empty-lines" title="Turn ghost (blank) word blocks back into empty gap lines (selected lines, or all if none are selected)"><i class="fas fa-grip-lines"></i> Convert Ghost Words to Empty Lines</div>
+                    <div class="dropdown-item" id="tool-remove-word-overlaps" title="Give every word block at least 20 ms and push words that overlap the previous word so they start after it"><i class="fas fa-compress-arrows-alt"></i> Remove Word Overlaps</div>
+                    <div class="dropdown-item" id="tool-remove-empty" title="Merge blank word blocks into the neighbouring words and drop invalid zero-length ones"><i class="fas fa-eraser"></i> Remove Empty Words</div>
+                    <div class="dropdown-item" id="tool-compact-ws" title="Collapse repeated spaces and trim the text of every line and word block"><i class="fas fa-text-width"></i> Compact Whitespace</div>
+                    <div class="dropdown-item" id="tool-clear-words" title="Delete all word blocks from every line (the line text stays). Rebuild them with Auto-Generate Word Timings or Split Words in Lines"><i class="fas fa-ban"></i> Clear All Word Timings</div>
+                    <div class="dropdown-item" id="tool-merge-words-in-lines" title="Merge all word blocks of each line into a single block spanning the line (selected lines, or all if none are selected)"><i class="fas fa-object-group"></i> Merge Words in Lines</div>
+                    <div class="dropdown-item" id="tool-split-words-in-lines" title="Split word blocks that hold several words into one block per word, timed by letter count. Also builds word blocks for lines that have none (selected lines, or all if none are selected)"><i class="fas fa-object-ungroup"></i> Split Words in Lines</div>
+                    <div class="dropdown-item" id="tool-join-words" title="Remove the spaces from each line's text and merge its words into one block (selected lines, or all if none are selected)"><i class="fas fa-compress-arrows-alt"></i> Join Words (No Spaces)</div>
+                    <div class="dropdown-item" id="tool-distribute-words" title="Re-time the word blocks of each line evenly: every word gets the same duration (selected lines, or all if none are selected)"><i class="fas fa-align-justify"></i> Distribute Words Evenly</div>
+                    <div class="dropdown-item" id="tool-distribute-words-letters" title="Re-time the word blocks of each line in proportion to their number of letters, like the estimated word timing of the Full Lyrics Preview. Background words keep their own range (selected lines, or all if none are selected)"><i class="fas fa-font"></i> Distribute Words by Letters</div>
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Session Management</div>
-                    <div class="dropdown-item" id="tool-clear-session" style="color: #ff4d4f;"><i class="fas fa-broom"></i> Clear Saved Session (Reset)</div>
+                    <div class="dropdown-item" id="tool-clear-session" style="color: #ff4d4f;" title="Clear the saved session, undo history and metadata, then reload the page (asks for confirmation)"><i class="fas fa-broom"></i> Clear Saved Session (Reset)</div>
                 </div>
             </div>
 
@@ -110,6 +120,9 @@
             <button class="btn tool-btn desktop-only" id="btn-merge-header" title="Merge selected lines"><i class="fas fa-object-group"></i></button>
             <button class="btn tool-btn desktop-only" id="btn-smart-merge-header" title="Smart Merge Lines (via reference file)"><i class="fas fa-wand-magic-sparkles"></i></button>
             <button class="btn tool-btn desktop-only" id="btn-smart-replace-header" title="Smart Replace Text (via reference file)"><i class="fas fa-language"></i></button>
+
+            <!-- Overlap mode (toggle): lets lines overlap their neighbours while editing -->
+            <button class="btn tool-btn" id="btn-allow-overlap" aria-pressed="false" aria-label="Overlap mode" title="Overlap mode: OFF. Lines stay within the previous/next line. Click to allow overlapping lines."><i class="fas fa-clone"></i> <span>Overlap</span></button>
 
             <!-- Hot Fix (one-click) -->
             <button class="btn tool-btn" id="btn-hotfix" title="Hot Fix: compact whitespace + remove empty + fill gaps"><i class="fas fa-bolt"></i> <span>Hot Fix</span></button>
@@ -142,8 +155,10 @@
                     </div>
                     <div class="dropdown-section-title">Subtitles</div>
                     <div class="dropdown-item" data-format="lrc"><i class="fas fa-file-alt"></i> LRC</div>
+                    <div class="dropdown-item" data-format="lrc_multi"><i class="fas fa-file-alt"></i> LRC (Multi-Timestamps)</div>
                     <div class="dropdown-item" data-format="srt"><i class="fas fa-file-alt"></i> SRT</div>
                     <div class="dropdown-item" data-format="vtt"><i class="fas fa-file-alt"></i> VTT</div>
+                    <div class="dropdown-item" data-format="ass"><i class="fas fa-file-alt"></i> ASS</div>
                     <div class="dropdown-item" data-format="ttml"><i class="fas fa-file-alt"></i> TTML</div>
                     <div class="dropdown-item" data-format="apple_ttml"><i class="fab fa-apple"></i> Apple TTML (iTunes)</div>
                     <div class="dropdown-divider"></div>
@@ -151,6 +166,7 @@
                     <div class="dropdown-item" data-format="lrc_enhanced"><i class="fas fa-microphone-alt"></i> Enhanced LRC</div>
                     <div class="dropdown-item" data-format="lrc_enhanced_testing"><i class="fas fa-flask"></i> Enhanced LRC (Testing)</div>
                     <div class="dropdown-item" data-format="vtt_karaoke"><i class="fas fa-microphone-alt"></i> VTT (Words)</div>
+                    <div class="dropdown-item" data-format="ass_karaoke"><i class="fas fa-microphone-alt"></i> ASS (Words)</div>
                     <div class="dropdown-item" data-format="ttml_karaoke"><i class="fas fa-microphone-alt"></i> TTML (Words)</div>
                     <div class="dropdown-item" data-format="apple_ttml_karaoke"><i class="fab fa-apple"></i> Apple TTML (Words)</div>
                     <div class="dropdown-item" data-format="applejson"><i class="fab fa-apple"></i> Apple JSON</div>
@@ -181,7 +197,7 @@
                 <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                     <label for="check-all-lines" style="display:flex; align-items:center; cursor:pointer; color:var(--text-main); font-size:11px;">
                         <input type="checkbox" id="check-all-lines" style="margin-right:6px; cursor:pointer;">
-                        <span id="check-all-label">All / None</span>
+                        <span id="check-all-label" title="Select / deselect all lines">Select</span>
                     </label>
 
                     <div class="search-box" style="width: 120px;">
@@ -191,17 +207,23 @@
                         <span id="search-count" title="Matching lines" style="display:none;"></span>
                     </div>
 
-                    <div class="header-action-btns" style="display:flex; gap:6px; align-items:center;">
+                    <div class="header-action-btns" style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
                         <button class="btn tool-btn" id="btn-add-line-header" style="padding: 4px 8px; font-size: 11px;"><i class="fas fa-plus"></i> <span>Add New Line</span></button>
                         <button class="btn tool-btn" id="btn-delete-selected" style="padding: 4px 8px; font-size: 11px; color: #ff4d4f; border-color: rgba(255, 77, 79, 0.2);" title="Delete selected lines"><i class="fas fa-trash-alt"></i> <span id="delete-selected-label">Delete Selected</span></button>
                         <button class="btn tool-btn" id="btn-clear-all-header" style="padding: 4px 8px; font-size: 11px; color: #ff4d4f; border-color: rgba(255, 77, 79, 0.2);" title="Delete all lines and reset timeline"><i class="fas fa-times-circle"></i> <span>Clear All</span></button>
                         <button class="btn tool-btn" id="btn-reset-session-header" style="padding: 4px 8px; font-size: 11px; color: #ff4d4f; border-color: rgba(255, 77, 79, 0.2);" title="Clear session and reload page"><i class="fas fa-broom"></i> <span>Reset Session</span></button>
                         
-                        <!-- Navigation Arrows & Confidence Flag Controls -->
-                        <div class="timeline-controls" style="margin-left: 6px; border-left: 1px solid var(--border); padding-left: 8px; display: flex; gap: 6px; align-items: center; flex-shrink: 0;">
+                        <!-- Navigation Arrows, Width Expand & Confidence Flag Controls -->
+                        <div class="timeline-controls" style="margin-left: 6px; border-left: 1px solid var(--border); padding-left: 8px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; flex-shrink: 0;">
                             <button class="icon-btn" id="btn-prev-line" title="Previous Line"><i class="fas fa-chevron-up"></i></button>
                             <button class="icon-btn" id="btn-next-line" title="Next Line"><i class="fas fa-chevron-down"></i></button>
                             <button class="icon-btn" id="btn-lyrics-preview" title="Full Lyrics Preview (V)"><i class="fas fa-display"></i></button>
+
+                            <!-- Expand Width Toggle (cycles 1x → 1.5x → 2x → 3x → 4x) -->
+                            <button type="button" class="width-toggle-btn" id="btn-expand-width" aria-pressed="false" title="Expand timeline width: 1x (Click for 1.5x)">
+                                <i class="fas fa-arrows-left-right" aria-hidden="true"></i>
+                                <span id="expand-width-label">1x</span>
+                            </button>
                             
                             <!-- Low-Confidence Words Jump Controls -->
                             <div id="confidence-flag-controls" class="confidence-flag-controls" style="display:none; align-items:center; gap:3px; margin-left:4px; background:rgba(245, 158, 11, 0.12); border:1px solid rgba(245, 158, 11, 0.35); border-radius:6px; padding:2px 5px; font-size:10.5px; color:#f59e0b; flex-shrink: 0;" title="Low-Confidence Words (Alt+P / Alt+N to jump)">
@@ -247,6 +269,13 @@
                         <i class="fab fa-github" style="font-size: 16px;"></i> github.com/dotslashgabut/lyricseditor
                     </a>
                 </div>
+            </div>
+        </div>
+
+        <!-- Horizontal Scroll Bar for Expanded Lyrics Editor Area -->
+        <div class="timeline-hbar" id="timeline-hbar" role="scrollbar" aria-controls="timeline-container" aria-orientation="horizontal" aria-label="Lyrics editor horizontal scroll" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="display:none;">
+            <div class="timeline-hbar-track" id="timeline-hbar-track">
+                <div class="timeline-hbar-thumb" id="timeline-hbar-thumb"></div>
             </div>
         </div>
     </main>
@@ -407,32 +436,78 @@
     </div>
     <!-- Edit Text Modal -->
     <div class="modal-overlay" id="edit-text-modal" style="display:none">
-        <div class="modal-box edit-modal-box" style="min-width: 560px; max-width: 680px; width: 92vw;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-                <h3 style="margin:0; display:flex; align-items:center; gap:6px;"><i class="fas fa-edit" style="color:var(--accent);"></i> Edit Line Text & Vocals</h3>
-                <div style="display:flex; gap:4px; align-items:center;">
+        <div class="modal-box edit-modal-box" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
+            <div class="edit-modal-head">
+                <h3 id="edit-modal-title"><i class="fas fa-edit" style="color:var(--accent);"></i> Edit Line Text & Vocals</h3>
+                <div class="edit-modal-tools">
                     <button class="btn" id="btn-edit-undo" style="padding:4px 8px; font-size:11px;" title="Undo (Ctrl+Z)"><i class="fas fa-undo"></i></button>
                     <button class="btn" id="btn-edit-redo" style="padding:4px 8px; font-size:11px;" title="Redo (Ctrl+Shift+Z / Ctrl+Y)"><i class="fas fa-redo"></i></button>
                     <div style="width: 8px;"></div>
-                    <button class="btn" id="btn-remove-blank" style="padding:4px 10px; font-size:11px; color:#ff4d4f; border-color:rgba(255,77,79,0.2);" title="Remove all blank word placeholders"><i class="fas fa-eraser"></i> Remove Blanks</button>
-                    <button class="btn" id="btn-join-words" style="padding:4px 10px; font-size:11px;" title="Join words (remove spaces)"><i class="fas fa-compress-arrows-alt"></i> Join Words</button>
-                    <button class="btn" id="btn-insert-blank" style="padding:4px 10px; font-size:11px;" title="Insert a placeholder for a timestamp without text"><i class="fas fa-ghost"></i> Insert Blank</button>
+                    <button class="btn" id="btn-remove-blank" style="padding:4px 10px; font-size:11px; color:#ff4d4f; border-color:rgba(255,77,79,0.2);" title="Remove all blank word placeholders"><i class="fas fa-eraser"></i> <span class="edit-tool-label">Remove Blanks</span></button>
+                    <button class="btn" id="btn-join-words" style="padding:4px 10px; font-size:11px;" title="Join words (remove spaces)"><i class="fas fa-compress-arrows-alt"></i> <span class="edit-tool-label">Join Words</span></button>
+                    <button class="btn" id="btn-insert-blank" style="padding:4px 10px; font-size:11px;" title="Insert a placeholder for a timestamp without text"><i class="fas fa-ghost"></i> <span class="edit-tool-label">Insert Blank</span></button>
                 </div>
             </div>
 
-            <div style="margin:12px 0;">
+            <div class="edit-modal-body">
+                <!-- Line timing (HH:MM:SS.xxx) -->
+                <div class="edit-timing" id="edit-timing">
+                    <div class="edit-timing-grid">
+                        <label class="edit-timing-field" for="edit-time-start">
+                            <span><i class="fas fa-hourglass-start"></i> Start</span>
+                            <div class="time-spinner-box">
+                                <input type="text" id="edit-time-start" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="00:00:00.000" aria-describedby="edit-time-msg" title="Scroll wheel or ↑/↓ to adjust (±100ms, Shift: ±1s, Ctrl: ±500ms, Alt: ±10ms)">
+                                <div class="time-spinner-btns">
+                                    <button type="button" class="time-spin-btn time-spin-up" data-target="edit-time-start" tabindex="-1" aria-label="Increase line start time" title="Increase (+100ms, Shift: +1s, Ctrl: +500ms, Alt: +10ms)"><i class="fas fa-chevron-up"></i></button>
+                                    <button type="button" class="time-spin-btn time-spin-down" data-target="edit-time-start" tabindex="-1" aria-label="Decrease line start time" title="Decrease (-100ms, Shift: -1s, Ctrl: -500ms, Alt: -10ms)"><i class="fas fa-chevron-down"></i></button>
+                                </div>
+                            </div>
+                        </label>
+                        <label class="edit-timing-field" for="edit-time-end">
+                            <span><i class="fas fa-hourglass-end"></i> End</span>
+                            <div class="time-spinner-box">
+                                <input type="text" id="edit-time-end" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="00:00:00.000" aria-describedby="edit-time-msg" title="Scroll wheel or ↑/↓ to adjust (±100ms, Shift: ±1s, Ctrl: ±500ms, Alt: ±10ms)">
+                                <div class="time-spinner-btns">
+                                    <button type="button" class="time-spin-btn time-spin-up" data-target="edit-time-end" tabindex="-1" aria-label="Increase line end time" title="Increase (+100ms, Shift: +1s, Ctrl: +500ms, Alt: +10ms)"><i class="fas fa-chevron-up"></i></button>
+                                    <button type="button" class="time-spin-btn time-spin-down" data-target="edit-time-end" tabindex="-1" aria-label="Decrease line end time" title="Decrease (-100ms, Shift: -1s, Ctrl: -500ms, Alt: -10ms)"><i class="fas fa-chevron-down"></i></button>
+                                </div>
+                            </div>
+                        </label>
+                        <div class="edit-timing-dur" title="Line duration"><span>Duration</span><b id="edit-time-dur">0.000s</b></div>
+                    </div>
+                    <div class="edit-timing-msg" id="edit-time-msg" role="status" aria-live="polite"></div>
+                    <div class="edit-timing-hint">Format <b>HH:MM:SS.xxx</b> (shorter forms like <b>1:23.456</b> or <b>83.456</b> also work • Scroll wheel or ↑/↓ to adjust). Overlap mode: <b id="edit-overlap-state">OFF</b></div>
+                </div>
+
                 <!-- Add BG Vocal Button (Start) -->
                 <button class="btn btn-add-bg-channel" id="btn-add-bg-start" style="width:100%; margin-bottom:8px; padding:6px 12px; font-size:11.5px; border:1px dashed rgba(138, 96, 255, 0.45); color:#a78bfa; background:rgba(138, 96, 255, 0.07); display:flex; align-items:center; justify-content:center; gap:6px; cursor:pointer;" title="Add background vocal placed before main lyrics"><i class="fas fa-plus"></i> Add Background Vocal (at Start / Intro)</button>
 
                 <!-- Background Vocal Section (Start) -->
                 <div id="edit-bg-start-section" style="display:none; margin-bottom:10px;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                        <label for="edit-bg-start-input" style="font-size:11.5px; color:#a78bfa; font-weight:600; display:flex; align-items:center; gap:6px;">
+                    <div class="edit-bg-section-head">
+                        <label for="edit-bg-start-input" class="edit-bg-section-label">
                             <i class="fas fa-microphone-lines"></i> Background Vocal (Start / Intro)
                         </label>
-                        <button class="btn" id="btn-remove-bg-start" style="padding:2px 8px; font-size:10px; color:#ff4d4f; border-color:rgba(255,77,79,0.2);" title="Remove Start Background Vocal"><i class="fas fa-times"></i> Remove</button>
+                        <div class="edit-bg-timing-inline" aria-label="Start background vocal timing">
+                            <div class="time-spinner-box time-spinner-compact time-spinner-bg">
+                                <input type="text" id="edit-bg-start-time-start" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="00:00:00.000" aria-label="Start background vocal start time" aria-describedby="edit-time-msg" title="Start BG start time — Scroll wheel or ↑/↓ to adjust (±100ms, Shift: ±1s, Ctrl: ±500ms, Alt: ±10ms)">
+                                <div class="time-spinner-btns">
+                                    <button type="button" class="time-spin-btn time-spin-up" data-target="edit-bg-start-time-start" tabindex="-1" aria-label="Increase Start BG start time" title="Increase (+100ms, Shift: +1s, Ctrl: +500ms, Alt: +10ms)"><i class="fas fa-chevron-up"></i></button>
+                                    <button type="button" class="time-spin-btn time-spin-down" data-target="edit-bg-start-time-start" tabindex="-1" aria-label="Decrease Start BG start time" title="Decrease (-100ms, Shift: -1s, Ctrl: -500ms, Alt: -10ms)"><i class="fas fa-chevron-down"></i></button>
+                                </div>
+                            </div>
+                            <span class="edit-bg-time-sep">–</span>
+                            <div class="time-spinner-box time-spinner-compact time-spinner-bg">
+                                <input type="text" id="edit-bg-start-time-end" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="00:00:00.000" aria-label="Start background vocal end time" aria-describedby="edit-time-msg" title="Start BG end time — Scroll wheel or ↑/↓ to adjust (±100ms, Shift: ±1s, Ctrl: ±500ms, Alt: ±10ms)">
+                                <div class="time-spinner-btns">
+                                    <button type="button" class="time-spin-btn time-spin-up" data-target="edit-bg-start-time-end" tabindex="-1" aria-label="Increase Start BG end time" title="Increase (+100ms, Shift: +1s, Ctrl: +500ms, Alt: +10ms)"><i class="fas fa-chevron-up"></i></button>
+                                    <button type="button" class="time-spin-btn time-spin-down" data-target="edit-bg-start-time-end" tabindex="-1" aria-label="Decrease Start BG end time" title="Decrease (-100ms, Shift: -1s, Ctrl: -500ms, Alt: -10ms)"><i class="fas fa-chevron-down"></i></button>
+                                </div>
+                            </div>
+                        </div>
+                        <button type="button" class="btn edit-bg-remove-btn" id="btn-remove-bg-start" style="padding:2px 8px; font-size:10px; color:#ff4d4f; border-color:rgba(255,77,79,0.2); height:26px;" title="Remove Start Background Vocal"><i class="fas fa-times"></i> <span>Remove</span></button>
                     </div>
-                    <div class="edit-input-wrapper edit-bg-wrapper" style="height: 65px; border-color: rgba(138, 96, 255, 0.35);">
+                    <div class="edit-input-wrapper edit-bg-wrapper" style="border-color: rgba(138, 96, 255, 0.35);">
                         <div id="edit-bg-start-backdrop" class="edit-input-backdrop"></div>
                         <textarea id="edit-bg-start-input" spellcheck="false" placeholder="Background vocal text before main lyrics..."></textarea>
                     </div>
@@ -445,7 +520,7 @@
                             <i class="fas fa-align-left" style="color:var(--accent);"></i> Main Lyrics (Lead Vocal)
                         </label>
                     </div>
-                    <div class="edit-input-wrapper" style="height: 85px;">
+                    <div class="edit-input-wrapper edit-main-wrapper">
                         <div id="edit-text-backdrop" class="edit-input-backdrop"></div>
                         <textarea id="edit-text-input" spellcheck="false" placeholder="Type main lyrics here..."></textarea>
                         <div id="edit-drop-cursor" class="edit-drop-cursor"></div>
@@ -457,19 +532,36 @@
 
                 <!-- Background Vocal Section (End) -->
                 <div id="edit-bg-end-section" style="display:none; margin-top:6px; margin-bottom:8px;">
-                    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                        <label for="edit-bg-end-input" style="font-size:11.5px; color:#a78bfa; font-weight:600; display:flex; align-items:center; gap:6px;">
+                    <div class="edit-bg-section-head">
+                        <label for="edit-bg-end-input" class="edit-bg-section-label">
                             <i class="fas fa-microphone-lines"></i> Background Vocal (End / Ad-lib)
                         </label>
-                        <button class="btn" id="btn-remove-bg-end" style="padding:2px 8px; font-size:10px; color:#ff4d4f; border-color:rgba(255,77,79,0.2);" title="Remove End Background Vocal"><i class="fas fa-times"></i> Remove</button>
+                        <div class="edit-bg-timing-inline" aria-label="End background vocal timing">
+                            <div class="time-spinner-box time-spinner-compact time-spinner-bg">
+                                <input type="text" id="edit-bg-end-time-start" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="00:00:00.000" aria-label="End background vocal start time" aria-describedby="edit-time-msg" title="End BG start time — Scroll wheel or ↑/↓ to adjust (±100ms, Shift: ±1s, Ctrl: ±500ms, Alt: ±10ms)">
+                                <div class="time-spinner-btns">
+                                    <button type="button" class="time-spin-btn time-spin-up" data-target="edit-bg-end-time-start" tabindex="-1" aria-label="Increase End BG start time" title="Increase (+100ms, Shift: +1s, Ctrl: +500ms, Alt: +10ms)"><i class="fas fa-chevron-up"></i></button>
+                                    <button type="button" class="time-spin-btn time-spin-down" data-target="edit-bg-end-time-start" tabindex="-1" aria-label="Decrease End BG start time" title="Decrease (-100ms, Shift: -1s, Ctrl: -500ms, Alt: -10ms)"><i class="fas fa-chevron-down"></i></button>
+                                </div>
+                            </div>
+                            <span class="edit-bg-time-sep">–</span>
+                            <div class="time-spinner-box time-spinner-compact time-spinner-bg">
+                                <input type="text" id="edit-bg-end-time-end" inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="00:00:00.000" aria-label="End background vocal end time" aria-describedby="edit-time-msg" title="End BG end time — Scroll wheel or ↑/↓ to adjust (±100ms, Shift: ±1s, Ctrl: ±500ms, Alt: ±10ms)">
+                                <div class="time-spinner-btns">
+                                    <button type="button" class="time-spin-btn time-spin-up" data-target="edit-bg-end-time-end" tabindex="-1" aria-label="Increase End BG end time" title="Increase (+100ms, Shift: +1s, Ctrl: +500ms, Alt: +10ms)"><i class="fas fa-chevron-up"></i></button>
+                                    <button type="button" class="time-spin-btn time-spin-down" data-target="edit-bg-end-time-end" tabindex="-1" aria-label="Decrease End BG end time" title="Decrease (-100ms, Shift: -1s, Ctrl: -500ms, Alt: -10ms)"><i class="fas fa-chevron-down"></i></button>
+                                </div>
+                            </div>
+                        </div>
+                        <button type="button" class="btn edit-bg-remove-btn" id="btn-remove-bg-end" style="padding:2px 8px; font-size:10px; color:#ff4d4f; border-color:rgba(255,77,79,0.2); height:26px;" title="Remove End Background Vocal"><i class="fas fa-times"></i> <span>Remove</span></button>
                     </div>
-                    <div class="edit-input-wrapper edit-bg-wrapper" style="height: 65px; border-color: rgba(138, 96, 255, 0.35);">
+                    <div class="edit-input-wrapper edit-bg-wrapper" style="border-color: rgba(138, 96, 255, 0.35);">
                         <div id="edit-bg-end-backdrop" class="edit-input-backdrop"></div>
                         <textarea id="edit-bg-end-input" spellcheck="false" placeholder="Background vocal text after main lyrics..."></textarea>
                     </div>
                 </div>
 
-                <div style="font-size:11px; color:var(--text-muted); margin-top:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div class="edit-modal-info" style="font-size:11px; color:var(--text-muted); margin-top:10px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                     <div>
                         <i class="fas fa-info-circle"></i> Use <b>\</b> for blank words. Main and Background vocal texts are separated to prevent timestamp collisions.
                     </div>
@@ -478,7 +570,7 @@
                     </label>
                 </div>
             </div>
-            <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:14px; border-top:1px solid var(--border); padding-top:12px;">
+            <div class="edit-modal-foot">
                 <button class="btn" id="et-cancel">Cancel</button>
                 <button class="btn btn-primary" id="et-apply"><i class="fas fa-check"></i> Apply Changes</button>
             </div>
@@ -859,7 +951,7 @@
         <div class="drop-overlay-box">
             <i class="fas fa-cloud-upload-alt"></i>
             <div class="drop-overlay-title">Drop files to load</div>
-            <div class="drop-overlay-sub">Audio (MP3, WAV, FLAC…) or Lyrics (LRC, SRT, VTT, TTML…)</div>
+            <div class="drop-overlay-sub">Audio (MP3, WAV, FLAC…) or Lyrics (LRC, SRT, VTT, ASS, TTML…)</div>
         </div>
     </div>
 
@@ -871,7 +963,7 @@
 
             <div class="lp-topright" id="lp-topright">
                 <button type="button" class="lp-btn" id="lp-settings-btn" title="Preview settings (S)" aria-label="Preview settings"><i class="fas fa-sliders-h"></i></button>
-                <button type="button" class="lp-btn" id="lp-fs-btn" title="Fullscreen (F)" aria-label="Toggle fullscreen"><i class="fas fa-expand"></i></button>
+                <button type="button" class="lp-btn" id="lp-fs-btn" title="Fullscreen" aria-label="Toggle fullscreen"><i class="fas fa-expand"></i></button>
                 <button type="button" class="lp-btn" id="lp-close" title="Close (Esc or V)" aria-label="Close preview"><i class="fas fa-times"></i></button>
             </div>
 
@@ -940,7 +1032,7 @@
 
                 <div class="lp-field">
                     <button type="button" class="lp-mini" id="lp-reset"><i class="fas fa-undo"></i> Reset to defaults</button>
-                    <div class="lp-hint">Shortcuts: Space play/pause &middot; &larr;/&rarr; seek 5s &middot; &uarr;/&darr; prev/next line &middot; S settings &middot; F fullscreen &middot; V / Esc close</div>
+                    <div class="lp-hint">Shortcuts: Space play/pause &middot; &larr;/&rarr; seek 5s &middot; &uarr;/&darr; prev/next line &middot; S settings &middot; V / Esc close</div>
                 </div>
             </aside>
         </div>

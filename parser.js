@@ -1,36 +1,39 @@
 // ── Format Parsers & Exporters ──
 
 function detectFormat(filename, content) {
-  const t = content.trim();
+  const t = content.replace(/^\uFEFF/, '').trim();
+  const fn = (filename || '').toLowerCase();
   if (t.startsWith('{') && isAppleJSONContent(t)) return 'applejson';
   if (t.startsWith('WEBVTT')) return 'vtt';
+  if (/^\s*\[Script Info\]/im.test(t) || (/^\s*\[V4\+?\s*Styles\]/im.test(t) && /^\s*\[Events\]/im.test(t)) || /^\s*Dialogue:\s*\d+,/im.test(t)) return 'ass';
   if (/<(\w+:)?tt[\s>]/.test(t) && /xmlns(:\w+)?\s*=\s*["']http:\/\/www\.w3\.org\/ns\/ttml["']/.test(t)) return 'ttml';
   if (t.includes('<transcript')) return 'srv1';
   if (t.includes('<timedtext') && t.includes('format="3"')) return 'srv3';
   if (t.includes('<timedtext')) return 'srv2';
   if ((t.includes('version:') || t.includes('lyricsfile')) && t.includes('lines:')) return 'lyricsfile';
-  if (filename.endsWith('.srt')) return 'srt';
-  if (filename.endsWith('.vtt')) return 'vtt';
-  if (filename.endsWith('.applejson') || filename.endsWith('.applejson.json')) return 'applejson';
-  if (filename.endsWith('.json')) {
+  if (fn.endsWith('.ass') || fn.endsWith('.ssa')) return 'ass';
+  if (fn.endsWith('.srt')) return 'srt';
+  if (fn.endsWith('.vtt')) return 'vtt';
+  if (fn.endsWith('.applejson') || fn.endsWith('.applejson.json')) return 'applejson';
+  if (fn.endsWith('.json')) {
     if (isAppleJSONContent(t)) return 'applejson';
     return 'json';
   }
-  if (filename.endsWith('.ttml')) return 'ttml';
-  if (filename.endsWith('.lyricsfile') || filename.endsWith('.lyricsfile.yaml') || filename.endsWith('.lyricsfile.yml') || ((filename.endsWith('.yaml') || filename.endsWith('.yml')) && t.includes('lines:'))) return 'lyricsfile';
-  if (filename.endsWith('.srv1')) return 'srv1';
-  if (filename.endsWith('.srv2')) return 'srv2';
-  if (filename.endsWith('.srv3')) return 'srv3';
-  if (filename.endsWith('.xml')) {
+  if (fn.endsWith('.ttml')) return 'ttml';
+  if (fn.endsWith('.lyricsfile') || fn.endsWith('.lyricsfile.yaml') || fn.endsWith('.lyricsfile.yml') || ((fn.endsWith('.yaml') || fn.endsWith('.yml')) && t.includes('lines:'))) return 'lyricsfile';
+  if (fn.endsWith('.srv1')) return 'srv1';
+  if (fn.endsWith('.srv2')) return 'srv2';
+  if (fn.endsWith('.srv3')) return 'srv3';
+  if (fn.endsWith('.xml')) {
     if (t.includes('<transcript')) return 'srv1';
     return 'srv2'; // default xml to srv2
   }
-  if (filename.endsWith('.txt')) {
+  if (fn.endsWith('.txt')) {
     if (t.includes('\t') && /^\d+\.\d+/.test(t)) return 'audacity';
     return 'txt';
   }
-  if (filename.endsWith('.lrc')) return 'lrc';
-  if (/^\[\d{2}:\d{2}\.\d{2}\]/.test(t)) return 'lrc';
+  if (fn.endsWith('.lrc')) return 'lrc';
+  if (/^\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/m.test(t)) return 'lrc';
   if (t.includes('\t') && /^\d+\.\d+/.test(t)) return 'audacity';
   if (t.includes('lines:') && (t.includes('start_ms') || t.includes('words:'))) return 'lyricsfile';
   if (t.startsWith('{') && isAppleJSONContent(t)) return 'applejson';
@@ -102,6 +105,37 @@ function timeToMs(str) {
   return Math.round(ms);
 }
 
+function lrcTimeToMs(str) {
+  if (!str) return 0;
+  const norm = String(str).trim().replace(/^(\d{1,3}:\d{2}):(\d{1,3})$/, '$1.$2');
+  return timeToMs(norm);
+}
+
+function isEntirelyParenthesized(str) {
+  if (!str) return false;
+  const s = String(str).trim();
+  if (s.length < 2 || s[0] !== '(' || s[s.length - 1] !== ')') return false;
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '(') depth++;
+    else if (s[i] === ')') {
+      depth--;
+      if (depth === 0 && i < s.length - 1) return false;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function stripOuterParentheses(str) {
+  if (!str) return '';
+  let s = String(str).trim();
+  while (isEntirelyParenthesized(s)) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
+}
+
 function msToLrc(ms) {
   ms = Math.max(0, Math.round(ms));
   const m = Math.floor(ms/60000), s = Math.floor((ms%60000)/1000), ml = ms%1000;
@@ -115,6 +149,33 @@ function msToSrt(ms) {
 }
 
 function msToVtt(ms) { return msToSrt(ms).replace(',','.'); }
+
+function msToAss(ms) {
+  const totalCs = Math.max(0, Math.round((Number(ms) || 0) / 10));
+  const cs = totalCs % 100;
+  const totalSec = Math.floor(totalCs / 100);
+  const s = totalSec % 60;
+  const totalMin = Math.floor(totalSec / 60);
+  const m = totalMin % 60;
+  const h = Math.floor(totalMin / 60);
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function assTimeToMs(str) {
+  if (!str) return 0;
+  const m = /^\s*(\d+):(\d{1,2}):(\d{1,2})(?:[.,](\d{1,3}))?\s*$/.exec(String(str));
+  if (!m) return timeToMs(str);
+  const h = parseInt(m[1], 10) || 0;
+  const mi = parseInt(m[2], 10) || 0;
+  const sc = parseInt(m[3], 10) || 0;
+  let fracMs = 0;
+  if (m[4]) {
+    if (m[4].length === 1) fracMs = parseInt(m[4], 10) * 100;
+    else if (m[4].length === 2) fracMs = parseInt(m[4], 10) * 10;
+    else fracMs = parseInt(m[4].slice(0, 3), 10);
+  }
+  return ((h * 3600 + mi * 60 + sc) * 1000) + fracMs;
+}
 
 function detectSongPartHeader(line) {
   if (!line) return null;
@@ -142,7 +203,7 @@ function detectSongPartHeader(line) {
 
 function parseLRC(content) {
   const lines = content.split(/\r?\n/), cues = [];
-  const re = /^(\s*\[\d{1,3}:\d{2}(?:\.\d{2,3})?\]\s*)+(.*)/;
+  const re = /^((?:\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+)(.*)$/;
   let id = 1, wid = 1;
   let currentSongPart = null;
 
@@ -155,17 +216,17 @@ function parseLRC(content) {
     if (m) {
       ts = m[1];
       raw = m[2];
-      const tre = /\[(\d{1,3}:\d{2}(?:\.\d{2,3})?)\]/g;
+      const tre = /\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]/g;
       let tm;
-      while ((tm = tre.exec(ts))) tms.push(timeToMs(tm[1]));
+      while ((tm = tre.exec(ts))) tms.push(lrcTimeToMs(tm[1]));
     } else if (line.includes('<') && line.includes('>')) {
       // Inline timestamped line (e.g. [bg:<01:56.442>...] [01:57.845]v1:...)
-      const lineTsMatches = [...line.matchAll(/\[(\d{1,3}:\d{2}(?:\.\d{2,3})?)\]/g)];
+      const lineTsMatches = [...line.matchAll(/\[(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)\]/g)];
       if (lineTsMatches.length > 0) {
-        tms = lineTsMatches.map(tm => timeToMs(tm[1]));
+        tms = lineTsMatches.map(tm => lrcTimeToMs(tm[1]));
       } else {
-        const firstW = line.match(/<(\d{1,3}:\d{2}(?:\.\d{2,3})?)>/);
-        if (firstW) tms.push(timeToMs(firstW[1]));
+        const firstW = line.match(/<(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)>/);
+        if (firstW) tms.push(lrcTimeToMs(firstW[1]));
       }
       raw = line;
     } else {
@@ -191,18 +252,25 @@ function parseLRC(content) {
     let lineAgent = null;
     let lineIsBg = false;
 
-    // Detect line-level agent / bg prefix
-    const lineAgentMatch = raw.match(/^\s*\[?(v\d+|bg|ch):?\]?\s*(.*)$/i);
+    // Detect line-level agent / bg prefix (must have [tag] or tag:)
+    const lineAgentMatch = raw.match(/^\s*(?:\[\s*(v\d+|bg|ch)\s*:?\s*\]|\[\s*(v\d+|bg|ch)\s*:|(v\d+|bg|ch)\s*:)\s*(.*)$/i);
     if (lineAgentMatch && !raw.includes('<')) {
-      const tag = lineAgentMatch[1].toLowerCase();
+      const tag = (lineAgentMatch[1] || lineAgentMatch[2] || lineAgentMatch[3]).toLowerCase();
       if (tag === 'bg') lineIsBg = true;
       else lineAgent = tag;
-      raw = lineAgentMatch[2];
+      raw = lineAgentMatch[4];
     }
+
+    const hasBgTag = s => /\[\s*bg\b|(?:^|[\s\[])bg\s*:/i.test(s);
+    const matchVTag = s => s.match(/\[\s*v(\d+)\b|(?:^|[\s\[])v(\d+)\s*:/i);
+    const hasChTag = s => /\[\s*ch\b|(?:^|[\s\[])ch\s*:/i.test(s);
+    const stripVocalTags = s => s
+      .replace(/\[\s*(?:v\d+|bg|ch)\s*:?\s*\]?/gi, '')
+      .replace(/(^|[\s\[\]])(?:v\d+|bg|ch)\s*:/gi, '$1');
 
     let words = [];
     if (raw.includes('<') && raw.includes('>')) {
-      const wre = /<(\d{1,3}:\d{2}(?:\.\d{2,3})?)>/g;
+      const wre = /<(\d{1,3}:\d{2}(?:[.:]\d{1,3})?)>/g;
       const wordMatches = [...raw.matchAll(wre)];
       
       let activeIsBg = lineIsBg;
@@ -211,28 +279,28 @@ function parseLRC(content) {
       // Check text before first tag
       if (wordMatches.length > 0 && wordMatches[0].index > 0) {
         const preText = raw.substring(0, wordMatches[0].index).trim();
-        if (/\[?\s*bg:?/i.test(preText) || preText.startsWith('(')) {
+        const vm = matchVTag(preText);
+        if (hasBgTag(preText) || preText.startsWith('(')) {
           activeIsBg = true;
-        } else if (/\[?\s*v(\d+):?/i.test(preText)) {
-          const vm = preText.match(/v(\d+)/i);
-          if (vm) activeAgent = 'v' + vm[1];
+        } else if (vm) {
+          activeAgent = 'v' + (vm[1] || vm[2]);
           activeIsBg = false;
-        } else if (/\[?\s*ch:?/i.test(preText)) {
+        } else if (hasChTag(preText)) {
           activeAgent = 'ch';
           activeIsBg = false;
         }
       }
 
       wordMatches.forEach((wm, i) => {
-        const startMs = timeToMs(wm[1]);
+        const startMs = lrcTimeToMs(wm[1]);
         const startIdx = wm.index + wm[0].length;
         const endIdx = (i < wordMatches.length - 1) ? wordMatches[i+1].index : raw.length;
         const wordRaw = raw.substring(startIdx, endIdx);
 
         // Clean word text by stripping tags like [bg:, v1:, ch:, ], (, ) and line timestamps [01:57.845]
-        let wordText = wordRaw
-          .replace(/\[\d{1,3}:\d{2}(?:\.\d{2,3})?\]/g, '')
-          .replace(/\[?(v\d+|bg|ch):?/gi, '')
+        let wordText = stripVocalTags(
+          wordRaw.replace(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g, '')
+        )
           .replace(/[\[\]\(\)]/g, '')
           .trim();
 
@@ -254,19 +322,19 @@ function parseLRC(content) {
         }
 
         // Update active state based on trailing tags in wordRaw for subsequent words
-        if (/\[?\s*bg:?/i.test(wordRaw) || wordRaw.includes('(')) {
+        if (hasBgTag(wordRaw) || wordRaw.includes('(')) {
           activeIsBg = true;
         }
-        if (/\[?\s*v(\d+):?/i.test(wordRaw)) {
-          const vm = wordRaw.match(/v(\d+)/i);
-          if (vm) activeAgent = 'v' + vm[1];
+        const vm = matchVTag(wordRaw);
+        if (vm) {
+          activeAgent = 'v' + (vm[1] || vm[2]);
           activeIsBg = false;
         }
-        if (/\[?\s*ch:?/i.test(wordRaw)) {
+        if (hasChTag(wordRaw)) {
           activeAgent = 'ch';
           activeIsBg = false;
         }
-        if ((wordRaw.includes(']') || wordRaw.includes(')')) && !/\[?\s*bg:?/i.test(wordRaw)) {
+        if ((wordRaw.includes(']') || wordRaw.includes(')')) && !hasBgTag(wordRaw)) {
           activeIsBg = false;
         }
       });
@@ -279,14 +347,15 @@ function parseLRC(content) {
     }
     
     // Clean up line text for display: remove tags and collapse extra spaces
-    let cleanText = raw.replace(/<[^>]+>/g, '')
-      .replace(/\[\d{1,3}:\d{2}(?:\.\d{2,3})?\]/g, '')
-      .replace(/\[?(v\d+|bg|ch):?/gi, '')
+    let cleanText = stripVocalTags(
+      raw.replace(/<[^>]+>/g, '')
+        .replace(/\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/g, '')
+    )
       .replace(/[\[\]]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
 
-    const isBgLine = lineIsBg || (cleanText.startsWith('(') && cleanText.endsWith(')'));
+    const isBgLine = lineIsBg || isEntirelyParenthesized(cleanText);
 
     if (words && words.length > 0) {
       const allWordsBg = isBgLine || words.every(w => w.isBackground || w.role === 'x-bg');
@@ -309,12 +378,24 @@ function parseLRC(content) {
       cleanText = ensureParentheses(cleanText);
     }
 
-    tms.forEach(start => {
+    const baseStart = tms.length > 0 ? tms[0] : 0;
+    tms.forEach((start, tIdx) => {
+      const shiftDelta = (tms.length > 1 && tIdx > 0) ? (start - baseStart) : 0;
+      const cueWords = words.length
+        ? words.map(w => ({
+            ...w,
+            id: wid++,
+            startMs: Math.max(0, w.startMs + shiftDelta),
+            endMs: w.endMs > 0 ? Math.max(0, w.endMs + shiftDelta) : 0,
+            ...(isBgLine ? { isBackground: true, role: 'x-bg' } : {})
+          }))
+        : null;
+
       let cueStart = start;
       let cueEnd = start + 3000;
-      if (words && words.length > 0) {
-        const allStarts = words.map(w => w.startMs);
-        const allEnds = words.map(w => w.endMs);
+      if (cueWords && cueWords.length > 0) {
+        const allStarts = cueWords.map(w => w.startMs);
+        const allEnds = cueWords.map(w => w.endMs);
         if (allStarts.length) cueStart = Math.min(cueStart, ...allStarts);
         if (allEnds.length) {
           const maxEnd = Math.max(...allEnds);
@@ -327,7 +408,7 @@ function parseLRC(content) {
         startMs: cueStart, 
         endMs: cueEnd, 
         text: cleanText, 
-        words: words.length ? words.map(w => ({...w, ...(isBgLine ? { isBackground: true, role: 'x-bg' } : {}) })) : null,
+        words: cueWords,
         isBackground: isBgLine,
         role: isBgLine ? 'x-bg' : null,
         agent: lineAgent || null,
@@ -337,6 +418,7 @@ function parseLRC(content) {
   });
   
   cues.sort((a,b) => a.startMs - b.startMs);
+  cues.forEach((c, idx) => { c.id = idx + 1; });
   for (let i = 0; i < cues.length - 1; i++) {
     cues[i].endMs = cues[i+1].startMs;
   }
@@ -446,6 +528,334 @@ function parseVTT(content) {
   return cues;
 }
 
+function parseASS(content) {
+  const rawLines = String(content || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+  const bgStyleNames = new Set(['bg', 'background', 'backing', 'x-bg', 'backingvocal', 'bgvocal']);
+  let section = '';
+  let styleFormat = null;
+  let eventFormat = ['layer', 'start', 'end', 'style', 'name', 'marginl', 'marginr', 'marginv', 'effect', 'text'];
+
+  const rawEvents = [];
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i].trim();
+    if (!line || line.startsWith(';')) continue;
+
+    const secMatch = line.match(/^\[([^\]]+)\]$/);
+    if (secMatch) {
+      section = secMatch[1].trim().toLowerCase();
+      continue;
+    }
+
+    if (section === 'v4+ styles' || section === 'v4 styles') {
+      if (/^Format\s*:/i.test(line)) {
+        styleFormat = line.replace(/^Format\s*:/i, '').split(',').map(s => s.trim().toLowerCase());
+      } else if (/^Style\s*:/i.test(line)) {
+        const vals = line.replace(/^Style\s*:/i, '').split(',');
+        const nameIdx = styleFormat ? styleFormat.indexOf('name') : 0;
+        const sName = (vals[nameIdx >= 0 ? nameIdx : 0] || '').trim();
+        if (sName && /^(bg|background|backing|x-bg)/i.test(sName)) {
+          bgStyleNames.add(sName.toLowerCase());
+        }
+      }
+      continue;
+    }
+
+    if (section === 'events' || (!section && /^Dialogue\s*:/i.test(line))) {
+      if (/^Format\s*:/i.test(line)) {
+        const cols = line.replace(/^Format\s*:/i, '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+        if (cols.length >= 4) eventFormat = cols;
+        continue;
+      }
+      if (!/^Dialogue\s*:/i.test(line)) continue;
+
+      const body = line.replace(/^Dialogue\s*:\s*/i, '');
+      const numCols = eventFormat.length;
+      const parts = [];
+      let searchFrom = 0;
+      for (let c = 0; c < numCols - 1; c++) {
+        const commaIdx = body.indexOf(',', searchFrom);
+        if (commaIdx === -1) break;
+        parts.push(body.slice(searchFrom, commaIdx));
+        searchFrom = commaIdx + 1;
+      }
+      parts.push(body.slice(searchFrom));
+
+      const getCol = (name, fallbackIdx) => {
+        const idx = eventFormat.indexOf(name);
+        const useIdx = idx >= 0 ? idx : fallbackIdx;
+        return (useIdx >= 0 && useIdx < parts.length) ? parts[useIdx] : '';
+      };
+
+      const startStr = getCol('start', 1).trim();
+      const endStr = getCol('end', 2).trim();
+      const styleStr = getCol('style', 3).trim();
+      const actorStr = (getCol('name', 4) || getCol('actor', 4)).trim();
+      const effectStr = getCol('effect', 8).trim();
+      const layerNum = parseInt(getCol('layer', 0).trim(), 10) || 0;
+      const rawText = parts[parts.length - 1] || '';
+
+      // Skip vector drawing lines ({\p1}...{\p0})
+      if (/\{[^}]*\\p[1-9]\d*/i.test(rawText)) {
+        const strippedDraw = rawText.replace(/\{[^}]*\\p[1-9]\d*[^}]*\}.*?(?:\{[^}]*\\p0[^}]*\}|$)/gi, '').replace(/\{[^}]*\}/g, '').trim();
+        if (!strippedDraw) continue;
+      }
+
+      const startMs = assTimeToMs(startStr);
+      const endMs = Math.max(startMs, assTimeToMs(endStr));
+      rawEvents.push({ layerNum, startMs, endMs, styleStr, actorStr, effectStr, rawText });
+    }
+  }
+
+  const isCjkOnly = s => /^[\u3000-\u303F\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]+$/.test(s);
+  const knownPartRe = /^(Verse(?:\s+\d+)?|Chorus(?:\s+\d+)?|Bridge(?:\s+\d+)?|Intro|Outro|Pre-Chorus|Post-Chorus|Hook|Solo|Interlude|Instrumental|Refrain|Break)$/i;
+
+  let cueId = 1;
+  let wordId = 1;
+  const mainCues = [];
+  const attachedBgEvents = [];
+
+  for (const ev of rawEvents) {
+    const styleLower = ev.styleStr.toLowerCase();
+    const actorLower = ev.actorStr.toLowerCase();
+    const effectLower = ev.effectStr.toLowerCase();
+
+    const isAttachedBgStart = effectLower === 'x-bg-start' || effectLower.startsWith('x-bg-start;');
+    const isAttachedBgEnd = effectLower === 'x-bg-end' || effectLower.startsWith('x-bg-end;');
+    const isLineBg = isAttachedBgStart || isAttachedBgEnd || bgStyleNames.has(styleLower) || actorLower === 'bg' || actorLower === 'background';
+
+    let lineAgent = null;
+    if (/^(v\d+|ch)$/i.test(ev.actorStr)) {
+      lineAgent = ev.actorStr.toLowerCase();
+    }
+
+    let songPart = null;
+    if (!isAttachedBgStart && !isAttachedBgEnd && ev.effectStr) {
+      const partTag = ev.effectStr.match(/^part\s*:\s*(.+)$/i);
+      if (partTag) songPart = partTag[1].trim();
+      else if (knownPartRe.test(ev.effectStr)) songPart = ev.effectStr;
+    }
+
+    const hasKaraoke = /\{[^}]*\\(?:k[fo]?|K|kt)\s*-?\d/.test(ev.rawText);
+    let words = null;
+    let displayText = '';
+
+    if (hasKaraoke) {
+      const segRe = /(\{[^}]*\})|([^{]+)/g;
+      let m;
+      let cursorMs = ev.startMs;
+      let pendingDurMs = null;
+      let inlineStyleBg = isLineBg;
+      let inParenBg = false;
+      const rawSyls = [];
+
+      while ((m = segRe.exec(ev.rawText)) !== null) {
+        if (m[1]) {
+          const tagBlock = m[1].slice(1, -1);
+          const rMatches = [...tagBlock.matchAll(/\\r([A-Za-z0-9_\- ]*)/g)];
+          if (rMatches.length > 0) {
+            const targetStyle = (rMatches[rMatches.length - 1][1] || '').trim().toLowerCase();
+            inlineStyleBg = targetStyle ? bgStyleNames.has(targetStyle) : isLineBg;
+          }
+          const ktMatch = tagBlock.match(/\\kt\s*(-?\d+(?:\.\d+)?)/);
+          if (ktMatch) {
+            cursorMs = ev.startMs + Math.round(parseFloat(ktMatch[1]) * 10);
+          }
+          const kMatches = [...tagBlock.matchAll(/\\(?:k[fo]?|K)\s*(\d+(?:\.\d+)?)/g)];
+          if (kMatches.length > 0) {
+            if (pendingDurMs !== null) {
+              cursorMs += pendingDurMs;
+            }
+            const sumCs = kMatches.reduce((acc, km) => acc + parseFloat(km[1]), 0);
+            pendingDurMs = Math.round(sumCs * 10);
+          }
+        } else if (m[2] !== undefined) {
+          const normText = m[2].replace(/\\[Nn]/g, ' ').replace(/\\h/g, ' ');
+          const durMs = pendingDurMs !== null ? pendingDurMs : 0;
+          pendingDurMs = null;
+          const segStart = cursorMs;
+          const segEnd = cursorMs + durMs;
+          cursorMs = segEnd;
+
+          if (!normText.trim()) {
+            if (rawSyls.length > 0) rawSyls[rawSyls.length - 1].endedWithSpace = true;
+            continue;
+          }
+
+          const leadSpace = /^\s/.test(normText);
+          const trailSpace = /\s$/.test(normText);
+          const subTokens = normText.trim().split(/\s+/).filter(Boolean);
+          const totalChars = subTokens.reduce((s, t) => s + Math.max(1, t.length), 0);
+          let accChars = 0;
+
+          subTokens.forEach((tok, idx) => {
+            const tStart = Math.round(segStart + (durMs * accChars / totalChars));
+            accChars += Math.max(1, tok.length);
+            const tEnd = idx === subTokens.length - 1 ? segEnd : Math.round(segStart + (durMs * accChars / totalChars));
+
+            let cleanTok = tok;
+            let opens = 0, closes = 0;
+            while (cleanTok.startsWith('(')) { opens++; cleanTok = cleanTok.slice(1); }
+            while (cleanTok.endsWith(')')) { closes++; cleanTok = cleanTok.slice(0, -1); }
+            if (opens > 0) inParenBg = true;
+            const tokBg = isLineBg || inlineStyleBg || inParenBg;
+            if (closes > 0) inParenBg = false;
+
+            if (cleanTok) {
+              rawSyls.push({
+                text: cleanTok,
+                startMs: tStart,
+                endMs: Math.max(tStart, tEnd),
+                isBg: tokBg,
+                startedWithSpace: idx === 0 ? leadSpace : true,
+                endedWithSpace: idx === subTokens.length - 1 ? trailSpace : true
+              });
+            }
+          });
+        }
+      }
+
+      const mergedWords = [];
+      for (const syl of rawSyls) {
+        const prev = mergedWords[mergedWords.length - 1];
+        const canJoinSyllable = prev &&
+          !prev.endedWithSpace &&
+          !syl.startedWithSpace &&
+          prev.isBackground === syl.isBg &&
+          (syl.startMs - prev.endMs <= 15) &&
+          !isCjkOnly(prev.text) &&
+          !isCjkOnly(syl.text);
+
+        if (canJoinSyllable) {
+          prev.text += syl.text;
+          prev.endMs = Math.max(prev.endMs, syl.endMs);
+          prev.endedWithSpace = syl.endedWithSpace;
+        } else {
+          mergedWords.push({
+            id: wordId++,
+            text: syl.text,
+            startMs: syl.startMs,
+            endMs: Math.max(syl.startMs + 20, syl.endMs),
+            isBackground: syl.isBg,
+            role: syl.isBg ? 'x-bg' : null,
+            ...(lineAgent && !syl.isBg ? { agent: lineAgent } : {}),
+            endedWithSpace: syl.endedWithSpace
+          });
+        }
+      }
+
+      words = mergedWords.map(({ endedWithSpace, ...rest }) => rest);
+      if (words.length > 0) {
+        displayText = formatLineDisplayText(words, isLineBg && !isAttachedBgStart && !isAttachedBgEnd);
+      }
+    }
+
+    if (!words || words.length === 0) {
+      let plain = ev.rawText
+        .replace(/\{[^}]*\}/g, '')
+        .replace(/\\[Nn]/g, ' ')
+        .replace(/\\h/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!plain) continue;
+      const parenWrapped = isEntirelyParenthesized(plain);
+      const finalIsBg = isLineBg || parenWrapped;
+      if (finalIsBg && !isAttachedBgStart && !isAttachedBgEnd) {
+        plain = ensureParentheses(stripOuterParentheses(plain));
+      }
+      displayText = plain;
+      if (isAttachedBgStart || isAttachedBgEnd) {
+        const toks = stripOuterParentheses(plain).split(/\s+/).filter(Boolean);
+        words = toks.map(t => ({
+          id: wordId++,
+          text: t,
+          startMs: ev.startMs,
+          endMs: Math.max(ev.startMs + 20, ev.endMs),
+          isBackground: true,
+          role: 'x-bg'
+        }));
+        if (words.length > 0) timeWordsByLetters(words, ev.startMs, Math.max(ev.startMs + 20, ev.endMs));
+      }
+    }
+
+    if (isAttachedBgStart || isAttachedBgEnd) {
+      if (words && words.length > 0) {
+        const bgPos = isAttachedBgStart ? 'start' : 'end';
+        words.forEach(w => { w.isBackground = true; w.role = 'x-bg'; w.bgPos = bgPos; });
+        attachedBgEvents.push({ bgPos, startMs: ev.startMs, endMs: ev.endMs, words });
+      }
+      continue;
+    }
+
+    const cueIsBg = isLineBg || (isEntirelyParenthesized(displayText) && (!words || words.every(w => w.isBackground)));
+    if (cueIsBg && words) {
+      words.forEach(w => { w.isBackground = true; w.role = 'x-bg'; });
+    }
+
+    mainCues.push({
+      id: cueId++,
+      startMs: words && words.length ? Math.min(ev.startMs, ...words.map(w => w.startMs)) : ev.startMs,
+      endMs: words && words.length ? Math.max(ev.endMs, ...words.map(w => w.endMs)) : ev.endMs,
+      text: displayText,
+      words: words && words.length ? words : null,
+      ...(cueIsBg ? { isBackground: true, role: 'x-bg' } : {}),
+      ...(lineAgent ? { agent: lineAgent } : {}),
+      ...(songPart ? { songPart } : {})
+    });
+  }
+
+  for (const bgEv of attachedBgEvents) {
+    let bestCue = null;
+    let bestOverlap = -Infinity;
+    for (const mc of mainCues) {
+      if (mc.isBackground) continue;
+      const overlap = Math.min(mc.endMs, bgEv.endMs) - Math.max(mc.startMs, bgEv.startMs);
+      if (overlap > bestOverlap && overlap >= -1500) {
+        bestOverlap = overlap;
+        bestCue = mc;
+      }
+    }
+    if (bestCue) {
+      if (!bestCue.words || !bestCue.words.length) {
+        const mToks = (bestCue.text || '').trim().split(/\s+/).filter(Boolean);
+        bestCue.words = mToks.map(t => ({
+          id: wordId++,
+          text: t,
+          startMs: bestCue.startMs,
+          endMs: Math.max(bestCue.startMs + 20, bestCue.endMs),
+          isBackground: false,
+          role: null
+        }));
+        if (bestCue.words.length > 0) timeWordsByLetters(bestCue.words, bestCue.startMs, Math.max(bestCue.startMs + 20, bestCue.endMs));
+      }
+      if (bgEv.bgPos === 'start') {
+        const existingStart = bestCue.words.filter(w => w.isBackground && w.bgPos === 'start');
+        const rest = bestCue.words.filter(w => !(w.isBackground && w.bgPos === 'start'));
+        bestCue.words = [...existingStart, ...bgEv.words, ...rest];
+      } else {
+        bestCue.words = [...bestCue.words, ...bgEv.words];
+      }
+      bestCue.startMs = Math.min(bestCue.startMs, ...bgEv.words.map(w => w.startMs));
+      bestCue.endMs = Math.max(bestCue.endMs, ...bgEv.words.map(w => w.endMs));
+      bestCue.text = formatLineDisplayText(bestCue.words, false);
+    } else {
+      mainCues.push({
+        id: cueId++,
+        startMs: bgEv.startMs,
+        endMs: bgEv.endMs,
+        text: formatLineDisplayText(bgEv.words, true),
+        words: bgEv.words,
+        isBackground: true,
+        role: 'x-bg'
+      });
+    }
+  }
+
+  mainCues.sort((a, b) => a.startMs - b.startMs);
+  mainCues.forEach((c, idx) => { c.id = idx + 1; });
+  return mainCues;
+}
+
 function parseTXT(content) {
   // Normalize line endings and split
   const lines = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
@@ -464,7 +874,7 @@ function parseTXT(content) {
       continue;
     }
 
-    const isBgLine = trimmed.startsWith('(') && trimmed.endsWith(')');
+    const isBgLine = isEntirelyParenthesized(trimmed);
     lineIdx++;
     cues.push({
       id: lineIdx,
@@ -490,8 +900,9 @@ function parseJSON_(content) {
       return p.events.filter(e => e.segs || e.utf8).map((e, i) => {
         const s = Math.round(e.tStartMs||0), d = Math.round(e.dDurationMs||2000), words = [];
         let text = '';
+        const hasMultiSegs = Array.isArray(e.segs) && e.segs.filter(seg => seg.utf8 && seg.utf8.trim()).length > 1;
         if (e.segs) e.segs.forEach((seg,j) => {
-          if (seg.utf8 && seg.utf8.trim()) words.push({ id: j+1, text: seg.utf8.trim(), startMs: Math.round(s+(seg.tOffsetMs||0)), endMs: 0 });
+          if (hasMultiSegs && seg.utf8 && seg.utf8.trim()) words.push({ id: j+1, text: seg.utf8.trim(), startMs: Math.round(s+(seg.tOffsetMs||0)), endMs: 0 });
           text += seg.utf8||'';
         }); else text = e.utf8||'';
         for (let w=0;w<words.length-1;w++) words[w].endMs = words[w+1].startMs;
@@ -569,9 +980,14 @@ function formatLineDisplayText(words, isLineBg) {
   const validWords = words.filter(w => (w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\"));
   if (validWords.length === 0) return '';
 
-  const allBg = isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg'));
+  const hasMainWords = validWords.some(w => !w.isBackground && w.role !== 'x-bg');
+  const hasDistinctBgSections = !hasMainWords &&
+    validWords.some(w => (w.isBackground || w.role === 'x-bg') && w.bgPos === 'start') &&
+    validWords.some(w => (w.isBackground || w.role === 'x-bg') && w.bgPos === 'end');
+
+  const allBg = !hasMainWords && !hasDistinctBgSections && (isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg')));
   if (allBg) {
-    const raw = validWords.map(w => w.text.trim().replace(/^\(/, '').replace(/\)$/, '')).filter(Boolean).join(' ');
+    const raw = validWords.map(w => w.text.trim().replace(/^\(+/, '').replace(/\)+$/, '')).filter(Boolean).join(' ');
     return ensureParentheses(raw);
   }
 
@@ -587,8 +1003,9 @@ function formatLineDisplayText(words, isLineBg) {
   for (let i = 0; i < validWords.length; i++) {
     const w = validWords[i];
     const isBg = !!(w.isBackground || w.role === 'x-bg');
-    if (!currentRun || currentRun.isBg !== isBg) {
-      currentRun = { isBg: isBg, words: [] };
+    const groupKey = isBg ? (w.bgPos || 'bg') : 'main';
+    if (!currentRun || currentRun.groupKey !== groupKey) {
+      currentRun = { isBg: isBg, groupKey: groupKey, words: [] };
       runs.push(currentRun);
     }
     currentRun.words.push(w);
@@ -596,7 +1013,7 @@ function formatLineDisplayText(words, isLineBg) {
 
   const runTexts = runs.map(run => {
     if (run.isBg) {
-      const text = run.words.map(w => w.text.trim().replace(/^\(/, '').replace(/\)$/, '')).filter(Boolean).join(' ');
+      const text = run.words.map(w => w.text.trim().replace(/^\(+/, '').replace(/\)+$/, '')).filter(Boolean).join(' ');
       return ensureParentheses(text);
     } else {
       return run.words.map(w => w.text.trim()).filter(Boolean).join(' ');
@@ -608,32 +1025,51 @@ function formatLineDisplayText(words, isLineBg) {
 
 function partitionBgWords(bgWords, mainWords) {
   if (!bgWords || bgWords.length === 0) return { startBg: [], endBg: [] };
-  if (!mainWords || mainWords.length === 0) return { startBg: bgWords, endBg: [] };
+
+  const explicitStart = [];
+  const explicitEnd = [];
+  const untagged = [];
+  bgWords.forEach(w => {
+    if (w.bgPos === 'start') explicitStart.push(w);
+    else if (w.bgPos === 'end') explicitEnd.push(w);
+    else untagged.push(w);
+  });
+
+  if (untagged.length === 0) {
+    return { startBg: explicitStart, endBg: explicitEnd };
+  }
+
+  if (!mainWords || mainWords.length === 0) {
+    return { startBg: [...explicitStart, ...untagged], endBg: explicitEnd };
+  }
 
   const firstMain = mainWords[0];
   const lastMain = mainWords[mainWords.length - 1];
   const effectiveMainEnd = (lastMain.endMs && lastMain.endMs > lastMain.startMs) ? lastMain.endMs : lastMain.startMs + 1000;
   const mainMid = (firstMain.startMs + effectiveMainEnd) / 2;
 
-  // Check if all bgWords have tokenIdx
-  const hasTokenIndices = bgWords.every(w => w.tokenIdx !== undefined) && firstMain.tokenIdx !== undefined && lastMain.tokenIdx !== undefined;
+  // Check if all untagged bgWords have tokenIdx
+  const hasTokenIndices = untagged.every(w => w.tokenIdx !== undefined) && firstMain.tokenIdx !== undefined && lastMain.tokenIdx !== undefined;
 
   if (hasTokenIndices) {
-    const startBg = bgWords.filter(w => w.tokenIdx < firstMain.tokenIdx);
-    const endBg = bgWords.filter(w => w.tokenIdx > lastMain.tokenIdx);
-    const midBg = bgWords.filter(w => w.tokenIdx >= firstMain.tokenIdx && w.tokenIdx <= lastMain.tokenIdx);
-    midBg.forEach(w => {
-      const wMid = (w.startMs + (w.endMs && w.endMs > w.startMs ? w.endMs : w.startMs + 500)) / 2;
-      if (wMid <= mainMid) startBg.push(w);
-      else endBg.push(w);
+    const startBg = [...explicitStart];
+    const endBg = [...explicitEnd];
+    untagged.forEach(w => {
+      if (w.tokenIdx < firstMain.tokenIdx) startBg.push(w);
+      else if (w.tokenIdx > lastMain.tokenIdx) endBg.push(w);
+      else {
+        const wMid = (w.startMs + (w.endMs && w.endMs > w.startMs ? w.endMs : w.startMs + 500)) / 2;
+        if (wMid <= mainMid) startBg.push(w);
+        else endBg.push(w);
+      }
     });
     return { startBg, endBg };
   }
 
-  const startBg = [];
-  const endBg = [];
+  const startBg = [...explicitStart];
+  const endBg = [...explicitEnd];
 
-  bgWords.forEach(w => {
+  untagged.forEach(w => {
     const wMid = (w.startMs + (w.endMs && w.endMs > w.startMs ? w.endMs : w.startMs + 500)) / 2;
     if (w.startMs < firstMain.startMs || (wMid <= mainMid && w.startMs <= lastMain.startMs)) {
       startBg.push(w);
@@ -818,6 +1254,41 @@ function parseMetadata(content, format) {
         }
       }
     } catch(e) {}
+  } else if (format === 'ass') {
+    const lines = String(content || '').replace(/^\uFEFF/, '').split(/\r?\n/);
+    let inScriptInfo = false;
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/^\[.*\]$/.test(trimmed)) {
+        inScriptInfo = /^\[Script Info\]$/i.test(trimmed);
+        continue;
+      }
+      if (!inScriptInfo && !trimmed.startsWith(';')) continue;
+      const commentKv = trimmed.match(/^;\s*(Artist|Album|Language|Lyricist|Author|Created By)\s*:\s*(.+)$/i);
+      if (commentKv) {
+        const k = commentKv[1].toLowerCase();
+        const v = commentKv[2].trim();
+        if (k === 'artist' && !metadata.artist) metadata.artist = v;
+        else if (k === 'album' && !metadata.album) metadata.album = v;
+        else if (k === 'language' && !metadata.language) metadata.language = v;
+        else if (k === 'lyricist' && !metadata.lyricist) metadata.lyricist = v;
+        else if (k === 'author' && !metadata.author) metadata.author = v;
+        else if (k === 'created by' && !metadata.by) metadata.by = v;
+        continue;
+      }
+      if (inScriptInfo && !trimmed.startsWith(';')) {
+        const kv = trimmed.match(/^([^:]+):\s*(.*)$/);
+        if (kv) {
+          const k = kv[1].trim().toLowerCase();
+          const v = kv[2].trim();
+          if (!v) continue;
+          if (k === 'title' && !/^(default aegisub file|untitled)$/i.test(v)) metadata.title = v;
+          else if (k === 'original script' && !metadata.author) { metadata.author = v; if (!metadata.by) metadata.by = v; }
+          else if (k === 'script updated by' && !metadata.by) metadata.by = v;
+        }
+      }
+    }
   } else if (format === 'json') {
     try {
       if (isAppleJSONContent(content)) {
@@ -932,6 +1403,7 @@ function parseContent(content, format) {
     case 'lrc': cues = parseLRC(content); break;
     case 'srt': cues = parseSRT(content); break;
     case 'vtt': cues = parseVTT(content); break;
+    case 'ass': cues = parseASS(content); break;
     case 'json': cues = parseJSON_(content); break;
     case 'applejson': cues = parseAppleJSON(content); break;
     case 'lyricsfile': cues = parseLyricsFile(content); break;
@@ -1000,6 +1472,24 @@ function parseTTML(content) {
       if (!text) return;
       const clean = text.replace(/\s+/g, ' ').trim();
       if (!clean) return;
+      const isUntimed = (sMs === undefined || sMs === null) && (eMs === undefined || eMs === null);
+      if (isUntimed) {
+        const srcText = isBg ? stripOuterParentheses(clean) : clean;
+        const toks = srcText.split(/\s+/).filter(Boolean);
+        toks.forEach(tok => {
+          words.push({
+            id: wordId++,
+            text: isBg ? (tok.replace(/^\(+/, '').replace(/\)+$/, '') || tok) : tok,
+            startMs: startMs,
+            endMs: endMs,
+            isBackground: !!isBg,
+            agent: agent || pAgent || null,
+            role: isBg ? 'x-bg' : (role || null),
+            _untimed: true
+          });
+        });
+        return;
+      }
       words.push({
         id: wordId++,
         text: clean,
@@ -1089,6 +1579,14 @@ function parseTTML(content) {
     }
 
     let pWords = words;
+    if (pWords.length > 0 && pWords.every(w => w._untimed)) {
+      const targetE = Math.max(startMs + 20, endMs);
+      const untimedMain = pWords.filter(w => !w.isBackground && w.role !== 'x-bg');
+      const untimedBg = pWords.filter(w => w.isBackground || w.role === 'x-bg');
+      if (untimedMain.length > 0) timeWordsByLetters(untimedMain, startMs, targetE);
+      if (untimedBg.length > 0) timeWordsByLetters(untimedBg, startMs, targetE);
+    }
+    pWords.forEach(w => { delete w._untimed; });
     if (pWords.length > 0) {
       const pIsBgLine = pIsBg || pWords.every(w => w.isBackground || w.role === 'x-bg');
       if (pIsBgLine) {
@@ -1294,9 +1792,12 @@ function parseSRV23(content) {
         for (let j = 0; j < words.length - 1; j++) words[j].endMs = words[j+1].startMs;
         if (words.length) words[words.length-1].endMs = endMs;
       } else {
-        // Standard P tag, treat as one word for karaoke consistency if needed
-        // but we'll only add it as a word if it's potentially part of a future append
-        words.push({ id: wid++, text: pText.trim(), startMs, endMs });
+        // Only pre-create a single word block if the next <p> appends to this line;
+        // otherwise leave words null so autoFillWords distributes words by letters.
+        const nextIsAppend = (i + 1 < ps.length) && ps[i + 1].getAttribute('append') === '1';
+        if (nextIsAppend && pText.trim()) {
+          words.push({ id: wid++, text: pText.trim(), startMs, endMs });
+        }
       }
       
       cues.push({ 
@@ -1511,22 +2012,52 @@ function parseLyricsFile(content) {
   return cues;
 }
 
+function letterWeight(text) {
+  const t = String(text == null ? '' : text).trim();
+  let n;
+  try { n = (t.match(/[\p{L}\p{N}]/gu) || []).length; } catch (e) { n = t.replace(/[\s\W_]/g, '').length; }
+  return Math.max(1, n);
+}
+
+function timeWordsByLetters(words, start, end) {
+  if (!words || !words.length) return;
+  const total = words.reduce((a, w) => a + letterWeight(w.text), 0);
+  const span = end - start;
+  let acc = 0;
+  words.forEach((w, i) => {
+    const s = start + span * acc / total;
+    acc += letterWeight(w.text);
+    w.startMs = Math.round(s);
+    w.endMs = i === words.length - 1 ? Math.round(end) : Math.round(start + span * acc / total);
+  });
+}
+
 function autoFillWords(cues) {
   cues.forEach(c => {
     if (!c.words || !c.words.length) {
-      const ws = c.text.trim().split(/\s+/).filter(w => w);
+      const isCueBg = !!(c.isBackground || c.role === 'x-bg');
+      const rawText = isCueBg ? stripOuterParentheses(c.text || '') : (c.text || '').trim();
+      const ws = rawText.split(/\s+/).filter(w => w);
       if (ws.length === 0) {
         // Line is empty - create one blank word covering the whole duration
         // This preserves the timing of empty lines during Smart Merge
         c.words = [{ id: 1, text: "", startMs: c.startMs, endMs: c.endMs }];
       } else {
-        const dur = Math.max(100, c.endMs - c.startMs), perW = dur / ws.length;
-        c.words = ws.map((w, i) => ({ id: i+1, text: w, startMs: Math.round(c.startMs + perW*i), endMs: Math.round(c.startMs + perW*(i+1)) }));
+        const targetEnd = Math.max(c.startMs + 100, c.endMs);
+        c.words = ws.map((w, i) => ({
+          id: i + 1,
+          text: isCueBg ? (w.replace(/^\(+/, '').replace(/\)+$/, '') || w) : w,
+          startMs: c.startMs,
+          endMs: targetEnd,
+          ...(isCueBg ? { isBackground: true, role: 'x-bg' } : {}),
+          ...(c.agent ? { agent: c.agent } : {})
+        }));
+        timeWordsByLetters(c.words, c.startMs, targetEnd);
       }
       if (c.words.length) {
         c.words[0].startMs = c.startMs;
-        for (let i=0;i<c.words.length-1;i++) c.words[i].endMs = c.words[i+1].startMs;
-        c.words[c.words.length-1].endMs = c.endMs;
+        for (let i = 0; i < c.words.length - 1; i++) c.words[i].endMs = c.words[i + 1].startMs;
+        c.words[c.words.length - 1].endMs = c.endMs;
       }
     }
   });
@@ -1592,7 +2123,13 @@ function stringifyTTML(cues, karaoke, durationMs, options = {}) {
       let innerSpans = [];
 
       if (mainWords.length === 0) {
-        innerSpans.push(renderBgGroup(bgWords));
+        const { startBg, endBg } = partitionBgWords(bgWords, mainWords);
+        if (startBg.length > 0 && endBg.length > 0) {
+          innerSpans.push(renderBgGroup(startBg));
+          innerSpans.push(renderBgGroup(endBg));
+        } else {
+          innerSpans.push(renderBgGroup(bgWords));
+        }
       } else if (bgWords.length === 0) {
         mainWords.forEach(w => innerSpans.push(renderWordSpan(w)));
       } else {
@@ -1716,7 +2253,13 @@ function stringifyAppleTTML(cues, karaoke, durationMs, options = {}) {
         let innerSpans = [];
 
         if (mainWords.length === 0) {
-          innerSpans.push(renderBgGroup(bgWords));
+          const { startBg, endBg } = partitionBgWords(bgWords, mainWords);
+          if (startBg.length > 0 && endBg.length > 0) {
+            innerSpans.push(renderBgGroup(startBg));
+            innerSpans.push(renderBgGroup(endBg));
+          } else {
+            innerSpans.push(renderBgGroup(bgWords));
+          }
         } else if (bgWords.length === 0) {
           mainWords.forEach(w => innerSpans.push(renderWordSpan(w)));
         } else {
@@ -1940,6 +2483,76 @@ function stringifyLRC(cues, enhanced, durationMs, options = {}) {
   return output.join('\n');
 }
 
+function stringifyLRCMulti(cues, durationMs, options = {}) {
+  const autoEmpty = options.autoEmptyLines !== false;
+  const metadata = options.metadata || {};
+  const output = [];
+  if (metadata.title) output.push(`[ti:${metadata.title}]`);
+  if (metadata.artist) output.push(`[ar:${metadata.artist}]`);
+  if (metadata.album) output.push(`[al:${metadata.album}]`);
+  if (metadata.author || metadata.by) output.push(`[by:${metadata.author || metadata.by}]`);
+  if (metadata.lyricist) output.push(`[au:${metadata.lyricist}]`);
+  if (metadata.language) output.push(`[la:${metadata.language}]`);
+  if (metadata.offset) output.push(`[offset:${metadata.offset}]`);
+  if (metadata.copyright) output.push(`[re:${metadata.copyright}]`);
+  if (durationMs) {
+    const totalSecs = Math.round(durationMs / 1000);
+    const m = Math.floor(totalSecs / 60);
+    const s = totalSecs % 60;
+    output.push(`[length:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}]`);
+  }
+
+  const sorted = cues.slice().sort((a, b) => a.startMs - b.startMs);
+  const entries = [];
+
+  for (let i = 0; i < sorted.length; i++) {
+    const c = sorted[i];
+    let txt = (c.text || '').replace(/\s+/g, ' ').trim();
+    if (txt && (c.isBackground || c.role === 'x-bg') && !txt.startsWith('(')) {
+      txt = ensureParentheses(txt);
+    }
+    entries.push({ startMs: c.startMs, text: txt });
+
+    if (autoEmpty && txt !== '') {
+      const nextCue = i < sorted.length - 1 ? sorted[i + 1] : null;
+      const nextStart = nextCue ? nextCue.startMs : (durationMs || (c.endMs + 1000));
+      const nextIsBlankAtEnd = nextCue && !(nextCue.text || '').trim() && Math.abs(nextCue.startMs - c.endMs) <= 15;
+      if (!nextIsBlankAtEnd && c.endMs < nextStart - 10) {
+        entries.push({ startMs: c.endMs, text: '' });
+      }
+    }
+  }
+
+  const groupsByText = new Map();
+  const orderedGroups = [];
+
+  for (const entry of entries) {
+    let grp = groupsByText.get(entry.text);
+    if (!grp) {
+      grp = { text: entry.text, times: [] };
+      groupsByText.set(entry.text, grp);
+      orderedGroups.push(grp);
+    }
+    grp.times.push(entry.startMs);
+  }
+
+  for (const grp of orderedGroups) {
+    grp.times.sort((a, b) => a - b);
+    const seenTags = new Set();
+    const tags = [];
+    for (const ms of grp.times) {
+      const tag = `[${msToLrc(ms)}]`;
+      if (!seenTags.has(tag)) {
+        seenTags.add(tag);
+        tags.push(tag);
+      }
+    }
+    output.push(grp.text ? `${tags.join('')} ${grp.text}` : tags.join(''));
+  }
+
+  return output.join('\n');
+}
+
 function stringifyLRCTesting(cues, enhanced, durationMs, options = {}) {
   const autoEmpty = options.autoEmptyLines !== false;
   const metadata = options.metadata || {};
@@ -2058,6 +2671,155 @@ function stringifyVTT(cues, karaoke, options = {}) {
   }).join('\n') + '\n'; // Ensure trailing newline
 }
 
+function stringifyASS(cues, karaoke, durationMs, options = {}) {
+  const metadata = options.metadata || {};
+  const cleanHeaderVal = s => String(s == null ? '' : s).replace(/[\r\n]+/g, ' ').trim();
+  const escapeAssText = s => String(s == null ? '' : s)
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\{/g, '｛')
+    .replace(/\}/g, '｝')
+    .replace(/\n/g, '\\N');
+
+  const lines = [
+    '[Script Info]',
+    '; Generated by LyricsEditor',
+    `Title: ${cleanHeaderVal(metadata.title) || 'Lyrics'}`
+  ];
+  if (metadata.artist) lines.push(`; Artist: ${cleanHeaderVal(metadata.artist)}`);
+  if (metadata.album) lines.push(`; Album: ${cleanHeaderVal(metadata.album)}`);
+  if (metadata.language) lines.push(`; Language: ${cleanHeaderVal(metadata.language)}`);
+  if (metadata.lyricist) lines.push(`; Lyricist: ${cleanHeaderVal(metadata.lyricist)}`);
+  if (metadata.author || metadata.by) lines.push(`Original Script: ${cleanHeaderVal(metadata.author || metadata.by)}`);
+  lines.push(
+    'ScriptType: v4.00+',
+    'WrapStyle: 0',
+    'ScaledBorderAndShadow: yes',
+    'YCbCr Matrix: TV.709',
+    'PlayResX: 1920',
+    'PlayResY: 1080',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    'Style: Default,Arial,64,&H00FFFFFF,&H78FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1.2,2,60,60,54,1',
+    'Style: BG,Arial,46,&H00F5E6FF,&H88D8C8E8,&H00000000,&H80000000,0,-1,0,0,100,100,0,0,1,2,1,2,60,60,36,1',
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+  );
+
+  function buildKaraokeRun(words, baseStartMs, wrapParens) {
+    const baseCs = Math.round(baseStartMs / 10);
+    let cursorCs = 0;
+    let out = '';
+
+    words.forEach((w, idx) => {
+      const wStartCs = Math.max(cursorCs, Math.round(w.startMs / 10) - baseCs);
+      const wEndCs = Math.max(wStartCs + 1, Math.round(w.endMs / 10) - baseCs);
+      if (wStartCs > cursorCs) {
+        out += `{\\k${wStartCs - cursorCs}}`;
+      }
+      const durCs = wEndCs - wStartCs;
+      let tok = (w.text || '').trim();
+      if (wrapParens) {
+        tok = tok.replace(/^\(/, '').replace(/\)$/, '');
+        if (idx === 0) tok = '(' + tok;
+        if (idx === words.length - 1) tok = tok + ')';
+      }
+      const suffix = idx < words.length - 1 ? ' ' : '';
+      out += `{\\kf${durCs}}${escapeAssText(tok)}${suffix}`;
+      cursorCs = wEndCs;
+    });
+    return out;
+  }
+
+  // Split a BG group into contiguous phrases if there are large gaps (> 15ms) so each BG phrase only displays during its own active window
+  function splitBgPhrases(bgWords) {
+    if (!bgWords || !bgWords.length) return [];
+    const sorted = bgWords.slice().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    const groups = [[sorted[0]]];
+    let curEnd = sorted[0].endMs;
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i].startMs - curEnd > 15) {
+        groups.push([sorted[i]]);
+        curEnd = sorted[i].endMs;
+      } else {
+        groups[groups.length - 1].push(sorted[i]);
+        if (sorted[i].endMs > curEnd) curEnd = sorted[i].endMs;
+      }
+    }
+    return groups;
+  }
+
+  const sanitizeCol = s => String(s == null ? '' : s).replace(/[,;\r\n]+/g, ' ').trim();
+
+  for (const c of cues) {
+    const isCueBg = !!(c.isBackground || c.role === 'x-bg');
+    const actor = sanitizeCol(c.agent || '');
+    const effect = sanitizeCol(c.songPart || '');
+    const validWords = (c.words || []).filter(w => {
+      const t = (w.text || '').trim();
+      return t.length > 0 && t !== '\\';
+    });
+
+    if (!karaoke || validWords.length === 0) {
+      let txt = (c.text || '').trim();
+      if (!txt && validWords.length === 0) continue;
+      if (isCueBg && txt && !txt.startsWith('(')) txt = ensureParentheses(txt);
+      const style = isCueBg ? 'BG' : 'Default';
+      lines.push(`Dialogue: 0,${msToAss(c.startMs)},${msToAss(c.endMs)},${style},${actor},0,0,0,${effect},${escapeAssText(txt)}`);
+      continue;
+    }
+
+    if (isCueBg) {
+      const sortedBg = validWords.slice().sort((a, b) => a.startMs - b.startMs);
+      const sMs = Math.min(c.startMs, sortedBg[0].startMs);
+      const eMs = Math.max(c.endMs, sortedBg[sortedBg.length - 1].endMs);
+      lines.push(`Dialogue: 0,${msToAss(sMs)},${msToAss(eMs)},BG,${actor},0,0,0,${effect},${buildKaraokeRun(sortedBg, sMs, true)}`);
+      continue;
+    }
+
+    const mainWords = validWords.filter(w => !w.isBackground && w.role !== 'x-bg').sort((a, b) => a.startMs - b.startMs);
+    const bgWords = validWords.filter(w => w.isBackground || w.role === 'x-bg');
+
+    if (bgWords.length === 0) {
+      const sMs = Math.min(c.startMs, mainWords[0].startMs);
+      const eMs = Math.max(c.endMs, mainWords[mainWords.length - 1].endMs);
+      lines.push(`Dialogue: 0,${msToAss(sMs)},${msToAss(eMs)},Default,${actor},0,0,0,${effect},${buildKaraokeRun(mainWords, sMs, false)}`);
+      continue;
+    }
+
+    if (mainWords.length === 0) {
+      const { startBg, endBg } = partitionBgWords(bgWords, []);
+      const groups = (startBg.length && endBg.length) ? [startBg, endBg] : [bgWords];
+      for (const grp of groups) {
+        const sortedG = grp.slice().sort((a, b) => a.startMs - b.startMs);
+        const sMs = sortedG[0].startMs;
+        const eMs = sortedG[sortedG.length - 1].endMs;
+        lines.push(`Dialogue: 0,${msToAss(sMs)},${msToAss(eMs)},BG,${actor},0,0,0,${effect},${buildKaraokeRun(sortedG, sMs, true)}`);
+      }
+      continue;
+    }
+
+    // Mixed Main + Background Vocal line: emit Main on Layer 0 (Default) and BG phrases on Layer 1 (BG)
+    const mStart = mainWords[0].startMs;
+    const mEnd = mainWords[mainWords.length - 1].endMs;
+    lines.push(`Dialogue: 0,${msToAss(mStart)},${msToAss(mEnd)},Default,${actor},0,0,0,${effect},${buildKaraokeRun(mainWords, mStart, false)}`);
+
+    const { startBg, endBg } = partitionBgWords(bgWords, mainWords);
+    for (const phrase of splitBgPhrases(startBg)) {
+      const pS = phrase[0].startMs, pE = phrase[phrase.length - 1].endMs;
+      lines.push(`Dialogue: 1,${msToAss(pS)},${msToAss(pE)},BG,${actor},0,0,0,x-bg-start,${buildKaraokeRun(phrase, pS, true)}`);
+    }
+    for (const phrase of splitBgPhrases(endBg)) {
+      const pS = phrase[0].startMs, pE = phrase[phrase.length - 1].endMs;
+      lines.push(`Dialogue: 1,${msToAss(pS)},${msToAss(pE)},BG,${actor},0,0,0,x-bg-end,${buildKaraokeRun(phrase, pS, true)}`);
+    }
+  }
+
+  return lines.join('\n') + '\n';
+}
+
 // ── Exporters ──
 function exportAs(cues, format, durationMs, options = {}) {
   // Deep copy all cues
@@ -2077,11 +2839,14 @@ function exportAs(cues, format, durationMs, options = {}) {
 
   switch(format) {
     case 'lrc': return stringifyLRC(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
+    case 'lrc_multi': return stringifyLRCMulti(exportCues, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'lrc_enhanced': return stringifyLRC(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'lrc_enhanced_testing': return stringifyLRCTesting(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'srt': return stringifySRT(exportCues, {metadata});
     case 'vtt': return stringifyVTT(exportCues, false, {metadata, durationMs});
     case 'vtt_karaoke': return stringifyVTT(exportCues, true, {metadata, durationMs});
+    case 'ass': return stringifyASS(exportCues, false, durationMs, {metadata});
+    case 'ass_karaoke': return stringifyASS(exportCues, true, durationMs, {metadata});
     case 'ttml': return stringifyTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'ttml_karaoke': return stringifyTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
     case 'apple_ttml': return stringifyAppleTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
