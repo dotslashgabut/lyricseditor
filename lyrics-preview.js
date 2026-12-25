@@ -791,9 +791,9 @@
       drawEllipsisText(ctx, o.artist || '', metaX, topY + thumbSize * 0.84, metaMaxW);
     }
 
-    // Lyrics viewport
-    const lyricsTop = S.showHeader ? topY + thumbSize + H * 0.035 : H * 0.07;
-    const lyricsBottom = H - H * (landscape ? 0.155 : 0.135);
+    // Lyrics viewport (rounded to integer pixels so offscreen layer compositing stays crisp)
+    const lyricsTop = Math.round(S.showHeader ? topY + thumbSize + H * 0.035 : H * 0.07);
+    const lyricsBottom = Math.round(H - H * (landscape ? 0.155 : 0.135));
     const lyricsAreaH = Math.max(80, lyricsBottom - lyricsTop);
     const focalY = lyricsTop + lyricsAreaH * 0.44;
     const maxLineW = W - padX * 2;
@@ -1239,7 +1239,8 @@
   let isOpen = false, rafId = 0, needsDraw = true, rev = 0, lastKey = '';
   let data = [], dataSrcRef = null, dataSrcLen = -1, tGlobalFrozen = 0;
   let uiTimer = 0, seeking = false, prevFocus = null, lastPlayIcon = null, lastTimeText = '';
-  const dpr = () => Math.min(2, window.devicePixelRatio || 1);
+  const MAX_CANVAS_DIM = 4096;
+  const dpr = () => Math.min(3, window.devicePixelRatio || 1);
 
   function invalidate() { rev++; needsDraw = true; }
   const ctxBridge = () => (typeof window.getLyricsPreviewContext === 'function' ? window.getLyricsPreviewContext() : null);
@@ -1336,7 +1337,7 @@
     if (w < 2 || h < 2) return false;
     let W = Math.max(2, Math.round(w * curDpr)), H = Math.max(2, Math.round(h * curDpr));
     const m = Math.max(W, H);
-    if (m > 2560) { const k = 2560 / m; W = Math.round(W * k); H = Math.round(H * k); }
+    if (m > MAX_CANVAS_DIM) { const k = MAX_CANVAS_DIM / m; W = Math.round(W * k); H = Math.round(H * k); }
     if (canvas.width !== W || canvas.height !== H) {
       canvas.width = W;
       canvas.height = H;
@@ -1800,6 +1801,10 @@
       }
       else if (e.key === 'ArrowUp') { e.preventDefault(); if (typeof window.jumpLines === 'function') window.jumpLines(-1); invalidate(); }
       else if (e.key === 'ArrowDown') { e.preventDefault(); if (typeof window.jumpLines === 'function') window.jumpLines(1); invalidate(); }
+      else if (e.key === 'Home') { e.preventDefault(); if (b && b.lines && b.lines.length && typeof window.jumpLines === 'function') window.jumpLines(-b.lines.length); invalidate(); }
+      else if (e.key === 'End') { e.preventDefault(); if (b && b.lines && b.lines.length && typeof window.jumpLines === 'function') window.jumpLines(b.lines.length); invalidate(); }
+      else if (e.key === 'PageUp') { e.preventDefault(); if (typeof window.jumpLines === 'function') window.jumpLines(-5); invalidate(); }
+      else if (e.key === 'PageDown') { e.preventDefault(); if (typeof window.jumpLines === 'function') window.jumpLines(5); invalidate(); }
       else if (k === 's') { $('lp-settings').classList.toggle('open'); }
       else if (k === 'v') { closePreview(); return; }
       showUI();

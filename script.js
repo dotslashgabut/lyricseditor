@@ -49,9 +49,17 @@ let isWaveformEnabled = true, isWordHighlightEnabled = true;
 let focusLineId = null; // the line the user explicitly picked (word click, play button, jump...). Wins when lines overlap at the playhead.
 let allowLineOverlap = false; // Overlap mode: lines may be dragged / edited past the previous or next line
 let timelineWidthScale = 1; // 1 | 1.5 | 2 | 3 | 4 — expand width multiplier for lyrics editor area
+let lastAutoHScrollKey = null; // `${lineId}:${wordId}` of last active word auto-scrolled horizontally
+let lastAutoHScrollTarget = null; // last auto-scroll horizontal target in px
+let isTimelineHBarDragging = false;
+let manualHScrollUntil = 0; // pause horizontal auto-follow briefly after manual horizontal scroll
 let audioFullname = '', lyricsFullname = '';
+let audioKey = ''; // Unique identifier for the currently loaded audio file ('' when none)
+let audioLoadSeq = 0; // Monotonic token to ignore stale async audio reads/decodes
+const audioFileCache = new Map(); // audioKey -> File/Blob for fast undo/redo switching
+const HISTORY_AUDIO_PREFIX = 'historyAudio:';
 let lastAudioFile = null, lastLyricsFile = null;
-let history = [{lines:[], audioFN:'', lyricsFN:'', audioFull:'', lyricsFull:'', origFN:'lyrics'}], histIdx = 0;
+let history = [{lines:[], audioFN:'', lyricsFN:'', audioFull:'', lyricsFull:'', origFN:'lyrics', audioKey:'', importFmt:'lrc', metadata:null, duration:0}], histIdx = 0;
 let lastImportFormat = 'lrc', audioFilename = '', lyricsFilename = '', originalFilename = 'lyrics', editingLine = null;
 let audioBuffer = null, waveformCache = new Map(), waveformObserver = null;
 let smartToolMode = 'merge'; // 'merge', 'replace', or 'combined'
@@ -107,9 +115,86 @@ function closeAllModals() {
 }
 
 function fmt(s) {
-  if(isNaN(s))return'00:00.000';
+  if(!Number.isFinite(s)||s<0)return'00:00.000';
   const m=Math.floor(s/60),sc=Math.floor(s%60),ms=Math.floor((s%1)*1000);
   return`${String(m).padStart(2,'0')}:${String(sc).padStart(2,'0')}.${String(ms).padStart(3,'0')}`;
+}
+
+// Audio identity & lifecycle helpers
+function getAudioKeyForFile(f) {
+  if (!f) return '';
+  if (f.__audioKey) return f.__audioKey;
+  const name = f.name || 'audio';
+  const size = Number.isFinite(f.size) ? f.size : 0;
+  const mod = Number.isFinite(f.lastModified) ? f.lastModified : 0;
+  const key = `${name}|${size}|${mod}`;
+  try { f.__audioKey = key; } catch (_) {}
+  return key;
+}
+
+function revokeAudioObjectUrl() {
+  const src = audio.getAttribute('src') || '';
+  if (src && src.startsWith('blob:')) {
+    try { URL.revokeObjectURL(src); } catch (_) {}
+  }
+}
+
+function getFallbackDurationFromLines() {
+  if (!lines.length) return 0;
+  let maxEnd = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const end = Number(lines[i].endMs) || 0;
+    if (end > maxEnd) maxEnd = end;
+  }
+  return maxEnd > 0 ? maxEnd + 2000 : 0;
+}
+
+function clearAudioSource({ resetDuration = true } = {}) {
+  audioLoadSeq++; // Cancel any in-flight FileReader / AIFF convert / decodeAudioData
+  stopPlay();
+  revokeAudioObjectUrl();
+  audio.removeAttribute('src');
+  audio.load();
+  audioKey = '';
+  audioBuffer = null;
+  waveformCache.clear();
+  if (resetDuration) {
+    duration = getFallbackDurationFromLines();
+  }
+}
+
+async function pruneHistoryAudioDB() {
+  try {
+    const keep = new Set();
+    history.forEach(s => { if (s && s.audioKey) keep.add(s.audioKey); });
+    if (audioKey) keep.add(audioKey);
+
+    for (const k of audioFileCache.keys()) {
+      if (!keep.has(k)) audioFileCache.delete(k);
+    }
+
+    const db = await openDB();
+    const tx = db.transaction(DB_STORE, 'readwrite');
+    const store = tx.objectStore(DB_STORE);
+    const req = store.getAllKeys();
+    req.onsuccess = () => {
+      const keys = req.result || [];
+      keys.forEach(k => {
+        if (typeof k === 'string' && k.startsWith(HISTORY_AUDIO_PREFIX)) {
+          const ak = k.slice(HISTORY_AUDIO_PREFIX.length);
+          if (!keep.has(ak)) store.delete(k);
+        }
+      });
+    };
+  } catch (e) { console.error("DB Prune Failed", e); }
+}
+
+function cloneAppMetadata() {
+  try {
+    return window.appMetadata ? JSON.parse(JSON.stringify(window.appMetadata)) : null;
+  } catch (e) {
+    return null;
+  }
 }
 
 // History
@@ -120,25 +205,34 @@ function pushHistory() {
     lyricsFN: lyricsFilename,
     audioFull: audioFullname,
     lyricsFull: lyricsFullname,
-    origFN: originalFilename
+    origFN: originalFilename,
+    audioKey: audioKey,
+    importFmt: lastImportFormat || 'lrc',
+    metadata: cloneAppMetadata(),
+    duration: duration
   };
   
   // Don't push if it's the same as the current head (to avoid redundant undo steps)
   const current = history[histIdx];
-  // More robust check for changes
+  // More robust check for changes (including audio identity, format, and metadata)
   if (current && JSON.stringify(current.lines) === JSON.stringify(snap.lines)) {
-      // Still update filenames if they changed even if lines didn't
-      if (current.audioFN === snap.audioFN && current.lyricsFN === snap.lyricsFN) {
+      const sameAudioKey = (current.audioKey || '') === (snap.audioKey || '');
+      const sameFmt = current.importFmt === undefined || current.importFmt === snap.importFmt;
+      const sameMeta = current.metadata === undefined || JSON.stringify(current.metadata) === JSON.stringify(snap.metadata);
+      if (current.audioFN === snap.audioFN && current.audioFull === snap.audioFull && sameAudioKey && current.lyricsFN === snap.lyricsFN && current.lyricsFull === snap.lyricsFull && sameFmt && sameMeta) {
         return;
       }
   }
 
+  const droppedBranch = histIdx < history.length - 1;
   history = history.slice(0, histIdx + 1);
   history.push(snap);
-  if (history.length > 50) history.shift();
+  let shifted = false;
+  if (history.length > 50) { history.shift(); shifted = true; }
   histIdx = history.length - 1;
   saveSession();
   updateUndoRedoUI();
+  if (droppedBranch || shifted) pruneHistoryAudioDB();
 }
 
 function updateUndoRedoUI() {
@@ -156,6 +250,7 @@ function saveSession() {
             audioFull: audioFullname,
             lyricsFull: lyricsFullname,
             origFN: originalFilename,
+            audioKey: audioKey,
             duration: duration,
             lastImportFormat: lastImportFormat,
             isWaveformEnabled: isWaveformEnabled
@@ -182,6 +277,7 @@ function loadSession() {
         audioFullname = snap.audioFull || '';
         lyricsFullname = snap.lyricsFull || '';
         originalFilename = snap.origFN || 'lyrics';
+        audioKey = snap.audioKey || '';
         duration = snap.duration || 0;
         lastImportFormat = snap.lastImportFormat || 'lrc';
         if (snap.isWaveformEnabled !== undefined) {
@@ -215,7 +311,11 @@ function loadSession() {
                 lyricsFN: lyricsFilename,
                 audioFull: audioFullname,
                 lyricsFull: lyricsFullname,
-                origFN: originalFilename
+                origFN: originalFilename,
+                audioKey: audioKey,
+                importFmt: lastImportFormat || 'lrc',
+                metadata: cloneAppMetadata(),
+                duration: duration
             }];
             histIdx = 0;
         }
@@ -312,17 +412,115 @@ function modalRedo() {
   }
 }
 
+async function restoreAudioForSnapshot(snap, expectedSeq) {
+  const targetKey = snap.audioKey || '';
+  const targetFull = snap.audioFull || '';
+
+  if (!targetFull) {
+    updateFileUI();
+    renderTimeline();
+    updateDisplay();
+    return;
+  }
+
+  // Try in-memory cache first
+  let file = targetKey ? audioFileCache.get(targetKey) : null;
+
+  // Try IndexedDB history store next
+  if (!file && targetKey) {
+    file = await getFileFromDB(HISTORY_AUDIO_PREFIX + targetKey);
+    if (expectedSeq !== audioLoadSeq) return;
+  }
+
+  // Fallbacks for legacy snapshots without audioKey or matching lastAudio
+  if (!file && lastAudioFile) {
+    const lastKey = getAudioKeyForFile(lastAudioFile);
+    if ((targetKey && lastKey === targetKey) || (!targetKey && lastAudioFile.name === targetFull)) {
+      file = lastAudioFile;
+    }
+  }
+  if (!file) {
+    const storedLast = await getFileFromDB('lastAudio');
+    if (expectedSeq !== audioLoadSeq) return;
+    if (storedLast) {
+      const storedKey = getAudioKeyForFile(storedLast);
+      if ((targetKey && storedKey === targetKey) || (!targetKey && storedLast.name === targetFull)) {
+        file = storedLast;
+      }
+    }
+  }
+
+  if (expectedSeq !== audioLoadSeq) return;
+
+  if (file) {
+    handleAudioFile(file, true, true);
+  } else {
+    // Do not leave the wrong audio playing or a stale filename badge when the snapshot's audio is unavailable
+    clearAudioSource({ resetDuration: true });
+    audioFilename = "";
+    audioFullname = "";
+    updateFileUI();
+    renderTimeline();
+    updateDisplay();
+    saveSession();
+    showToast(`Previous audio "${targetFull}" is no longer available — please reload it.`, 'warning', 4500);
+  }
+}
+
 function applySnapshot(snap) {
   if (!snap) return;
+  const prevAudioKey = audioKey;
+  const prevAudioFull = audioFullname;
+  const nextAudioKey = snap.audioKey || '';
+  const nextAudioFull = snap.audioFull || '';
+  // Legacy snapshots (without audioKey) matching the same loaded filename are treated as unchanged
+  const isLegacySameAudio = !nextAudioKey && nextAudioFull && nextAudioFull === prevAudioFull;
+  const audioChanged = !isLegacySameAudio && (
+    (nextAudioKey || prevAudioKey)
+      ? (nextAudioKey !== prevAudioKey || nextAudioFull !== prevAudioFull)
+      : (nextAudioFull !== prevAudioFull)
+  );
+
   lines = JSON.parse(JSON.stringify(snap.lines));
   audioFilename = snap.audioFN;
   lyricsFilename = snap.lyricsFN;
   audioFullname = snap.audioFull;
   lyricsFullname = snap.lyricsFull;
   originalFilename = snap.origFN;
+  if (snap.importFmt !== undefined && snap.importFmt !== null && snap.importFmt !== '') {
+    lastImportFormat = snap.importFmt;
+  }
+  if (snap.metadata !== undefined && snap.metadata !== null && window.appMetadata) {
+    window.appMetadata = JSON.parse(JSON.stringify(snap.metadata));
+    if (typeof window.saveAppMetadata === 'function') window.saveAppMetadata();
+  }
   
   // Clear waveform cache to ensure correct redrawing on undo/redo
   waveformCache.clear();
+
+  if (audioChanged) {
+    // Stop and eject mismatched audio immediately before any async lookup
+    clearAudioSource({ resetDuration: true });
+    if (!nextAudioFull) {
+      duration = lines.length ? ((Number.isFinite(snap.duration) && snap.duration > 0) ? snap.duration : getFallbackDurationFromLines()) : 0;
+    }
+    const expectedSeq = audioLoadSeq;
+    audioKey = nextAudioKey;
+    updateFileUI();
+    renderTimeline();
+    updateDisplay();
+    saveSession(); // Keep localStorage in sync with undo/redo
+    updateUndoRedoUI();
+    if (nextAudioFull) {
+      restoreAudioForSnapshot(snap, expectedSeq);
+    }
+    return;
+  }
+
+  // Keep project duration in sync with undone/redone lyrics when no audio is loaded
+  if (!audio.src) {
+    duration = lines.length ? ((Number.isFinite(snap.duration) && snap.duration > 0) ? snap.duration : getFallbackDurationFromLines()) : 0;
+  }
   
   updateFileUI();
   renderTimeline();
@@ -379,10 +577,13 @@ function renderTimeline() {
   if(!lines.length){
     container.classList.remove('timeline-expanded');
     if ($('timeline-hbar')) $('timeline-hbar').style.display = 'none';
+    if ($('confidence-flag-controls')) $('confidence-flag-controls').style.display = 'none';
+    if ($('confidence-flag-text')) $('confidence-flag-text').textContent = '0 Flagged';
+    currentFlaggedWordId = null;
     container.innerHTML=`
       <div class="placeholder-text">
         <i class="fas fa-cloud-upload-alt" style="font-size: 36px; margin-bottom: 14px; opacity: 0.5;"></i><br>
-        <span style="font-size:17px; font-weight:500; color:var(--text-main); opacity:0.85;">Load audio and lyrics to start editing</span><br>
+        <span style="font-size:17px; font-weight:500; color:var(--text-main); opacity:0.85;">Load audio/video and lyrics/subtitle or transcribe to start editing</span><br>
         <span style="font-size:12.5px; opacity:0.7;">or Drag &amp; Drop files anywhere</span>
         <div class="tips-grid">
             <span class="tip-chip"><i class="fas fa-hand-pointer"></i> Drag words or boundaries to adjust timings</span>
@@ -393,10 +594,13 @@ function renderTimeline() {
         <div style="margin-top: 28px; font-size: 11px;">
             <a href="https://github.com/dotslashgabut/lyricseditor" target="_blank" class="github-link">
                 <i class="fab fa-github" style="font-size: 16px;"></i> github.com/dotslashgabut/lyricseditor
-            </a>
+            </a><br>
+            v0.1.6
         </div>
       </div>`;
-    statL.textContent=0;statW.textContent=0;return;
+    statL.textContent=0;statW.textContent=0;
+    updateSelectionCount();
+    return;
   }
   let tw=0;
   
@@ -430,7 +634,10 @@ function renderTimeline() {
         badgesHtml += `<span class="agent-badge badge-${escapeHtml(line.agent)}" style="margin-left:0;" title="Vocal Agent: ${escapeHtml(line.agent)}">${escapeHtml(line.agent)}</span>`;
       }
       if (line.songPart) {
-        badgesHtml += `<span class="part-badge" style="margin-left:0;" title="Song Part: ${escapeHtml(line.songPart)}">${escapeHtml(line.songPart)}</span>`;
+        const curPart = String(line.songPart).trim().toLowerCase();
+        const prevPart = idx > 0 ? String(lines[idx - 1].songPart || '').trim().toLowerCase() : '';
+        const isContinuedPart = curPart !== '' && curPart === prevPart;
+        badgesHtml += `<span class="part-badge${isContinuedPart ? ' part-badge-cont' : ''}" style="margin-left:0;" title="Song Part: ${escapeHtml(line.songPart)}">${escapeHtml(line.songPart)}</span>`;
       }
       badgesHtml += `</div>`;
     }
@@ -438,7 +645,7 @@ function renderTimeline() {
     if (isBgLine) {
       rightBadgeHtml = `<div class="bg-indicator-badge" title="Contains Background Vocals" style="margin-top:3px; font-size:9px; font-weight:700; padding:1px 3px; border-radius:3px; background:rgba(138, 96, 255, 0.15); color:#8a60ff; text-transform:uppercase; border:1px solid rgba(138, 96, 255, 0.35); text-align:center; max-width:fit-content; line-height:1;">BG</div>`;
     }
-    tr.innerHTML=`<div class="track-controls"><input type="checkbox" class="line-checkbox" data-id="${line.id}" ${isChecked ? 'checked' : ''} style="cursor:pointer; margin-right:4px;" title="Select this line"><span style="color:var(--text-muted);font-size:11px;width:14px">${idx+1}</span><button class="track-play-btn" data-start="${line.startMs}" data-end="${line.endMs}"><i class="fas fa-play" style="font-size:9px;margin-left:1px"></i></button><div class="track-info" style="display:flex; flex-direction:column; align-items:flex-start; line-height:1.2;"><div>${fmt(line.startMs/1000)}</div>${badgesHtml}</div></div><div class="track-content" id="trk-${line.id}"><div class="playback-indicator" id="pi-${line.id}"></div></div><div class="track-end-time" style="display:flex; flex-direction:column; align-items:flex-start; line-height:1.2; justify-content:flex-start; min-width:48px;"><div>${fmt(line.endMs/1000)}</div>${rightBadgeHtml}</div><button class="icon-btn track-tag-btn" title="Edit Line Attributes"><i class="fas fa-tag"></i></button><button class="icon-btn track-edit-btn" title="Edit Line Text"><i class="fas fa-edit"></i></button><button class="icon-btn track-delete-btn" title="Delete Line"><i class="fas fa-trash"></i></button>`;
+    tr.innerHTML=`<div class="track-controls"><input type="checkbox" class="line-checkbox" data-id="${line.id}" ${isChecked ? 'checked' : ''} style="cursor:pointer; margin-right:4px;" title="Select this line (C)"><span style="color:var(--text-muted);font-size:11px;width:14px">${idx+1}</span><button class="track-play-btn" data-start="${line.startMs}" data-end="${line.endMs}"><i class="fas fa-play" style="font-size:9px;margin-left:1px"></i></button><div class="track-info" style="display:flex; flex-direction:column; align-items:flex-start; line-height:1.2;"><div>${fmt(line.startMs/1000)}</div>${badgesHtml}</div></div><div class="track-content" id="trk-${line.id}"><div class="playback-indicator" id="pi-${line.id}"></div></div><div class="track-end-time" style="display:flex; flex-direction:column; align-items:flex-start; line-height:1.2; justify-content:flex-start; min-width:48px;"><div>${fmt(line.endMs/1000)}</div>${rightBadgeHtml}</div><button class="icon-btn track-tag-btn" title="Edit Line Attributes"><i class="fas fa-tag"></i></button><button class="icon-btn track-edit-btn" title="Edit Line Text"><i class="fas fa-edit"></i></button><button class="icon-btn track-delete-btn" title="Delete Line"><i class="fas fa-trash"></i></button>`;
     
     // Observer for lazy-loading waveforms
     const tc = tr.querySelector('.track-content');
@@ -499,7 +706,7 @@ function renderTimeline() {
       const we = $(`w-${w.id}`);
       if (we) wordEls[w.id] = we;
     });
-    trackEls[line.id] = { tr, pi: $(`pi-${line.id}`), wordEls };
+    trackEls[line.id] = { tr, tc: $(`trk-${line.id}`), pi: $(`pi-${line.id}`), wordEls };
   });
 
   // Lazy load waveforms
@@ -531,7 +738,7 @@ function renderTimeline() {
 
   applySearchFilter();
   updateTimelineExpandedLayout(false);
-  updateDisplay();
+  updateDisplay(false);
   updateSelectionCount();
   const prevBehavior = container.style.scrollBehavior;
   container.style.scrollBehavior = 'auto';
@@ -605,13 +812,13 @@ function jumpFlaggedWord(direction = 1) {
   seekMs(target.word.startMs, target.line.id, target.word);
 
   const tr = $(`tc-${target.line.id}`);
-  if (tr) {
-    scrollTrackIntoViewVertical(tr, 'center');
-  }
-
   const we = $(`w-${target.word.id}`);
+  scrollTimelineTo({
+    top: tr ? getVerticalScrollTarget(tr, 'center') : null,
+    left: we ? getHorizontalScrollTarget(we, trackEls[target.line.id] || null, target.line) : null,
+    behavior: 'smooth'
+  });
   if (we) {
-    scrollWordIntoHorizontalView(we);
     we.classList.add('pulse-focus');
     setTimeout(() => we.classList.remove('pulse-focus'), 1400);
   }
@@ -656,8 +863,29 @@ container.onclick = (e) => {
 function createAddLineBtn(idx) {
   const wr = document.createElement('div');
   wr.className = 'add-line-wrapper';
-  wr.innerHTML = `<button class="add-line-btn" title="Add new line here"><i class="fas fa-plus"></i></button>`;
-  wr.querySelector('button').onclick = () => insertBlankLine(idx);
+
+  const addBtn = document.createElement('button');
+  addBtn.type = 'button';
+  addBtn.className = 'add-line-btn';
+  addBtn.title = 'Add new line here';
+  addBtn.setAttribute('aria-label', 'Add new line here');
+  addBtn.innerHTML = '<i class="fas fa-plus"></i>';
+  addBtn.onclick = () => insertBlankLine(idx);
+  wr.appendChild(addBtn);
+
+  if (idx > 0 && idx < lines.length) {
+    const prevLineId = lines[idx - 1].id;
+    const nextLineId = lines[idx].id;
+    const mergeBtn = document.createElement('button');
+    mergeBtn.type = 'button';
+    mergeBtn.className = 'add-line-btn merge-line-btn';
+    mergeBtn.title = `Merge lines ${idx} and ${idx + 1}`;
+    mergeBtn.setAttribute('aria-label', `Merge lines ${idx} and ${idx + 1}`);
+    mergeBtn.innerHTML = '<i class="fas fa-object-group"></i>';
+    mergeBtn.onclick = () => mergeLinesByIds([prevLineId, nextLineId]);
+    wr.appendChild(mergeBtn);
+  }
+
   return wr;
 }
 
@@ -928,6 +1156,24 @@ function pickLineAt(t) {
   return picked || newest;
 }
 
+function pickWordAt(line, t) {
+  if (!line || !line.words || !line.words.length) return null;
+  let newest = null;
+  for (let i = 0; i < line.words.length; i++) {
+    const w = line.words[i];
+    if (t >= w.startMs && t < w.endMs) {
+      if (!newest || w.startMs >= newest.startMs) newest = w;
+    }
+  }
+  return newest;
+}
+
+function resetAutoHScroll(clearManualPause = false) {
+  lastAutoHScrollKey = null;
+  lastAutoHScrollTarget = null;
+  if (clearManualPause) manualHScrollUntil = 0;
+}
+
 // Line / word loop. Returns the time to jump back to, or null. The loop stays bound to the picked line while it plays.
 function repeatJumpTarget(t) {
   if (isWordRepeat) {
@@ -980,11 +1226,12 @@ function seekMs(ms, lineId = null, word = null){
   currentTime=ms;lastT=performance.now();
   focusLineId = lineId;  // null = resolve the line from the time
   lockedWord = word;     // null = lock onto whatever word is at the playhead
+  resetAutoHScroll(true);
   updateDisplay();
 }
 
 // Display Update
-function updateDisplay(){
+function updateDisplay(allowAutoScroll = true){
   const cs=currentTime/1000, ds=duration/1000;
   timeDisp.textContent=`${fmt(cs)} / ${fmt(ds)}`;
   const pct = duration>0 ? (currentTime/duration*100) : 0;
@@ -995,6 +1242,12 @@ function updateDisplay(){
   // Every line under the playhead is active (several when lines overlap); the primary one drives scrolling and the play button
   const primaryLine = pickLineAt(currentTime);
   const newActiveLineId = primaryLine ? primaryLine.id : null;
+  const prevActiveLineId = activeLineId;
+  let pendingScrollTop = null;
+  let pendingScrollLeft = null;
+  let activeWordEl = null;
+  let activeWordObj = null;
+  let activeRefs = null;
 
   // Update tracks via cached elements (no per-frame getElementById storm)
   for (let i = 0; i < lines.length; i++) {
@@ -1006,7 +1259,12 @@ function updateDisplay(){
     if (isActive) {
       if (!refs.tr.classList.contains('active')) {
         refs.tr.classList.add('active');
-        if (isPlaying && line.id === newActiveLineId) scrollTrackIntoViewVertical(refs.tr, 'nearest');
+        if (allowAutoScroll && isPlaying && line.id === newActiveLineId) {
+          pendingScrollTop = getVerticalScrollTarget(refs.tr, 'nearest');
+        }
+      }
+      if (line.id === newActiveLineId) {
+        activeRefs = refs;
       }
       if (refs.pi) {
         refs.pi.style.display='block';
@@ -1016,8 +1274,13 @@ function updateDisplay(){
         for (const w of line.words) {
           const we = refs.wordEls[w.id];
           if (!we) continue;
-          const on = isWordHighlightEnabled && currentTime>=w.startMs&&currentTime<w.endMs;
+          const isWordAtTime = currentTime>=w.startMs&&currentTime<w.endMs;
+          const on = isWordHighlightEnabled && isWordAtTime;
           if (on) we.classList.add('active'); else we.classList.remove('active');
+          if (line.id === newActiveLineId && isWordAtTime && (!activeWordObj || w.startMs >= activeWordObj.startMs)) {
+            activeWordObj = w;
+            activeWordEl = we;
+          }
         }
       }
     } else if (refs.tr.classList.contains('active') || refs._wasActive) {
@@ -1029,6 +1292,75 @@ function updateDisplay(){
   }
 
   activeLineId = newActiveLineId;
+
+  // Keep expanded timeline scrolled horizontally to follow active word-blocks / playhead during playback
+  if (
+    allowAutoScroll &&
+    isPlaying &&
+    timelineWidthScale > 1 &&
+    primaryLine &&
+    activeRefs &&
+    container &&
+    !isTimelineHBarDragging &&
+    !(window.__dragListeners > 0) &&
+    performance.now() >= manualHScrollUntil
+  ) {
+    const viewW = container.clientWidth || container.getBoundingClientRect().width;
+    const maxScrollLeft = Math.max(0, container.scrollWidth - viewW);
+    if (viewW > 0 && maxScrollLeft > 0) {
+      const lineChanged = newActiveLineId !== prevActiveLineId;
+      const wordKey = activeWordObj ? `${newActiveLineId}:${activeWordObj.id}` : null;
+      const wordChanged = wordKey !== lastAutoHScrollKey;
+      const isWideWord = activeWordEl ? (activeWordEl.getBoundingClientRect().width > viewW * 0.5) : false;
+
+      if (wordKey && !isWideWord && isWordHighlightEnabled) {
+        if (lineChanged || wordChanged) {
+          const targetLeft = getHorizontalScrollTarget(activeWordEl, activeRefs, primaryLine);
+          lastAutoHScrollKey = wordKey;
+          if (targetLeft !== null) {
+            const isEdgeTarget = targetLeft === 0 || targetLeft === maxScrollLeft;
+            const targetMovedEnough =
+              lastAutoHScrollTarget === null ||
+              Math.abs(targetLeft - lastAutoHScrollTarget) >= 16 ||
+              (isEdgeTarget && lastAutoHScrollTarget !== targetLeft);
+            const curDiff = Math.abs(targetLeft - container.scrollLeft);
+            if ((targetMovedEnough && curDiff > 6) || (wordChanged && curDiff > 24)) {
+              pendingScrollLeft = targetLeft;
+              lastAutoHScrollTarget = targetLeft;
+            }
+          }
+        }
+      } else {
+        // Fallback for wide words, disabled word highlight, placeholder lines, or gaps between words
+        const playheadX = getPlayheadRelLeft(activeRefs, primaryLine);
+        if (playheadX !== null) {
+          const leftEdge = container.scrollLeft;
+          const rightEdge = leftEdge + viewW;
+          const comfortPad = viewW * 0.15;
+          if (lineChanged || playheadX < leftEdge + comfortPad || playheadX > rightEdge - comfortPad) {
+            const targetLeft = Math.max(0, Math.min(maxScrollLeft, Math.round(playheadX - viewW / 2)));
+            const threshold = lineChanged ? 6 : 60;
+            const isEdgeTarget = targetLeft === 0 || targetLeft === maxScrollLeft;
+            const curDiff = Math.abs(targetLeft - container.scrollLeft);
+            const targetDiff = lastAutoHScrollTarget === null ? Infinity : Math.abs(targetLeft - lastAutoHScrollTarget);
+            if (curDiff > threshold && (targetDiff >= threshold || (isEdgeTarget && lastAutoHScrollTarget !== targetLeft))) {
+              pendingScrollLeft = targetLeft;
+              lastAutoHScrollTarget = targetLeft;
+              lastAutoHScrollKey = wordKey;
+            }
+          }
+        }
+      }
+    }
+  } else if (allowAutoScroll && isPlaying && timelineWidthScale > 1 && !primaryLine) {
+    lastAutoHScrollKey = null;
+    lastAutoHScrollTarget = null;
+  }
+
+  // Combine vertical and horizontal smooth scroll into a single call so neither cancels the other
+  if (pendingScrollTop !== null || pendingScrollLeft !== null) {
+    scrollTimelineTo({ top: pendingScrollTop, left: pendingScrollLeft, behavior: 'smooth' });
+  }
 
   // Update track play buttons only when state actually changed
   if (activeLineId !== lastRenderedActiveId || isPlaying !== lastRenderedPlaying) {
@@ -1057,7 +1389,8 @@ function updateDisplay(){
 audio.addEventListener('timeupdate',()=>{currentTime=audio.currentTime*1000;updateDisplay();});
 audio.addEventListener('play',()=>{isPlaying=true;playBtn.innerHTML='<i class="fas fa-pause"></i>';startAudioTick();centerActiveLine();});
 audio.addEventListener('pause',()=>{isPlaying=false;playBtn.innerHTML='<i class="fas fa-play"></i>';cancelAnimationFrame(rafId);});
-audio.addEventListener('loadedmetadata',()=>{duration=audio.duration*1000;updateDisplay();});
+audio.addEventListener('loadedmetadata',()=>{duration=(Number.isFinite(audio.duration)&&audio.duration>0)?audio.duration*1000:0;updateDisplay();});
+audio.addEventListener('durationchange',()=>{if(Number.isFinite(audio.duration)&&audio.duration>0){duration=audio.duration*1000;updateDisplay();}});
 audio.addEventListener('ended',()=>{
     if(isSongRepeat || isRepeat){
         audio.currentTime=0;
@@ -1314,11 +1647,18 @@ function parseIeee754Extended(dv, offset) {
 }
 
 
-function handleAudioFile(f, isRestore = false) {
+function handleAudioFile(f, isRestore = false, persistLastAudio = false) {
   if(f){
+    const key = getAudioKeyForFile(f);
+    const wasCached = audioFileCache.has(key);
     lastAudioFile = f;
-    if (!isRestore) saveFileToDB('lastAudio', f);
-    stopPlay();
+    audioFileCache.set(key, f);
+    if (!isRestore || persistLastAudio) saveFileToDB('lastAudio', f);
+    if (!isRestore || !wasCached) saveFileToDB(HISTORY_AUDIO_PREFIX + key, f);
+
+    clearAudioSource({ resetDuration: true });
+    const seq = audioLoadSeq;
+    audioKey = key;
     
     if (!isRestore) {
         audioFilename = f.name.replace(/\.[^/.]+$/, "");
@@ -1329,13 +1669,17 @@ function handleAudioFile(f, isRestore = false) {
         audioFilename = f.name.replace(/\.[^/.]+$/, "");
         originalFilename = audioFilename;
         audioFullname = f.name;
+    } else if (history[histIdx] && !history[histIdx].audioKey && history[histIdx].audioFull === audioFullname) {
+        // Backfill legacy snapshot key so subsequent lyric-only undos do not reload audio
+        history[histIdx].audioKey = key;
+        saveSession();
     }
-    
-    // Revoke old URL if it exists
-    if(audio.src) URL.revokeObjectURL(audio.src);
+
+    updateFileUI();
 
     const reader = new FileReader();
     reader.onload = async (event) => {
+      if (seq !== audioLoadSeq) return;
       const arrayBuffer = event.target.result;
       // Clear cache and buffer immediately
       waveformCache.clear();
@@ -1349,6 +1693,9 @@ function handleAudioFile(f, isRestore = false) {
         // We parse the binary format directly and convert to WAV.
         try {
           const wavBlob = convertAiffToWav(arrayBuffer);
+          if (seq !== audioLoadSeq) return;
+          if (isPlaying) stopPlay();
+          revokeAudioObjectUrl();
           const url = URL.createObjectURL(wavBlob);
           audio.src = url;
           audio.load();
@@ -1356,17 +1703,22 @@ function handleAudioFile(f, isRestore = false) {
 
           // Decode the converted WAV for waveform display
           const wavBuffer = await wavBlob.arrayBuffer();
-          decodeAudioForWaveform(wavBuffer);
+          if (seq !== audioLoadSeq) return;
+          decodeAudioForWaveform(wavBuffer, seq);
         } catch (e) {
+          if (seq !== audioLoadSeq) return;
           console.error("AIFF convert failed:", e);
           showToast("Failed to convert AIFF file: " + e.message + " — please convert the audio to MP3 or WAV.", 'error', 5000);
-          stopPlay();
+          clearAudioSource({ resetDuration: true });
           audioFilename = "";
           audioFullname = "";
           updateFileUI();
+          renderTimeline();
         }
       } else {
         // Standard path for natively supported formats
+        if (isPlaying) stopPlay();
+        revokeAudioObjectUrl();
         const blob = new Blob([arrayBuffer], { type: f.type || 'audio/mpeg' });
         const url = URL.createObjectURL(blob);
         audio.src = url;
@@ -1374,10 +1726,13 @@ function handleAudioFile(f, isRestore = false) {
         updateFileUI();
 
         // Decode audio for waveform
-        decodeAudioForWaveform(arrayBuffer);
+        decodeAudioForWaveform(arrayBuffer, seq);
       }
     };
-    reader.onerror = () => console.error("Error reading audio file");
+    reader.onerror = () => {
+      if (seq !== audioLoadSeq) return;
+      console.error("Error reading audio file");
+    };
     reader.readAsArrayBuffer(f);
     
     if (!isRestore) pushHistory();
@@ -1420,11 +1775,11 @@ audio.onerror = () => {
   console.warn('Audio error details:', details);
 
   // Revert UI since audio failed
-  stopPlay();
+  clearAudioSource({ resetDuration: true });
   audioFilename = "";
   audioFullname = "";
   updateFileUI();
-  if(lines.length === 0) renderTimeline(); // restores empty-state placeholder
+  renderTimeline(); // clears stale waveforms or restores empty-state placeholder
 };
 $('btn-load-lyrics').onclick=()=>$('input-lyrics').click();
 function handleLyricsFile(f) {
@@ -1579,17 +1934,7 @@ $('import-segments-smart').onclick = () => {
         }
     }
 
-    lines = primaryCues;
-    autoFillWords(lines);
-    if (smartToolMode === 'merge') {
-        applySmartMergeFromCues(refCues, pendingFormat);
-    } else if (smartToolMode === 'replace') {
-        applySmartReplaceTextFromCues(refCues, pendingFormat);
-    } else if (smartToolMode === 'combined') {
-        applyCombinedSmartMergeFromCues(refCues, pendingFormat);
-    }
-    
-    // Also apply the filename since this was a "Smart Import" (which replaces/initializes the timeline)
+    // Apply filename and format BEFORE smart merge calls pushHistory()
     if (pendingFile) {
         lastLyricsFile = pendingFile;
         saveFileToDB('lastLyrics', pendingFile);
@@ -1600,8 +1945,23 @@ $('import-segments-smart').onclick = () => {
         }
         updateFileUI();
     }
+    if (pendingFormat) lastImportFormat = pendingFormat;
+
+    lines = primaryCues;
+    autoFillWords(lines);
+    if (!audio.src) {
+        duration = getFallbackDurationFromLines();
+    }
+    if (smartToolMode === 'merge') {
+        applySmartMergeFromCues(refCues, pendingFormat);
+    } else if (smartToolMode === 'replace') {
+        applySmartReplaceTextFromCues(refCues, pendingFormat);
+    } else if (smartToolMode === 'combined') {
+        applyCombinedSmartMergeFromCues(refCues, pendingFormat);
+    }
 
     $('import-segments-modal').style.display = 'none';
+    pendingFile = null;
 };
 
 $('input-lyrics').onchange=e=>{
@@ -2221,7 +2581,7 @@ function detectEmbeddedLyricsFormat(content) {
   if (t.startsWith('{') || t.startsWith('[')) {
     try {
       const p = JSON.parse(t);
-      if (Array.isArray(p) || (p && (Array.isArray(p.cues) || Array.isArray(p.events)))) return 'json';
+      if (Array.isArray(p) || (p && (Array.isArray(p.cues) || Array.isArray(p.events) || (typeof isTranscriptionJSON === 'function' && isTranscriptionJSON(p))))) return 'json';
     } catch (e) {}
   }
   if (/^\s*\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]/m.test(t) || /<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>/.test(t)) return 'lrc';
@@ -2337,10 +2697,14 @@ if ($('tool-load-embedded-lyrics')) {
     if (e) e.stopPropagation();
     if ($('tools-menu')) $('tools-menu').classList.remove('open');
 
-    let targetAudio = (audioFullname && lastAudioFile) ? lastAudioFile : null;
+    let targetAudio = getActiveAudioFile();
     if (!targetAudio && audioFullname) {
-      targetAudio = await getFileFromDB('lastAudio');
-      if (targetAudio) lastAudioFile = targetAudio;
+      const stored = audioKey ? await getFileFromDB(HISTORY_AUDIO_PREFIX + audioKey) : null;
+      const fallback = stored || await getFileFromDB('lastAudio');
+      if (fallback && (!audioKey || getAudioKeyForFile(fallback) === audioKey)) {
+        targetAudio = fallback;
+        lastAudioFile = fallback;
+      }
     }
 
     if (targetAudio) {
@@ -2394,6 +2758,7 @@ function performExport(f, isQuick = false) {
   // Only use autoEmpty if it's a manual export and the toggle is checked.
   // For Quick Export, we want it to match exactly what's in the editor.
   const autoEmpty = isQuick ? false : ($('toggle-auto-empty-lines') ? $('toggle-auto-empty-lines').checked : false);
+  const autoBlankWords = isQuick ? false : ($('toggle-auto-blank-words') ? $('toggle-auto-blank-words').checked : false);
   const ext={lrc:'lrc',lrc_multi:'lrc',lrc_enhanced:'lrc',lrc_enhanced_testing:'lrc',srt:'srt',vtt:'vtt',vtt_karaoke:'vtt',ass:'ass',ass_karaoke:'ass',ttml:'ttml',ttml_karaoke:'ttml',apple_ttml:'ttml',apple_ttml_karaoke:'ttml',applejson:'applejson.json',srv1:'srv1',srv2:'srv2',srv3:'srv3',srv3_karaoke:'srv3',json:'json',json3:'json',lyricsfile:'lyricsfile',lyricsfile_yaml:'lyricsfile.yaml',yaml:'yaml',txt:'txt',txt_parts:'txt',txt_plain:'txt',audacity:'txt',audacity_karaoke:'txt'}[targetFormat]||'txt';
   
   let finalBaseName = originalFilename;
@@ -2420,7 +2785,7 @@ function performExport(f, isQuick = false) {
     songPart: l.songPart || null,
     oppositeTurn: !!l.oppositeTurn,
     key: l.key || null
-  })), targetFormat, duration, { autoEmptyLines: autoEmpty, metadata: window.appMetadata }), name);
+  })), targetFormat, duration, { autoEmptyLines: autoEmpty, autoBlankWords, metadata: window.appMetadata }), name);
   showToast(`Exported ${name}`, 'success');
 }
 
@@ -2538,47 +2903,75 @@ $('tool-clear-session').onclick=()=>{
     }
 };
 
+function mergeLinesByIds(ids) {
+  const idSet = new Set(ids);
+  const selected = lines.filter(l => idSet.has(l.id));
+  if (selected.length < 2) return false;
+
+  const first = selected[0];
+  first.endMs = Math.max(...selected.map(l => l.endMs));
+  first.text = selected.map(l => (l.text || "").trim()).filter(t => t).join(' ');
+
+  const allocWordId = wordIdAllocator();
+  const allWords = [];
+  selected.forEach(l => {
+    if (l.words && l.words.length > 0) {
+      l.words.forEach(w => {
+        const newWord = { ...w };
+        if (allWords.length > 0 && !(newWord.isBackground || newWord.role === 'x-bg')) {
+          const prevWord = allWords[allWords.length - 1];
+          if (!(prevWord.isBackground || prevWord.role === 'x-bg') && prevWord.endMs < newWord.startMs) {
+            prevWord.endMs = newWord.startMs;
+          }
+        }
+        allWords.push(newWord);
+      });
+    } else {
+      const lIsBg = !!(l.isBackground || l.role === 'x-bg');
+      const trimmed = (l.text || '').trim();
+      const wordText = trimmed && trimmed !== '[Empty]'
+        ? (lIsBg ? stripOuterParentheses(trimmed) : trimmed)
+        : '';
+      if (allWords.length > 0 && !lIsBg) {
+        const prevWord = allWords[allWords.length - 1];
+        if (!(prevWord.isBackground || prevWord.role === 'x-bg') && prevWord.endMs < l.startMs) prevWord.endMs = l.startMs;
+      }
+      allWords.push({
+        id: allocWordId(),
+        text: wordText,
+        startMs: l.startMs,
+        endMs: l.endMs,
+        isBackground: lIsBg,
+        role: lIsBg ? 'x-bg' : null,
+        agent: l.agent || null
+      });
+    }
+  });
+  first.words = allWords;
+  const hasMainW = first.words.some(w => !w.isBackground && w.role !== 'x-bg');
+  const hasBgW = first.words.some(w => w.isBackground || w.role === 'x-bg');
+  const allPureBg = !hasMainW && hasBgW;
+  first.isBackground = allPureBg;
+  first.role = allPureBg ? 'x-bg' : null;
+  if (!(hasMainW && hasBgW)) {
+    autoFillWords([first]);
+  }
+  // If the merged result is purely blank, revert to empty line placeholder
+  normalizeLines([first]);
+  if (first.words && first.words.length > 0) {
+    first.text = formatLineDisplayText(first.words, isLinePureBackground(first));
+  }
+
+  lines = lines.filter(l => l.id === first.id || !idSet.has(l.id));
+  pushHistory();
+  renderTimeline();
+  return true;
+}
+
 function mergeSelectedLines() {
   const checks = Array.from(document.querySelectorAll('.line-checkbox:checked')).map(c => Number(c.dataset.id));
   if (checks.length > 1) {
-    const selected = lines.filter(l => checks.includes(l.id));
-    const first = selected[0], last = selected[selected.length - 1];
-    first.endMs = last.endMs;
-    first.text = selected.map(l => (l.text || "").trim()).filter(t => t).join(' ');
-
-    // Collect words from all selected lines
-    // Empty lines (no words, no text) become blank word blocks using line timestamps
-    const allWords = [];
-    selected.forEach(l => {
-      if (l.words && l.words.length > 0) {
-        l.words.forEach(w => {
-          const newWord = { ...w };
-          if (allWords.length > 0) {
-            const prevWord = allWords[allWords.length - 1];
-            if (prevWord.endMs < newWord.startMs) {
-              prevWord.endMs = newWord.startMs;
-            }
-          }
-          allWords.push(newWord);
-        });
-      } else {
-        // Preserve empty lines as blank words during merge
-        if (allWords.length > 0) {
-          const prevWord = allWords[allWords.length - 1];
-          if (prevWord.endMs < l.startMs) prevWord.endMs = l.startMs;
-        }
-        allWords.push({ id: Math.floor(Math.random() * 1000000), text: "", startMs: l.startMs, endMs: l.endMs });
-      }
-    });
-    first.words = allWords;
-    // Ensure the merged line's words cover the full duration without gaps
-    autoFillWords([first]);
-    // If the merged result is purely blank, revert to empty line placeholder
-    normalizeLines([first]);
-
-    lines = lines.filter(l => l.id === first.id || !checks.includes(l.id));
-    pushHistory();
-    renderTimeline();
+    mergeLinesByIds(checks);
   } else {
     showToast("Please select at least two lines to merge.", 'warning');
   }
@@ -3755,21 +4148,90 @@ $('tool-sync-line-words').onclick=()=>{lines.forEach(l=>{if(l.words&&l.words.len
 
 $('tool-format-text').onclick=()=>{$('tools-menu').classList.remove('open');$('format-text-modal').style.display='flex';};
 $('format-cancel').onclick=()=>$('format-text-modal').style.display='none';
-const applyFormat=(type)=>{const checks=document.querySelectorAll('.line-checkbox:checked');const sIds=Array.from(checks).map(c=>parseInt(c.dataset.id));const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;tgts.forEach(l=>{if(type==='upper')l.text=l.text.toUpperCase();else if(type==='lower')l.text=l.text.toLowerCase();else if(type==='title')l.text=l.text.split(' ').map(w=>w?w[0].toUpperCase()+w.slice(1).toLowerCase():'').join(' ');else if(type==='sentence')l.text=l.text?l.text[0].toUpperCase()+l.text.slice(1).toLowerCase():'';if(l.words&&l.words.length===l.text.split(' ').length){const ws=l.text.split(' ');l.words.forEach((w,i)=>w.text=ws[i]);}});pushHistory();renderTimeline();$('format-text-modal').style.display='none';};
+const applyFormat=(type)=>{
+  const fmtStr=(s)=>{
+    if(!s)return s;
+    if(type==='upper')return s.toUpperCase();
+    if(type==='lower')return s.toLowerCase();
+    if(type==='title')return s.split(' ').map(w=>{
+      if(!w)return '';
+      const m=w.match(/^(\(+)?(.*)$/);
+      const prefix=m[1]||'';
+      const rest=m[2]||'';
+      return prefix+(rest?rest[0].toUpperCase()+rest.slice(1).toLowerCase():'');
+    }).join(' ');
+    if(type==='sentence'){
+      const idx=s.search(/[^\s(]/);
+      if(idx===-1)return s;
+      return s.slice(0,idx)+s[idx].toUpperCase()+s.slice(idx+1).toLowerCase();
+    }
+    return s;
+  };
+  const checks=document.querySelectorAll('.line-checkbox:checked');
+  const sIds=Array.from(checks).map(c=>parseInt(c.dataset.id));
+  const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;
+  tgts.forEach(l=>{
+    if(l.words&&l.words.length>0){
+      let didFirstSentence=false;
+      l.words.forEach(w=>{
+        const wt=(w.text||'').trim();
+        if(!wt||wt==='\\')return;
+        if(type==='sentence'){
+          if(!didFirstSentence){w.text=fmtStr(w.text);didFirstSentence=true;}
+          else{w.text=w.text.toLowerCase();}
+        }else{
+          w.text=fmtStr(w.text);
+        }
+      });
+      l.text=formatLineDisplayText(l.words,isLinePureBackground(l));
+    }else{
+      l.text=fmtStr(l.text||'');
+    }
+  });
+  pushHistory();renderTimeline();$('format-text-modal').style.display='none';
+};
 $('format-title-case').onclick=()=>applyFormat('title');$('format-sentence-case').onclick=()=>applyFormat('sentence');$('format-uppercase').onclick=()=>applyFormat('upper');$('format-lowercase').onclick=()=>applyFormat('lower');
 
-$('tool-remove-punct').onclick=()=>{lines.forEach(l=>{l.text=l.text.replace(/[.,\/#!$%\^&\*;:{}=\-_`~()â™ª]/g,"");if(l.words)l.words.forEach(w=>w.text=w.text.replace(/[.,\/#!$%\^&\*;:{}=\-_`~()â™ª]/g,""));});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
+$('tool-remove-punct').onclick=()=>{
+  const punctRe=/[.,\/#!$%\^&\*;:{}=\-_`~()â™ª]/g;
+  lines.forEach(l=>{
+    if(l.words&&l.words.length>0){
+      l.words.forEach(w=>w.text=(w.text||'').replace(punctRe,""));
+      l.text=formatLineDisplayText(l.words,isLinePureBackground(l));
+    }else{
+      const isBg=!!(l.isBackground||l.role==='x-bg');
+      const cleaned=(l.text||'').replace(punctRe,"");
+      l.text=isBg&&cleaned.trim()?ensureParentheses(cleaned.trim()):cleaned;
+    }
+  });
+  pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
+};
 $('tool-clear-words').onclick=()=>{lines.forEach(l=>l.words=[]);pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
 $('tool-distribute-words').onclick=()=>{const checks=document.querySelectorAll('.line-checkbox:checked');const sIds=Array.from(checks).map(c=>parseInt(c.dataset.id));const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;tgts.forEach(l=>{if(l.words&&l.words.length){const p=(l.endMs-l.startMs)/l.words.length;l.words.forEach((w,i)=>{w.startMs=Math.round(l.startMs+p*i);w.endMs=Math.round(l.startMs+p*(i+1));});}});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
 $('tool-merge-words-in-lines').onclick=()=>{
   const checks=document.querySelectorAll('.line-checkbox:checked');
   const sIds=Array.from(checks).map(c=>Number(c.dataset.id));
   const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;
+  const allocWordId=wordIdAllocator();
   tgts.forEach(l=>{
     if(l.words && l.words.length > 0){
-      const startMs = l.words[0].startMs;
-      const endMs = l.words[l.words.length - 1].endMs;
-      l.words = [{ id: Math.floor(Math.random() * 1000000), text: l.text.trim(), startMs, endMs }];
+      const startMs = Math.min(...l.words.map(w => w.startMs));
+      const endMs = Math.max(...l.words.map(w => w.endMs));
+      const isBg = isLinePureBackground(l);
+      const formatted = formatLineDisplayText(l.words, isBg);
+      const mergedText = isBg ? stripOuterParentheses(formatted) : formatted;
+      l.isBackground = isBg;
+      l.role = isBg ? 'x-bg' : null;
+      l.words = [{
+        id: allocWordId(),
+        text: mergedText,
+        startMs,
+        endMs,
+        isBackground: isBg,
+        role: isBg ? 'x-bg' : null,
+        agent: l.agent || null
+      }];
+      l.text = formatLineDisplayText(l.words, isBg);
     }
   });
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
@@ -3779,12 +4241,28 @@ $('tool-join-words').onclick=()=>{
   const checks=document.querySelectorAll('.line-checkbox:checked');
   const sIds=Array.from(checks).map(c=>Number(c.dataset.id));
   const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;
+  const allocWordId=wordIdAllocator();
   tgts.forEach(l=>{
-    l.text = l.text.replace(/\s+/g, '');
     if(l.words && l.words.length > 0){
-        const startMs = l.words[0].startMs;
-        const endMs = l.words[l.words.length - 1].endMs;
-        l.words = [{ id: Math.floor(Math.random() * 1000000), text: l.text, startMs, endMs }];
+      const startMs = Math.min(...l.words.map(w => w.startMs));
+      const endMs = Math.max(...l.words.map(w => w.endMs));
+      const isBg = isLinePureBackground(l);
+      const rawJoined = l.words.map(w => (w.text || '').trim()).filter(t => t && t !== '\\').join('');
+      const joinedText = isBg ? rawJoined.replace(/^\(+/, '').replace(/\)+$/, '') : rawJoined;
+      l.isBackground = isBg;
+      l.role = isBg ? 'x-bg' : null;
+      l.words = [{
+        id: allocWordId(),
+        text: joinedText,
+        startMs,
+        endMs,
+        isBackground: isBg,
+        role: isBg ? 'x-bg' : null,
+        agent: l.agent || null
+      }];
+      l.text = formatLineDisplayText(l.words, isBg);
+    } else {
+      l.text = (l.text || '').replace(/\s+/g, '');
     }
   });
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
@@ -4016,14 +4494,68 @@ function convertEmptyLinesToGhostWords() {
   }
 }
 
-function convertGhostWordsToEmptyLines() {
-  if (lines.length === 0) return;
-  lines.sort((a, b) => a.startMs - b.startMs);
+function partitionGhostLineSegments(l, minDurationMs = 0) {
+  if (!l.words || l.words.length === 0) return null;
 
   function isWordBlankGhost(w) {
     const t = (w.text || "").trim();
     return !t || t === "\\" || t === "[Empty]";
   }
+
+  if (!l.words.some(isWordBlankGhost)) return null;
+
+  // Partition words into consecutive segments of 'real' and 'ghost' words
+  const rawSegments = [];
+  let curSegment = null;
+
+  l.words.forEach(w => {
+    const segType = isWordBlankGhost(w) ? 'ghost' : 'real';
+    if (!curSegment || curSegment.type !== segType) {
+      curSegment = { type: segType, words: [w] };
+      rawSegments.push(curSegment);
+    } else {
+      curSegment.words.push(w);
+    }
+  });
+
+  // Extract ghost segments meeting minDurationMs; merge adjacent kept segments back together
+  const segments = [];
+  let hasExtractable = false;
+  let ghostWordCount = 0;
+  let emptyLineCount = 0;
+
+  rawSegments.forEach(seg => {
+    const segDur = seg.words[seg.words.length - 1].endMs - seg.words[0].startMs;
+    const shouldExtract = seg.type === 'ghost' && (minDurationMs <= 0 || segDur >= minDurationMs);
+    const outType = shouldExtract ? 'extract' : 'keep';
+    if (shouldExtract) {
+      hasExtractable = true;
+      ghostWordCount += seg.words.length;
+      emptyLineCount++;
+    }
+
+    const prev = segments[segments.length - 1];
+    if (!prev || prev.type !== outType) {
+      segments.push({ type: outType, words: seg.words.slice() });
+    } else {
+      prev.words.push(...seg.words);
+    }
+  });
+
+  if (!hasExtractable) return null;
+  return { segments, ghostWordCount, emptyLineCount, isWordBlankGhost };
+}
+
+function formatGhostDurationLabel(minDurationMs) {
+  if (minDurationMs <= 0) return '';
+  return minDurationMs % 1000 === 0
+    ? ` (≥ ${minDurationMs / 1000}s)`
+    : ` (≥ ${minDurationMs} ms)`;
+}
+
+function convertGhostWordsToEmptyLines(minDurationMs = 0) {
+  if (lines.length === 0) return;
+  lines.sort((a, b) => a.startMs - b.startMs);
 
   const checks = document.querySelectorAll('.line-checkbox:checked');
   const sIds = Array.from(checks).map(c => Number(c.dataset.id));
@@ -4037,35 +4569,20 @@ function convertGhostWordsToEmptyLines() {
     const l = lines[i];
     const isSelected = !hasSelection || sIds.includes(l.id);
 
-    if (!l.words || l.words.length === 0 || !isSelected) {
+    if (!isSelected) {
       newLines.push(l);
       continue;
     }
 
-    const hasGhosts = l.words.some(isWordBlankGhost);
-    if (!hasGhosts) {
+    const parsed = partitionGhostLineSegments(l, minDurationMs);
+    if (!parsed) {
       newLines.push(l);
       continue;
     }
 
-    // Partition words into consecutive segments of 'real' and 'ghost' words
-    const segments = [];
-    let curSegment = null;
-
-    l.words.forEach(w => {
-      const isGhost = isWordBlankGhost(w);
-      const segType = isGhost ? 'ghost' : 'real';
-
-      if (!curSegment || curSegment.type !== segType) {
-        curSegment = { type: segType, words: [w] };
-        segments.push(curSegment);
-      } else {
-        curSegment.words.push(w);
-      }
-    });
-
+    const { segments, isWordBlankGhost } = parsed;
     segments.forEach(seg => {
-      if (seg.type === 'ghost') {
+      if (seg.type === 'extract') {
         const segStart = seg.words[0].startMs;
         const segEnd = seg.words[seg.words.length - 1].endMs;
         newLines.push({
@@ -4079,7 +4596,13 @@ function convertGhostWordsToEmptyLines() {
       } else {
         const segStart = seg.words[0].startMs;
         const segEnd = seg.words[seg.words.length - 1].endMs;
-        const segText = seg.words.map(w => w.text).filter(Boolean).join(' ').replace(/\s+/g, ' ').trim();
+        const segText = seg.words
+          .filter(w => !isWordBlankGhost(w))
+          .map(w => w.text)
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
         newLines.push({
           id: ++maxId,
           startMs: segStart,
@@ -4095,13 +4618,53 @@ function convertGhostWordsToEmptyLines() {
     });
   }
 
+  const durLabel = formatGhostDurationLabel(minDurationMs);
   if (convertedCount > 0) {
     lines = newLines;
     pushHistory();
     renderTimeline();
-    showToast(`Converted ${convertedCount} ghost word-block(s) to empty lines.`, 'success');
+    showToast(`Converted ${convertedCount} ghost word-block(s)${durLabel} to empty lines.`, 'success');
   } else {
-    showToast("No ghost word-blocks found to convert.", 'info');
+    showToast(`No ghost word-blocks${durLabel} found to convert.`, 'info');
+  }
+}
+
+function updateGhostCustomPreview() {
+  const preview = $('ghost-custom-preview');
+  const input = $('ghost-min-ms');
+  if (!preview || !input) return;
+
+  const raw = input.value.trim();
+  const ms = Number(raw);
+  if (raw === '' || !Number.isFinite(ms) || ms < 0) {
+    preview.textContent = 'Enter a valid duration (0 ms or greater).';
+    preview.style.color = '#ff7875';
+    return;
+  }
+
+  const minMs = Math.round(ms);
+  const checks = document.querySelectorAll('.line-checkbox:checked');
+  const sIds = new Set(Array.from(checks).map(c => Number(c.dataset.id)));
+  const hasSelection = sIds.size > 0;
+  const scope = hasSelection ? `in ${sIds.size} selected line(s)` : 'across all lines';
+
+  let ghostBlocks = 0;
+  let emptyLines = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (hasSelection && !sIds.has(l.id)) continue;
+    const parsed = partitionGhostLineSegments(l, minMs);
+    if (!parsed) continue;
+    ghostBlocks += parsed.ghostWordCount;
+    emptyLines += parsed.emptyLineCount;
+  }
+
+  preview.style.color = 'var(--text-muted)';
+  const secStr = `${(minMs / 1000).toFixed(minMs % 1000 === 0 ? 1 : 2)} s`;
+  if (ghostBlocks > 0) {
+    preview.textContent = `Threshold: ≥ ${minMs} ms (${secStr}) — will convert ${ghostBlocks} ghost word-block(s) into ${emptyLines} empty line(s) ${scope}.`;
+  } else {
+    preview.textContent = `Threshold: ≥ ${minMs} ms (${secStr}) — no matching ghost word-blocks ${scope}.`;
   }
 }
 
@@ -4118,6 +4681,68 @@ if ($('tool-ghost-words-to-empty-lines')) {
     $('tools-menu').classList.remove('open');
   };
 }
+
+if ($('tool-ghost-words-to-empty-lines-1s')) {
+  $('tool-ghost-words-to-empty-lines-1s').onclick = () => {
+    convertGhostWordsToEmptyLines(1000);
+    $('tools-menu').classList.remove('open');
+  };
+}
+
+if ($('tool-ghost-words-to-empty-lines-custom')) {
+  $('tool-ghost-words-to-empty-lines-custom').onclick = () => {
+    $('tools-menu').classList.remove('open');
+    if (!lines.length) {
+      showToast('No lines loaded.', 'info');
+      return;
+    }
+    const modal = $('ghost-custom-modal');
+    const input = $('ghost-min-ms');
+    modal.style.display = 'flex';
+    updateGhostCustomPreview();
+    input.focus();
+    input.select();
+  };
+}
+
+if ($('ghost-custom-cancel')) {
+  $('ghost-custom-cancel').onclick = () => {
+    $('ghost-custom-modal').style.display = 'none';
+  };
+}
+
+if ($('ghost-custom-apply')) {
+  $('ghost-custom-apply').onclick = () => {
+    const input = $('ghost-min-ms');
+    const raw = input.value.trim();
+    const ms = Number(raw);
+    if (raw === '' || !Number.isFinite(ms) || ms < 0) {
+      showToast('Please enter a valid duration (0 ms or greater).', 'warning');
+      input.focus();
+      input.select();
+      return;
+    }
+    $('ghost-custom-modal').style.display = 'none';
+    convertGhostWordsToEmptyLines(Math.round(ms));
+  };
+}
+
+if ($('ghost-min-ms')) {
+  $('ghost-min-ms').addEventListener('input', updateGhostCustomPreview);
+  $('ghost-min-ms').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') $('ghost-custom-apply').click();
+  });
+}
+
+document.querySelectorAll('.ghost-preset-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const input = $('ghost-min-ms');
+    if (!input) return;
+    input.value = btn.dataset.ms;
+    updateGhostCustomPreview();
+    input.focus();
+  });
+});
 
 function removeBackgroundVocals() {
   if (!lines.length) {
@@ -4486,36 +5111,52 @@ function mergeEmptyWordsInLine(l) {
       return true; // Keep valid blank durations for merging
   });
 
-  if(l.words.length < 2) return;
-
-  // 2. Pass 1: Merge blanks into previous word
-  const pass1 = [];
-  l.words.forEach(w => {
-    const t = (w.text || "").trim();
-    const isBlank = !t || t === "\\";
-    if(!isBlank) {
-      pass1.push({...w});
-    } else {
-      if(pass1.length > 0) {
-        pass1[pass1.length - 1].endMs = w.endMs;
-      } else {
-        pass1.push({...w, text: ""});
-      }
-    }
-  });
-
-  // 3. Pass 2: Merge leading blanks into the first real word
-  let finalWs = pass1;
-  const firstRealIdx = pass1.findIndex(w => (w.text || "").trim());
-  if (firstRealIdx !== -1 && firstRealIdx > 0) {
-      const startMs = pass1[0].startMs;
-      finalWs = pass1.slice(firstRealIdx);
-      finalWs[0].startMs = startMs;
+  if(l.words.length < 2) {
+    l.text = formatLineDisplayText(l.words, isLinePureBackground(l));
+    return;
   }
-  
-  l.words = finalWs;
-  // Sync the line text to the remaining words
-  l.text = l.words.map(w => w.text).join(' ').replace(/\s+/g, ' ').trim();
+
+  function mergeChannelBlanks(ws) {
+    if (ws.length < 2) return ws;
+    const pass1 = [];
+    ws.forEach(w => {
+      const t = (w.text || "").trim();
+      const isBlank = !t || t === "\\";
+      if (!isBlank) {
+        pass1.push({ ...w });
+      } else if (pass1.length > 0) {
+        pass1[pass1.length - 1].endMs = Math.max(pass1[pass1.length - 1].endMs, w.endMs);
+      } else {
+        pass1.push({ ...w, text: "" });
+      }
+    });
+    const firstRealIdx = pass1.findIndex(w => (w.text || "").trim());
+    if (firstRealIdx > 0) {
+      const startMs = pass1[0].startMs;
+      const sliced = pass1.slice(firstRealIdx);
+      sliced[0].startMs = Math.min(sliced[0].startMs, startMs);
+      return sliced;
+    }
+    return pass1;
+  }
+
+  const mainWs = l.words.filter(w => !w.isBackground && w.role !== 'x-bg');
+  const bgWs = l.words.filter(w => w.isBackground || w.role === 'x-bg');
+  if (mainWs.length > 0 && bgWs.length > 0) {
+    const startBg = bgWs.filter(w => w.bgPos === 'start');
+    const endBg = bgWs.filter(w => w.bgPos === 'end');
+    const otherBg = bgWs.filter(w => w.bgPos !== 'start' && w.bgPos !== 'end');
+    l.words = [
+      ...mergeChannelBlanks(startBg),
+      ...mergeChannelBlanks(mainWs),
+      ...mergeChannelBlanks(endBg),
+      ...mergeChannelBlanks(otherBg)
+    ];
+  } else {
+    l.words = mergeChannelBlanks(l.words);
+  }
+  // Sync the line text to the remaining words while preserving BG parentheses
+  l.text = formatLineDisplayText(l.words, isLinePureBackground(l));
 }
 
 $('tool-remove-empty').onclick=()=>{
@@ -4651,6 +5292,26 @@ function updateSelectionCount() {
     }
 }
 
+function toggleCheckActiveLine() {
+    if (!lines.length) return;
+    const primary = activeLineId != null ? $(`tc-${activeLineId}`) : null;
+    let track = (primary && primary.classList.contains('active'))
+        ? primary
+        : document.querySelector('.timeline-track.active');
+    if (!track) {
+        const picked = pickLineAt(currentTime);
+        if (picked) track = $(`tc-${picked.id}`);
+    }
+    if (!track) {
+        showToast('No active line to check/uncheck', 'info', 1800);
+        return;
+    }
+    const cb = track.querySelector('.line-checkbox');
+    if (!cb) return;
+    cb.checked = !cb.checked;
+    updateSelectionCount();
+}
+
 // Find & Replace Modal
 $('fr-cancel').onclick=()=>$('find-replace-modal').style.display='none';
 $('fr-apply').onclick=()=>{
@@ -4659,7 +5320,14 @@ $('fr-apply').onclick=()=>{
   const checks = document.querySelectorAll('.line-checkbox:checked');
   const selectedIds = Array.from(checks).map(c => Number(c.dataset.id));
   const targetLines = selectedIds.length ? lines.filter(l => selectedIds.includes(l.id)) : lines;
-  targetLines.forEach(l=>{l.text=l.text.split(f).join(r);if(l.words)l.words.forEach(w=>w.text=w.text.split(f).join(r));});
+  targetLines.forEach(l=>{
+    if(l.words && l.words.length > 0){
+      l.words.forEach(w=>{w.text=(w.text||'').split(f).join(r);});
+      l.text=formatLineDisplayText(l.words,isLinePureBackground(l));
+    }else{
+      l.text=(l.text||'').split(f).join(r);
+    }
+  });
   pushHistory();renderTimeline();$('find-replace-modal').style.display='none';
 };
 
@@ -5167,6 +5835,46 @@ function partitionBgWords(bgWords, mainWords) {
   return { startBg, endBg };
 }
 
+function isLinePureBackground(line) {
+  if (!line) return false;
+  if (!line.words || line.words.length === 0) {
+    return !!(line.isBackground || line.role === 'x-bg');
+  }
+  const isLineBg = !!(line.isBackground || line.role === 'x-bg');
+  const validWords = line.words.filter(w => w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\");
+  const hasMainWords = validWords.some(w => !w.isBackground && w.role !== 'x-bg');
+  const hasExplicitBgPos = validWords.some(w => (w.isBackground || w.role === 'x-bg') && (w.bgPos === 'start' || w.bgPos === 'end'));
+  return !hasMainWords && !hasExplicitBgPos && (isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg')));
+}
+
+function setLineBackgroundState(line, isBg) {
+  if (!line) return;
+  const flag = !!isBg;
+  line.isBackground = flag;
+  line.role = flag ? 'x-bg' : null;
+  if (line.words && line.words.length > 0) {
+    line.words.forEach(w => {
+      w.isBackground = flag;
+      w.role = flag ? 'x-bg' : null;
+      delete w.bgPos;
+      if (flag) {
+        const wt = (w.text || '').trim();
+        if (wt && wt !== '\\' && wt !== '[Empty]') {
+          const stripped = wt.replace(/^\(+/, '').replace(/\)+$/, '').trim();
+          if (stripped) w.text = stripped;
+        }
+      }
+    });
+    line.words.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    line.text = formatLineDisplayText(line.words, flag);
+  } else {
+    const trimmed = (line.text || '').trim();
+    if (trimmed && trimmed !== '[Empty]') {
+      line.text = flag ? ensureParentheses(stripOuterParentheses(trimmed)) : stripOuterParentheses(trimmed);
+    }
+  }
+}
+
 function separateLineWordsForEdit(line) {
   if (!line.words || line.words.length === 0) {
     const txt = (line.text || "").trim();
@@ -5176,12 +5884,10 @@ function separateLineWordsForEdit(line) {
     return { startBg: '', main: txt, endBg: '', isPureBg: false, startBgRange: null, endBgRange: null };
   }
 
-  const isLineBg = !!(line.isBackground || line.role === 'x-bg');
   const validWords = line.words.filter(w => (w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\"));
-  const hasMainWords = validWords.some(w => !w.isBackground && w.role !== 'x-bg');
   const hasExplicitBgPos = validWords.some(w => (w.isBackground || w.role === 'x-bg') && (w.bgPos === 'start' || w.bgPos === 'end'));
 
-  const allBg = !hasMainWords && !hasExplicitBgPos && (isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg')));
+  const allBg = isLinePureBackground(line);
 
   function formatMainWordList(arr) {
     return arr.map(w => {
@@ -5211,7 +5917,7 @@ function separateLineWordsForEdit(line) {
   }
 
   const mainWords = line.words.filter(w => !w.isBackground && w.role !== 'x-bg');
-  const bgWords = line.words.filter(w => (w.isBackground || w.role === 'x-bg') && (w.text || "").trim() !== "\\");
+  const bgWords = line.words.filter(w => w.isBackground || w.role === 'x-bg');
 
   if (bgWords.length === 0) {
     return { startBg: '', main: formatMainWordList(mainWords), endBg: '', isPureBg: false, startBgRange: null, endBgRange: null };
@@ -5639,6 +6345,7 @@ function openEditTextModal(line) {
   refreshEditTiming();
 
   $('edit-keep-structure').checked = false;
+  if ($('edit-distribute-letters')) $('edit-distribute-letters').checked = false;
   lastActiveEditInput = $('edit-text-input');
 
   updateEditHighlighters();
@@ -5729,12 +6436,15 @@ $('et-apply').onclick = () => {
   }
 
   const allocWordId = wordIdAllocator();
-  const wasLineBg = !!(editingLine.isBackground || editingLine.role === 'x-bg');
+  const wasLineBg = isLinePureBackground(editingLine);
   const hasDedicatedBgSection = (showStart && startVal.length > 0) || (showEnd && endVal.length > 0) || showStart || showEnd;
   const mainIsPureBg = wasLineBg && !hasDedicatedBgSection && isEntirelyParenthesized(mainVal);
+  const effectiveMainVal = (wasLineBg && hasDedicatedBgSection && isEntirelyParenthesized(mainVal))
+    ? stripOuterParentheses(mainVal)
+    : mainVal;
 
   const startTokens = parseBgBoxTokens(startVal);
-  const mainTokens = mainIsPureBg ? parseBgBoxTokens(mainVal) : parseMainBoxTokens(mainVal);
+  const mainTokens = mainIsPureBg ? parseBgBoxTokens(mainVal) : parseMainBoxTokens(effectiveMainVal);
   const endTokens = parseBgBoxTokens(endVal);
 
   const newTokens = [];
@@ -5753,14 +6463,9 @@ $('et-apply').onclick = () => {
     return;
   }
 
-  const hasBgWords = editingLine.words && editingLine.words.some(w => w.isBackground || w.role === 'x-bg');
-  const isLineOrBg = wasLineBg || hasBgWords || hasDedicatedBgSection;
-
   let oldWords = [];
   if (editingLine.words && editingLine.words.length > 0) {
-    oldWords = isLineOrBg
-      ? editingLine.words.filter(w => w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\")
-      : editingLine.words;
+    oldWords = editingLine.words;
   } else {
     const fallbackSrc = wasLineBg ? stripOuterParentheses(editingLine.text || '') : (editingLine.text || '').trim();
     const fallbackToks = fallbackSrc.split(/\s+/).filter(Boolean);
@@ -5799,9 +6504,10 @@ $('et-apply').onclick = () => {
   const bgEndRangeChanged = !!(tv.bgEnd && (tv.bgEnd.startChanged || tv.bgEnd.endChanged));
 
   const keepStructure = $('edit-keep-structure').checked;
+  const distributeByLetters = !!($('edit-distribute-letters') && $('edit-distribute-letters').checked);
 
   // 1-to-1 bypass only when every channel's word count matches and BG timing ranges were not changed
-  if (keepStructure && !bgStartRangeChanged && !bgEndRangeChanged &&
+  if (keepStructure && !distributeByLetters && !bgStartRangeChanged && !bgEndRangeChanged &&
       newTokens.length === oldWords.length &&
       startTokens.length === oldStartBgWords.length &&
       mainTokens.length === (mainIsPureBg ? oldWords.length : oldMainWords.length) &&
@@ -6229,10 +6935,22 @@ $('et-apply').onclick = () => {
   editingLine.role = mainIsPureBg ? 'x-bg' : null;
   editingLine.words = resultWords;
   editingLine.text = formatLineDisplayText(resultWords, mainIsPureBg);
+  if (distributeByLetters) {
+    distributeLineByLetters(editingLine);
+  }
   pushHistory(); renderTimeline();
   $('edit-text-modal').style.display = 'none';
   editingLine = null;
 };
+
+if ($('edit-distribute-letters') && $('edit-keep-structure')) {
+  $('edit-distribute-letters').addEventListener('change', () => {
+    if ($('edit-distribute-letters').checked) $('edit-keep-structure').checked = false;
+  });
+  $('edit-keep-structure').addEventListener('change', () => {
+    if ($('edit-keep-structure').checked) $('edit-distribute-letters').checked = false;
+  });
+}
 
 // Undo/Redo Buttons
 $('btn-undo').onclick=undo;
@@ -6240,21 +6958,32 @@ $('btn-redo').onclick=redo;
 
 // View Mode Toggle
 function setViewMode(mode) {
-    const container = document.querySelector('.editor-container');
-    if (mode === 'compact') {
-        container.classList.add('compact-mode');
-        $('view-compact').classList.add('active');
-        $('view-one-line').classList.remove('active');
-    } else {
-        container.classList.remove('compact-mode');
-        $('view-one-line').classList.add('active');
-        $('view-compact').classList.remove('active');
+    const editorContainer = document.querySelector('.editor-container');
+    const btn = $('btn-toggle-view');
+    const isCompact = mode === 'compact';
+    if (editorContainer) editorContainer.classList.toggle('compact-mode', isCompact);
+    if (btn) {
+        btn.classList.toggle('active', isCompact);
+        btn.setAttribute('aria-pressed', String(isCompact));
+        btn.setAttribute('aria-label', isCompact ? 'Compact View (switch to Default View)' : 'Default View (switch to Compact View)');
+        btn.title = isCompact
+            ? 'Compact View — click or press D for Default View'
+            : 'Default View — click or press D for Compact View';
+        const icon = btn.querySelector('i');
+        if (icon) icon.className = isCompact ? 'fas fa-align-justify' : 'fas fa-list';
     }
-    savePrefs({ viewMode: mode });
+    savePrefs({ viewMode: isCompact ? 'compact' : 'default' });
 }
 
-$('view-one-line').onclick = () => setViewMode('default');
-$('view-compact').onclick = () => setViewMode('compact');
+function toggleViewMode() {
+    const editorContainer = document.querySelector('.editor-container');
+    const isCompact = editorContainer && editorContainer.classList.contains('compact-mode');
+    setViewMode(isCompact ? 'default' : 'compact');
+}
+
+if ($('btn-toggle-view')) {
+    $('btn-toggle-view').onclick = toggleViewMode;
+}
 
 // Highlight Toggle
 $('btn-toggle-waveform').onclick = () => {
@@ -6293,36 +7022,90 @@ $('btn-toggle-highlight').onclick = () => {
 };
 
 // Prev/Next Line & Timeline Width Expander
-function scrollTrackIntoViewVertical(tr, block = 'nearest') {
-    if (!tr || !container) return;
+function getVerticalScrollTarget(tr, block = 'nearest') {
+    if (!tr || !container) return null;
     const cRect = container.getBoundingClientRect();
     const tRect = tr.getBoundingClientRect();
-    if (!cRect.height) return;
+    if (!cRect.height) return null;
     const relTop = tRect.top - cRect.top + container.scrollTop;
+    const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
     if (block === 'center') {
-        const targetTop = Math.max(0, relTop - (cRect.height - tRect.height) / 2);
-        container.scrollTo({ top: targetTop, behavior: 'smooth' });
+        return Math.max(0, Math.min(maxScrollTop, relTop - (cRect.height - tRect.height) / 2));
+    }
+    const viewTop = container.scrollTop;
+    const viewBottom = viewTop + cRect.height;
+    const itemTop = relTop;
+    const itemBottom = relTop + tRect.height;
+    if (itemTop < viewTop) return Math.max(0, itemTop - 8);
+    if (itemBottom > viewBottom) return Math.max(0, Math.min(maxScrollTop, itemBottom - cRect.height + 8));
+    return null;
+}
+
+function getPlayheadRelLeft(refs, line) {
+    if (!container || !refs || !refs.tc || !line || !(line.endMs > line.startMs)) return null;
+    const cRect = container.getBoundingClientRect();
+    const tcRect = refs.tc.getBoundingClientRect();
+    if (!cRect.width || !tcRect.width) return null;
+    const ratio = Math.max(0, Math.min(1, (currentTime - line.startMs) / (line.endMs - line.startMs)));
+    return (tcRect.left - cRect.left + container.scrollLeft) + ratio * tcRect.width;
+}
+
+function getHorizontalScrollTarget(wordEl, refs = null, line = null) {
+    if (!container || timelineWidthScale <= 1) return null;
+    const cRect = container.getBoundingClientRect();
+    const viewW = container.clientWidth || cRect.width;
+    if (!viewW || !cRect.width) return null;
+    const maxScrollLeft = Math.max(0, container.scrollWidth - viewW);
+    if (maxScrollLeft <= 0) return 0;
+
+    let focusCenter = null;
+    const usePlayhead = (
+        (!wordEl && refs && refs.tc && line && line.endMs > line.startMs) ||
+        (wordEl && wordEl.getBoundingClientRect().width > viewW * 0.5 && refs && refs.tc && line && line.endMs > line.startMs)
+    );
+
+    if (usePlayhead) {
+        focusCenter = getPlayheadRelLeft(refs, line);
+    }
+    if (focusCenter === null && wordEl) {
+        const wRect = wordEl.getBoundingClientRect();
+        focusCenter = (wRect.left - cRect.left + container.scrollLeft) + wRect.width / 2;
+    }
+    if (focusCenter === null) return null;
+    return Math.max(0, Math.min(maxScrollLeft, Math.round(focusCenter - viewW / 2)));
+}
+
+function scrollTimelineTo({ top = null, left = null, behavior = 'smooth' } = {}) {
+    if (!container) return;
+    const opts = {};
+    if (top !== null && !Number.isNaN(top)) opts.top = top;
+    if (left !== null && !Number.isNaN(left)) opts.left = left;
+    if (opts.top === undefined && opts.left === undefined) return;
+    const effectiveBehavior = (
+        behavior === 'smooth' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) ? 'auto' : behavior;
+    if (effectiveBehavior === 'auto') {
+        const prevBehavior = container.style.scrollBehavior;
+        container.style.scrollBehavior = 'auto';
+        if (opts.top !== undefined) container.scrollTop = opts.top;
+        if (opts.left !== undefined) container.scrollLeft = opts.left;
+        container.style.scrollBehavior = prevBehavior;
     } else {
-        const viewTop = container.scrollTop;
-        const viewBottom = viewTop + cRect.height;
-        const itemTop = relTop;
-        const itemBottom = relTop + tRect.height;
-        if (itemTop < viewTop) {
-            container.scrollTo({ top: Math.max(0, itemTop - 8), behavior: 'smooth' });
-        } else if (itemBottom > viewBottom) {
-            container.scrollTo({ top: Math.max(0, itemBottom - cRect.height + 8), behavior: 'smooth' });
-        }
+        opts.behavior = effectiveBehavior;
+        container.scrollTo(opts);
     }
 }
 
+function scrollTrackIntoViewVertical(tr, block = 'nearest') {
+    const targetTop = getVerticalScrollTarget(tr, block);
+    if (targetTop !== null) scrollTimelineTo({ top: targetTop, behavior: 'smooth' });
+}
+
 function scrollWordIntoHorizontalView(wordEl) {
-    if (!wordEl || !container || timelineWidthScale <= 1) return;
-    const cRect = container.getBoundingClientRect();
-    const wRect = wordEl.getBoundingClientRect();
-    if (!cRect.width) return;
-    const relLeft = wRect.left - cRect.left + container.scrollLeft;
-    const targetLeft = Math.max(0, relLeft - (cRect.width - wRect.width) / 2);
-    container.scrollTo({ left: targetLeft, behavior: 'smooth' });
+    const targetLeft = getHorizontalScrollTarget(wordEl);
+    if (targetLeft !== null) scrollTimelineTo({ left: targetLeft, behavior: 'smooth' });
 }
 
 const TIMELINE_WIDTH_STEPS = [1, 1.5, 2, 3, 4];
@@ -6337,7 +7120,7 @@ function syncTimelineWidthButtons() {
     const nextStep = TIMELINE_WIDTH_STEPS[(idx >= 0 ? idx + 1 : 1) % TIMELINE_WIDTH_STEPS.length];
     btn.classList.toggle('active', isExpanded);
     btn.setAttribute('aria-pressed', String(isExpanded));
-    btn.title = `Expand timeline width: ${timelineWidthScale}x (Click for ${nextStep}x)`;
+    btn.title = `Expand timeline width: ${timelineWidthScale}x (Click or press A for ${nextStep}x)`;
 }
 
 function syncTimelineHBar() {
@@ -6414,11 +7197,26 @@ function setTimelineWidthScale(nextScale) {
     timelineWidthScale = scale;
     savePrefs({ timelineWidthScale: scale });
     updateTimelineExpandedLayout(true);
+    resetAutoHScroll(true);
 
     const prevBehavior = container.style.scrollBehavior;
     container.style.scrollBehavior = 'auto';
     if (scale <= 1) {
         container.scrollLeft = 0;
+    } else if (isPlaying) {
+        const primaryLine = pickLineAt(currentTime);
+        const refs = primaryLine ? trackEls[primaryLine.id] : null;
+        const activeWord = primaryLine ? pickWordAt(primaryLine, currentTime) : null;
+        const activeWordEl = (activeWord && refs && refs.wordEls[activeWord.id]) ? refs.wordEls[activeWord.id] : null;
+        const targetLeft = primaryLine ? getHorizontalScrollTarget(activeWordEl, refs, primaryLine) : null;
+        if (targetLeft !== null) {
+            container.scrollLeft = targetLeft;
+            lastAutoHScrollTarget = targetLeft;
+            lastAutoHScrollKey = activeWord ? `${primaryLine.id}:${activeWord.id}` : null;
+        } else if (wasExpanded && centerRatio > 0) {
+            const newScrollW = container.scrollWidth || 0;
+            container.scrollLeft = Math.max(0, Math.round(centerRatio * newScrollW - viewW / 2));
+        }
     } else if (wasExpanded && centerRatio > 0) {
         const newScrollW = container.scrollWidth || 0;
         container.scrollLeft = Math.max(0, Math.round(centerRatio * newScrollW - viewW / 2));
@@ -6439,6 +7237,28 @@ function setTimelineWidthScale(nextScale) {
 
     if (container) {
         container.addEventListener('scroll', syncTimelineHBar, { passive: true });
+        container.addEventListener('wheel', e => {
+            if (timelineWidthScale <= 1) return;
+            if (Math.abs(e.deltaX) > 2 || (e.shiftKey && Math.abs(e.deltaY) > 0)) {
+                manualHScrollUntil = performance.now() + 2000;
+            }
+        }, { passive: true });
+        let touchStartX = null;
+        let touchStartY = null;
+        container.addEventListener('touchstart', e => {
+            if (timelineWidthScale <= 1 || e.touches.length !== 1) return;
+            touchStartX = e.touches[0].clientX;
+            touchStartY = e.touches[0].clientY;
+        }, { passive: true });
+        container.addEventListener('touchmove', e => {
+            if (timelineWidthScale <= 1 || touchStartX === null || e.touches.length !== 1) return;
+            if (window.__dragListeners > 0) return;
+            const dx = Math.abs(e.touches[0].clientX - touchStartX);
+            const dy = Math.abs(e.touches[0].clientY - touchStartY);
+            if (dx > 8 && dx > dy) {
+                manualHScrollUntil = performance.now() + 2000;
+            }
+        }, { passive: true });
     }
 
     const hbar = $('timeline-hbar');
@@ -6451,6 +7271,7 @@ function setTimelineWidthScale(nextScale) {
 
         const onPointerMove = e => {
             if (!dragging) return;
+            manualHScrollUntil = performance.now() + 2000;
             const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
             const maxThumbLeft = Math.max(1, track.clientWidth - thumb.offsetWidth);
             const dx = e.clientX - startX;
@@ -6461,6 +7282,8 @@ function setTimelineWidthScale(nextScale) {
         const endDrag = () => {
             if (!dragging) return;
             dragging = false;
+            isTimelineHBarDragging = false;
+            manualHScrollUntil = performance.now() + 2000;
             hbar.classList.remove('dragging');
             container.style.scrollBehavior = '';
             document.removeEventListener('pointermove', onPointerMove);
@@ -6474,6 +7297,7 @@ function setTimelineWidthScale(nextScale) {
             const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
             if (maxScroll <= 0) return;
 
+            manualHScrollUntil = performance.now() + 2000;
             container.style.scrollBehavior = 'auto';
             if (e.target !== thumb) {
                 const rect = track.getBoundingClientRect();
@@ -6485,6 +7309,7 @@ function setTimelineWidthScale(nextScale) {
             }
 
             dragging = true;
+            isTimelineHBarDragging = true;
             startX = e.clientX;
             startScrollLeft = container.scrollLeft;
             hbar.classList.add('dragging');
@@ -6499,6 +7324,7 @@ function setTimelineWidthScale(nextScale) {
             const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
             if (delta !== 0) {
                 e.preventDefault();
+                manualHScrollUntil = performance.now() + 2000;
                 const prev = container.style.scrollBehavior;
                 container.style.scrollBehavior = 'auto';
                 container.scrollLeft += delta;
@@ -6547,12 +7373,27 @@ function setTimelineWidthScale(nextScale) {
     syncTimelineWidthButtons();
 })();
 
-function centerActiveLine() {
+function centerActiveLine(targetWordEl = null) {
     const primary = activeLineId != null ? $(`tc-${activeLineId}`) : null;
     const active = (primary && primary.classList.contains('active')) ? primary : document.querySelector('.timeline-track.active');
-    if (active) {
-        scrollTrackIntoViewVertical(active, 'center');
+    if (!active) return;
+
+    resetAutoHScroll(true);
+    const targetTop = getVerticalScrollTarget(active, 'center');
+    let targetLeft = null;
+    if (timelineWidthScale > 1) {
+        const lineId = Number(active.id.replace('tc-', ''));
+        const line = lines.find(l => l.id === lineId) || null;
+        const refs = line ? trackEls[line.id] : null;
+        const wordObj = (!targetWordEl && line) ? pickWordAt(line, currentTime) : null;
+        const wordEl = targetWordEl || ((wordObj && refs && refs.wordEls[wordObj.id]) ? refs.wordEls[wordObj.id] : null);
+        targetLeft = getHorizontalScrollTarget(wordEl, refs, line);
+        if (targetLeft !== null) {
+            lastAutoHScrollTarget = targetLeft;
+            lastAutoHScrollKey = (line && wordObj) ? `${line.id}:${wordObj.id}` : null;
+        }
     }
+    scrollTimelineTo({ top: targetTop, left: targetLeft, behavior: 'smooth' });
 }
 
 $('btn-prev-line').onclick=()=> jumpLines(-1);
@@ -6581,7 +7422,7 @@ function jumpLines(delta) {
     
     // For single line jumps from a state where no line is "active" yet (currentTime < first line)
     // and we press "Next", it should go to index 0.
-    if (activeIdx === -1 && delta > 0) targetIdx = delta - 1;
+    if (activeIdx === -1 && delta > 0) targetIdx = Math.min(lines.length - 1, delta - 1);
 
     seekMs(lines[targetIdx].startMs, lines[targetIdx].id);
     setTimeout(centerActiveLine, 50);
@@ -6600,13 +7441,21 @@ window.addEventListener('keydown', e => {
     return;
   }
 
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
 
   // Handle Alt key combinations (e.g. Alt+N / Alt+P for flagged low-confidence words)
   if (e.altKey && !isMod) {
     const key = (e.key || '').toLowerCase();
     if (key === 'n' || e.code === 'KeyN') { e.preventDefault(); jumpFlaggedWord(1); return; }
     if (key === 'p' || e.code === 'KeyP') { e.preventDefault(); jumpFlaggedWord(-1); return; }
+  }
+
+  // Multi-select loader: "~" or "`" (Backquote key left of "1", with/without Shift, or AltGr+~ on intl layouts)
+  if (!e.repeat && (e.key === '~' || (!isMod && !e.altKey && (e.key === '`' || e.code === 'Backquote')))) {
+    e.preventDefault();
+    const multiInput = $('input-multi-load');
+    if (multiInput) multiInput.click();
+    return;
   }
 
   // 1. Handle specific Mod-key combinations first
@@ -6645,6 +7494,11 @@ window.addEventListener('keydown', e => {
     if (e.key === 'h' || e.key === 'H') { e.preventDefault(); $('tool-find-replace').click(); }
     if (e.key === 't' || e.key === 'T') { e.preventDefault(); $('tool-shift-time').click(); }
     if (e.key === 'f' || e.key === 'F') { e.preventDefault(); $('btn-hotfix').click(); }
+    if ((e.key === 'b' || e.key === 'B') && !e.altKey && !e.repeat) {
+        e.preventDefault();
+        const qtBtn = $('btn-quick-transcribe');
+        if (qtBtn) qtBtn.click();
+    }
     if (e.key === 'g' || e.key === 'G') { 
         e.preventDefault(); 
         $('jump-line-input').value = '';
@@ -6666,8 +7520,9 @@ window.addEventListener('keydown', e => {
         $('jump-word-modal').style.display = 'flex';
         $('jump-word-input').focus();
     }
-    if (e.key === 'd' || e.key === 'D') { e.preventDefault(); setViewMode('default'); }
-    if (e.key === 'c' || e.key === 'C') { e.preventDefault(); setViewMode('compact'); }
+    if (e.key === 'd' || e.key === 'D') { e.preventDefault(); toggleViewMode(); }
+    if (e.key === 'c' || e.key === 'C') { e.preventDefault(); if (!e.repeat) toggleCheckActiveLine(); }
+    if (e.key === 'a' || e.key === 'A') { e.preventDefault(); const ewBtn = $('btn-expand-width'); if (ewBtn) ewBtn.click(); }
     if (e.key === 'k' || e.key === 'K') { e.preventDefault(); $('btn-shortcuts').click(); }
     if (e.key === 'v' || e.key === 'V') { e.preventDefault(); const lpBtn = $('btn-lyrics-preview'); if (lpBtn) lpBtn.click(); }
     if (e.key === 'n' || e.key === 'N') { e.preventDefault(); insertBlankLine(lines.length); }
@@ -6791,17 +7646,15 @@ $('shortcuts-close-top').onclick = () => $('shortcuts-modal').style.display = 'n
 $('btn-remove-audio').onclick = (e) => {
     e.stopPropagation();
     if (confirm("Remove current audio source?")) {
-        stopPlay();
-        audio.removeAttribute('src');
-        audio.load();
+        clearAudioSource({ resetDuration: true });
         audioFilename = "";
         audioFullname = "";
         // Keep lastAudioFile in memory and DB so the reload button works
         originalFilename = lyricsFilename || "lyrics";
         $('input-audio').value = "";
         updateFileUI();
-        if(!lines.length) duration = 0;
         pushHistory();
+        renderTimeline();
         updateDisplay();
     }
 };
@@ -6823,10 +7676,12 @@ $('btn-remove-lyrics').onclick = (e) => {
         lyricsFullname = "";
         // Keep lastLyricsFile in memory and DB so the reload button works
         originalFilename = audioFilename || "lyrics";
+        if (!audio.src) duration = 0;
         $('input-lyrics').value = "";
         updateFileUI();
         pushHistory();
         renderTimeline();
+        updateDisplay();
     }
 };
 
@@ -6924,9 +7779,8 @@ $('jw-apply').onclick = () => {
                 if (word) {
                     seekMs(word.startMs, line.id, word);
                     setTimeout(() => {
-                        centerActiveLine();
                         const we = $(`w-${word.id}`);
-                        if (we) scrollWordIntoHorizontalView(we);
+                        centerActiveLine(we);
                     }, 50);
                     $('jump-word-modal').style.display = 'none';
                     $('jump-word-input').value = '';
@@ -6974,11 +7828,8 @@ document.addEventListener('dragleave', e => {
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) setDropOverlay(false);
 });
-document.addEventListener('drop', e => {
-    e.preventDefault();
-    dragDepth = 0;
-    setDropOverlay(false);
-    const files = Array.from(e.dataTransfer.files);
+function handleMultiFiles(fileList) {
+    const files = Array.from(fileList || []);
     if (!files.length) return;
 
     let audioToLoad = null, audioCount = 0;
@@ -6997,7 +7848,7 @@ document.addEventListener('drop', e => {
     }
 
     if (audioCount > 1 || lyricsCount > 1) {
-        showToast("Too many files — drop only 1 audio and/or 1 lyrics file at a time.", 'warning');
+        showToast("Too many files — select/drop only 1 audio and/or 1 lyrics file at a time.", 'warning');
         return;
     }
 
@@ -7016,11 +7867,28 @@ document.addEventListener('drop', e => {
             handleLyricsFile(lyricsToLoad);
         }
     }
+}
+
+if ($('input-multi-load')) {
+    $('input-multi-load').onchange = e => {
+        handleMultiFiles(e.target.files);
+        e.target.value = '';
+    };
+}
+
+document.addEventListener('drop', e => {
+    e.preventDefault();
+    dragDepth = 0;
+    setDropOverlay(false);
+    handleMultiFiles(e.dataTransfer.files);
 });
 
 // Init
 (async function init() {
     loadSession(); // Load text/metadata (very fast)
+    if (history.length === 1 && (history[0].metadata === null || history[0].metadata === undefined) && window.appMetadata) {
+        history[0].metadata = cloneAppMetadata();
+    }
     updateFileUI();
     renderTimeline();
     updateDisplay();
@@ -7037,18 +7905,31 @@ document.addEventListener('drop', e => {
         }
     });
 
-    getFileFromDB('lastAudio').then(file => {
-        if (file) {
-            lastAudioFile = file;
-            // ONLY auto-load if the session says it was active
-            if (audioFullname) {
-                // Delay heavy audio loading to ensure initial UI is responsive
-                setTimeout(() => handleAudioFile(file, true), 100); 
-            } else {
-                updateFileUI(); // Show reload icon
+    const initAudioSeq = audioLoadSeq;
+    (async () => {
+        let restoreFile = null;
+        if (audioFullname && audioKey) {
+            restoreFile = await getFileFromDB(HISTORY_AUDIO_PREFIX + audioKey);
+        }
+        const lastFile = await getFileFromDB('lastAudio');
+        if (lastFile) lastAudioFile = lastFile;
+        if (!restoreFile && audioFullname && lastFile) {
+            const lastKey = getAudioKeyForFile(lastFile);
+            if ((!audioKey && lastFile.name === audioFullname) || (audioKey && lastKey === audioKey)) {
+                restoreFile = lastFile;
             }
         }
-    });
+        if (audioLoadSeq !== initAudioSeq) return;
+        if (audioFullname && restoreFile) {
+            // Delay heavy audio loading to ensure initial UI is responsive
+            setTimeout(() => {
+                if (audioLoadSeq !== initAudioSeq) return;
+                handleAudioFile(restoreFile, true, false);
+            }, 100);
+        } else {
+            updateFileUI(); // Show reload icon (or keep missing-audio UI clear)
+        }
+    })();
 })();
 
 function normalizeLines(tgts) {
@@ -7166,18 +8047,24 @@ function resolveTimingOverlaps(newLines) {
   }
 }
 
-async function decodeAudioForWaveform(arrayBuffer) {
+async function decodeAudioForWaveform(arrayBuffer, seq = audioLoadSeq) {
     const AudioContext = window.AudioContext || window.webkitAudioContext;
     if (!AudioContext) return;
     const ctx = new AudioContext();
     try {
         // We use a copy of the buffer because decodeAudioData detaches the original buffer
         const bufferCopy = arrayBuffer.slice(0);
-        audioBuffer = await ctx.decodeAudioData(bufferCopy);
+        const decoded = await ctx.decodeAudioData(bufferCopy);
+        if (seq !== audioLoadSeq) return;
+        audioBuffer = decoded;
+        if ((!Number.isFinite(duration) || duration <= 0) && Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0) {
+            duration = audioBuffer.duration * 1000;
+            updateDisplay();
+        }
         waveformCache.clear();
         renderTimeline();
     } catch (e) {
-        console.error("Waveform decoding failed", e);
+        if (seq === audioLoadSeq) console.error("Waveform decoding failed", e);
     } finally {
         ctx.close();
     }
@@ -7271,45 +8158,77 @@ function drawWaveformForLine(container, line) {
 }
 
 // Global getters for Metadata Editor access
-window.getLastAudioFile = () => lastAudioFile;
-window.getLastLyricsFile = () => lastLyricsFile;
+function getActiveAudioFile() {
+    if (!audioFullname || !lastAudioFile) return null;
+    if (audioKey && getAudioKeyForFile(lastAudioFile) !== audioKey) return null;
+    return lastAudioFile;
+}
+function getActiveLyricsFile() {
+    if (!lyricsFullname || !lastLyricsFile) return null;
+    if (lastLyricsFile.name !== lyricsFullname) return null;
+    return lastLyricsFile;
+}
+window.getLastAudioFile = () => getActiveAudioFile();
+window.getLastLyricsFile = () => getActiveLyricsFile();
 
 // Live state bridge for the Full Lyrics Preview (lyrics-preview.js) — read-only snapshot, no copies of the lyrics
-window.getLyricsPreviewContext = () => ({ lines, currentTime, duration, isPlaying, audio, audioBuffer, audioFilename, lyricsFilename, lastAudioFile });
+window.getLyricsPreviewContext = () => ({ lines, currentTime, duration, isPlaying, audio, audioBuffer, audioFilename, lyricsFilename, lastAudioFile: getActiveAudioFile() });
 
 // Line Attributes Modal Controller
 let attrEditingLine = null;
+const STANDARD_SONG_PARTS = ['Verse', 'Chorus', 'Bridge', 'Intro', 'Outro', 'Pre-Chorus', 'Hook', 'Solo'];
 
-function openLineAttrModal(line) {
-  attrEditingLine = line;
-  
-  const selectPart = $('line-attr-song-part');
-  const customWrapper = $('line-attr-custom-part-wrapper');
-  const customInput = $('line-attr-custom-part');
-  
-  const partVal = line.songPart || '';
-  const standardParts = ['Verse', 'Chorus', 'Bridge', 'Intro', 'Outro', 'Pre-Chorus', 'Hook', 'Solo'];
-  if (partVal === '') {
-    selectPart.value = '';
-    customWrapper.style.display = 'none';
-  } else if (standardParts.includes(partVal)) {
-    selectPart.value = partVal;
-    customWrapper.style.display = 'none';
-  } else {
-    selectPart.value = 'custom';
-    customInput.value = partVal;
-    customWrapper.style.display = 'flex';
-  }
-  
-  const selectAgent = $('line-attr-agent');
-  selectAgent.innerHTML = '<option value="">None</option>';
+function populateAgentSelect(selectEl, extraAgentIds = [], emptyLabel = 'None') {
+  selectEl.innerHTML = '';
+  const noneOpt = document.createElement('option');
+  noneOpt.value = '';
+  noneOpt.textContent = emptyLabel;
+  selectEl.appendChild(noneOpt);
+
+  const seen = new Set();
   const metaAgents = (window.appMetadata && window.appMetadata.agents) ? window.appMetadata.agents : [];
   metaAgents.forEach(a => {
+    if (!a || !a.id || seen.has(a.id)) return;
+    seen.add(a.id);
     const opt = document.createElement('option');
     opt.value = a.id;
     opt.textContent = `${a.id} (${a.name || 'Vocalist'})`;
-    selectAgent.appendChild(opt);
+    selectEl.appendChild(opt);
   });
+
+  extraAgentIds.forEach(id => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const opt = document.createElement('option');
+    opt.value = id;
+    opt.textContent = id;
+    selectEl.appendChild(opt);
+  });
+}
+
+function setSongPartInputs(selectEl, customWrapper, customInput, partVal) {
+  const val = partVal || '';
+  if (val === '') {
+    selectEl.value = '';
+    customWrapper.style.display = 'none';
+    customInput.value = '';
+  } else if (STANDARD_SONG_PARTS.includes(val)) {
+    selectEl.value = val;
+    customWrapper.style.display = 'none';
+    customInput.value = '';
+  } else {
+    selectEl.value = 'custom';
+    customInput.value = val;
+    customWrapper.style.display = 'flex';
+  }
+}
+
+function openLineAttrModal(line) {
+  attrEditingLine = line;
+  setSongPartInputs($('line-attr-song-part'), $('line-attr-custom-part-wrapper'), $('line-attr-custom-part'), line.songPart || '');
+  
+  const selectAgent = $('line-attr-agent');
+  populateAgentSelect(selectAgent, line.agent ? [line.agent] : [], 'None');
   selectAgent.value = line.agent || '';
   
   $('line-attr-bg').checked = !!(line.isBackground || line.role === 'x-bg');
@@ -7352,20 +8271,504 @@ $('line-attr-save').onclick = () => {
   }
   
   attrEditingLine.agent = $('line-attr-agent').value || null;
-  
-  const isBg = $('line-attr-bg').checked;
-  attrEditingLine.isBackground = isBg;
-  attrEditingLine.role = isBg ? 'x-bg' : null;
-  
   if (attrEditingLine.words) {
     attrEditingLine.words.forEach(w => {
-      w.isBackground = isBg;
-      w.role = isBg ? 'x-bg' : null;
       w.agent = attrEditingLine.agent;
     });
   }
+
+  const isBg = $('line-attr-bg').checked;
+  setLineBackgroundState(attrEditingLine, isBg);
   
   $('line-attr-modal').style.display = 'none';
   pushHistory();
   renderTimeline();
 };
+
+// ── Individual Line Attribute Tools (Selected Lines) ──
+function getSelectedLinesForAttr() {
+  const checkedIds = Array.from(document.querySelectorAll('.line-checkbox:checked')).map(c => Number(c.dataset.id));
+  if (!checkedIds.length) {
+    showToast('Please select at least one line first.', 'warning');
+    return null;
+  }
+  const selectedSet = new Set(checkedIds);
+  return lines.filter(l => selectedSet.has(l.id));
+}
+
+function formatLineCountText(count) {
+  return `${count} selected line${count === 1 ? '' : 's'}`;
+}
+
+// 1. Set Song Part (Selected Lines)
+if ($('tool-set-song-part')) {
+  $('tool-set-song-part').onclick = () => {
+    $('tools-menu').classList.remove('open');
+    const selected = getSelectedLinesForAttr();
+    if (!selected) return;
+
+    $('set-song-part-info').textContent = `Applying to ${formatLineCountText(selected.length)}.`;
+    const firstPart = selected[0].songPart || '';
+    const allSame = selected.every(l => (l.songPart || '') === firstPart);
+    setSongPartInputs($('bulk-song-part'), $('bulk-custom-part-wrapper'), $('bulk-custom-part'), allSame ? firstPart : '');
+    if ($('bulk-part-apply-subsequent')) $('bulk-part-apply-subsequent').checked = false;
+
+    $('set-song-part-modal').style.display = 'flex';
+    $('bulk-song-part').focus();
+  };
+}
+if ($('bulk-song-part')) {
+  $('bulk-song-part').onchange = (e) => {
+    const showCustom = e.target.value === 'custom';
+    $('bulk-custom-part-wrapper').style.display = showCustom ? 'flex' : 'none';
+    if (showCustom) $('bulk-custom-part').focus();
+  };
+}
+if ($('bulk-custom-part')) {
+  $('bulk-custom-part').onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('set-song-part-save').click();
+    }
+  };
+}
+['set-song-part-cancel', 'set-song-part-close-top'].forEach(id => {
+  if ($(id)) $(id).onclick = () => { $('set-song-part-modal').style.display = 'none'; };
+});
+if ($('set-song-part-save')) {
+  $('set-song-part-save').onclick = () => {
+    const selected = getSelectedLinesForAttr();
+    if (!selected) { $('set-song-part-modal').style.display = 'none'; return; }
+
+    const partSelect = $('bulk-song-part').value;
+    const partValue = partSelect === 'custom' ? $('bulk-custom-part').value.trim() : partSelect;
+    selected.forEach(l => { l.songPart = partValue; });
+
+    if ($('bulk-part-apply-subsequent') && $('bulk-part-apply-subsequent').checked) {
+      const lastLine = selected[selected.length - 1];
+      const idx = lines.findIndex(l => l.id === lastLine.id);
+      if (idx !== -1) {
+        for (let j = idx + 1; j < lines.length; j++) {
+          if (lines[j].songPart && lines[j].songPart !== partValue) break;
+          lines[j].songPart = partValue;
+        }
+      }
+    }
+
+    $('set-song-part-modal').style.display = 'none';
+    pushHistory();
+    renderTimeline();
+    showToast(
+      partValue
+        ? `Set Song Part to "${partValue}" on ${formatLineCountText(selected.length)}.`
+        : `Cleared Song Part on ${formatLineCountText(selected.length)}.`,
+      'success'
+    );
+  };
+}
+
+// 2. Set Vocal Agent (Selected Lines)
+if ($('tool-set-vocal-agent')) {
+  $('tool-set-vocal-agent').onclick = () => {
+    $('tools-menu').classList.remove('open');
+    const selected = getSelectedLinesForAttr();
+    if (!selected) return;
+
+    $('set-agent-info').textContent = `Applying to ${formatLineCountText(selected.length)}.`;
+    populateAgentSelect($('bulk-agent'), selected.map(l => l.agent), 'None (Clear)');
+    const firstAgent = selected[0].agent || '';
+    const allSame = selected.every(l => (l.agent || '') === firstAgent);
+    $('bulk-agent').value = allSame ? firstAgent : '';
+
+    $('set-agent-modal').style.display = 'flex';
+    $('bulk-agent').focus();
+  };
+}
+['set-agent-cancel', 'set-agent-close-top'].forEach(id => {
+  if ($(id)) $(id).onclick = () => { $('set-agent-modal').style.display = 'none'; };
+});
+if ($('set-agent-save')) {
+  $('set-agent-save').onclick = () => {
+    const selected = getSelectedLinesForAttr();
+    if (!selected) { $('set-agent-modal').style.display = 'none'; return; }
+
+    const agentValue = $('bulk-agent').value || null;
+    selected.forEach(l => {
+      l.agent = agentValue;
+      if (l.words) {
+        l.words.forEach(w => { w.agent = agentValue; });
+      }
+    });
+
+    $('set-agent-modal').style.display = 'none';
+    pushHistory();
+    renderTimeline();
+    showToast(
+      agentValue
+        ? `Set Vocal Agent to "${agentValue}" on ${formatLineCountText(selected.length)}.`
+        : `Cleared Vocal Agent on ${formatLineCountText(selected.length)}.`,
+      'success'
+    );
+  };
+}
+
+// 3. Set Background Voice (Selected Lines)
+function applyBulkBgVoice(mode) {
+  const selected = getSelectedLinesForAttr();
+  if (!selected) { $('set-bg-voice-modal').style.display = 'none'; return; }
+
+  selected.forEach(l => {
+    const isBg = mode === 'toggle' ? !isLinePureBackground(l) : (mode === 'bg');
+    setLineBackgroundState(l, isBg);
+  });
+
+  $('set-bg-voice-modal').style.display = 'none';
+  pushHistory();
+  renderTimeline();
+  const msg = mode === 'bg'
+    ? `Set ${formatLineCountText(selected.length)} as Background Vocal.`
+    : mode === 'main'
+      ? `Set ${formatLineCountText(selected.length)} as Main Vocal.`
+      : `Toggled Background Voice on ${formatLineCountText(selected.length)}.`;
+  showToast(msg, 'success');
+}
+
+if ($('tool-set-bg-voice')) {
+  $('tool-set-bg-voice').onclick = () => {
+    $('tools-menu').classList.remove('open');
+    const selected = getSelectedLinesForAttr();
+    if (!selected) return;
+
+    $('set-bg-voice-info').textContent = `Applying to ${formatLineCountText(selected.length)}.`;
+    $('set-bg-voice-modal').style.display = 'flex';
+  };
+}
+['set-bg-voice-cancel', 'set-bg-voice-close-top'].forEach(id => {
+  if ($(id)) $(id).onclick = () => { $('set-bg-voice-modal').style.display = 'none'; };
+});
+if ($('bulk-bg-set')) $('bulk-bg-set').onclick = () => applyBulkBgVoice('bg');
+if ($('bulk-bg-clear')) $('bulk-bg-clear').onclick = () => applyBulkBgVoice('main');
+if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('toggle');
+
+// ── Quick Split Line (Hover Scissors Between Word Blocks) ──
+(function initQuickSplitLine() {
+  const guide = document.createElement('div');
+  guide.className = 'quick-split-guide';
+  guide.setAttribute('aria-hidden', 'true');
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'quick-split-btn';
+  btn.setAttribute('aria-label', 'Split line here');
+  btn.innerHTML = '<i class="fas fa-scissors"></i>';
+
+  document.body.appendChild(guide);
+  document.body.appendChild(btn);
+
+  let activePlan = null; // { lineId, leftWordId, rightWordId, splitMs, isMixed }
+  let activeHitRect = null; // { x, top, tcBottom } for seamless upward hover toward scissors
+  let isHoveringBtn = false;
+
+  function hideQuickSplit() {
+    activePlan = null;
+    activeHitRect = null;
+    isHoveringBtn = false;
+    guide.classList.remove('visible', 'armed');
+    btn.classList.remove('visible');
+  }
+
+  function showQuickSplit(plan, x, tcRect, containerRect, leftLabel, rightLabel) {
+    activePlan = plan;
+    const isCompact = !!(document.querySelector('.editor-container.compact-mode'));
+    const btnSize = isCompact ? 20 : 22;
+    btn.classList.toggle('compact', isCompact);
+
+    // Position the scissors button cleanly above the word-block boundary;
+    // clamp inside the timeline viewport if the top track is flush with the header.
+    let btnTop = tcRect.top - btnSize - 3;
+    if (btnTop < containerRect.top + 2) {
+      btnTop = Math.max(containerRect.top + 2, tcRect.top + 2);
+    }
+
+    const clampedX = Math.max(containerRect.left + btnSize / 2, Math.min(containerRect.right - btnSize / 2, x));
+    activeHitRect = {
+      left: Math.min(clampedX - btnSize / 2, x) - 10,
+      right: Math.max(clampedX + btnSize / 2, x) + 10,
+      top: btnTop - 4,
+      bottom: tcRect.bottom
+    };
+
+    guide.style.left = `${x}px`;
+    guide.style.top = `${tcRect.top}px`;
+    guide.style.height = `${tcRect.height}px`;
+    guide.classList.add('visible');
+
+    btn.style.left = `${clampedX}px`;
+    btn.style.top = `${btnTop}px`;
+    const shortL = (leftLabel || '...').trim().slice(0, 18) || 'blank';
+    const shortR = (rightLabel || '...').trim().slice(0, 18) || 'blank';
+    btn.title = `Split line: "${shortL}" | "${shortR}"`;
+    btn.setAttribute('aria-label', `Split line between ${shortL} and ${shortR}`);
+    btn.classList.add('visible');
+  }
+
+  function isUiBlocked() {
+    if (document.querySelector('.timeline-track.is-dragging, .word-block.dragging')) return true;
+    const modals = document.querySelectorAll('.modal-overlay');
+    for (let i = 0; i < modals.length; i++) {
+      if (modals[i].style.display && modals[i].style.display !== 'none') return true;
+    }
+    if (document.querySelector('.dropdown-menu.open')) return true;
+    return false;
+  }
+
+  function sortWordsChrono(words) {
+    return words
+      .map((w, idx) => ({ w, idx }))
+      .sort((a, b) => (a.w.startMs - b.w.startMs) || (a.w.endMs - b.w.endMs) || (a.idx - b.idx))
+      .map(x => x.w);
+  }
+
+  function getSplitCandidates(line) {
+    if (!line || !line.words || line.words.length < 2) return null;
+    const realWords = line.words.filter(w => !w.isPl);
+    if (realWords.length < 2) return null;
+
+    const mainWords = sortWordsChrono(realWords.filter(w => !w.isBackground && w.role !== 'x-bg'));
+    const bgWords = sortWordsChrono(realWords.filter(w => w.isBackground || w.role === 'x-bg'));
+
+    // Check if main & bg actually overlap in time
+    let hasChannelOverlap = false;
+    if (mainWords.length > 0 && bgWords.length > 0) {
+      for (let i = 0; i < mainWords.length && !hasChannelOverlap; i++) {
+        for (let j = 0; j < bgWords.length; j++) {
+          if (mainWords[i].startMs < bgWords[j].endMs - 1 && bgWords[j].startMs < mainWords[i].endMs - 1) {
+            hasChannelOverlap = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (hasChannelOverlap) {
+      // Split along main word boundaries if there are at least 2 main words; otherwise bg words.
+      const seq = mainWords.length >= 2 ? mainWords : bgWords;
+      return { seq, isMixed: true };
+    }
+    return { seq: sortWordsChrono(realWords), isMixed: false };
+  }
+
+  function findBestBoundary(tc, line, clientX) {
+    const data = getSplitCandidates(line);
+    if (!data || data.seq.length < 2) return null;
+
+    const { seq, isMixed } = data;
+    const tcRect = tc.getBoundingClientRect();
+    let best = null;
+
+    for (let i = 0; i < seq.length - 1; i++) {
+      const leftW = seq[i];
+      const rightW = seq[i + 1];
+      const leftEl = document.getElementById(`w-${leftW.id}`);
+      const rightEl = document.getElementById(`w-${rightW.id}`);
+      if (!leftEl || !rightEl) continue;
+
+      const lRect = leftEl.getBoundingClientRect();
+      const rRect = rightEl.getBoundingClientRect();
+
+      const hasGap = rRect.left > lRect.right;
+      const cutX = (lRect.right + rRect.left) / 2;
+      const minW = Math.min(lRect.width, rRect.width);
+      const pad = Math.max(5, Math.min(18, minW * 0.4));
+
+      const zoneLeft = (hasGap ? lRect.right : cutX) - pad;
+      const zoneRight = (hasGap ? rRect.left : cutX) + pad;
+
+      if (clientX < zoneLeft || clientX > zoneRight) continue;
+
+      const dist = hasGap && clientX >= lRect.right && clientX <= rRect.left
+        ? 0
+        : Math.abs(clientX - cutX);
+
+      if (!best || dist < best.dist) {
+        best = {
+          dist,
+          x: Math.max(tcRect.left + 1, Math.min(tcRect.right - 1, cutX)),
+          tcRect,
+          leftLabel: leftW.text,
+          rightLabel: rightW.text,
+          plan: {
+            lineId: line.id,
+            leftWordId: leftW.id,
+            rightWordId: rightW.id,
+            splitMs: Math.round((leftW.endMs + rightW.startMs) / 2),
+            splitIdx: i + 1,
+            isMixed
+          }
+        };
+      }
+    }
+
+    return best;
+  }
+
+  function performQuickSplit(plan) {
+    if (!plan) return;
+    const lineIdx = lines.findIndex(l => l.id === plan.lineId);
+    if (lineIdx === -1) return;
+    const l = lines[lineIdx];
+    const data = getSplitCandidates(l);
+    if (!data || data.seq.length < 2) return;
+
+    let words1 = [];
+    let words2 = [];
+
+    if (data.isMixed) {
+      const splitIdx = data.seq.findIndex(w => w.id === plan.rightWordId);
+      if (splitIdx <= 0) return;
+      const cutStartMs = data.seq[splitIdx].startMs;
+      const leftSeqIds = new Set(data.seq.slice(0, splitIdx).map(w => w.id));
+      const rightSeqIds = new Set(data.seq.slice(splitIdx).map(w => w.id));
+      const allSorted = sortWordsChrono(l.words.filter(w => !w.isPl));
+
+      allSorted.forEach(w => {
+        if (leftSeqIds.has(w.id)) words1.push(w);
+        else if (rightSeqIds.has(w.id)) words2.push(w);
+        else if (w.startMs < cutStartMs) words1.push(w);
+        else words2.push(w);
+      });
+    } else {
+      const splitIdx = data.seq.findIndex(w => w.id === plan.rightWordId);
+      if (splitIdx <= 0 || splitIdx >= data.seq.length) return;
+      words1 = data.seq.slice(0, splitIdx);
+      words2 = data.seq.slice(splitIdx);
+    }
+
+    if (words1.length === 0 || words2.length === 0) return;
+
+    const isBg1 = words1.every(w => !!(w.isBackground || w.role === 'x-bg'));
+    const isBg2 = words2.every(w => !!(w.isBackground || w.role === 'x-bg'));
+    const text1 = typeof formatLineDisplayText === 'function'
+      ? formatLineDisplayText(words1, isBg1)
+      : words1.map(w => w.text).join(' ').replace(/\s+/g, ' ').trim();
+    const text2 = typeof formatLineDisplayText === 'function'
+      ? formatLineDisplayText(words2, isBg2)
+      : words2.map(w => w.text).join(' ').replace(/\s+/g, ' ').trim();
+
+    const start1 = Math.min(l.startMs, ...words1.map(w => w.startMs));
+    const end1 = Math.max(...words1.map(w => w.endMs));
+    const start2 = Math.min(...words2.map(w => w.startMs));
+    const end2 = Math.max(l.endMs, ...words2.map(w => w.endMs));
+
+    const maxId = Math.floor(lines.reduce((m, item) => {
+      const idNum = Number(item.id);
+      return isNaN(idNum) ? m : Math.max(m, idNum);
+    }, 0));
+
+    const line1 = {
+      ...l,
+      id: l.id,
+      startMs: start1,
+      endMs: Math.max(start1, end1),
+      text: text1,
+      words: words1,
+      isBackground: isBg1,
+      role: isBg1 ? 'x-bg' : null
+    };
+
+    const line2 = {
+      ...l,
+      id: maxId + 1,
+      startMs: start2,
+      endMs: Math.max(start2, end2),
+      text: text2,
+      words: words2,
+      isBackground: isBg2,
+      role: isBg2 ? 'x-bg' : null
+    };
+
+    lines.splice(lineIdx, 1, line1, line2);
+    hideQuickSplit();
+    pushHistory();
+    renderTimeline();
+
+    const splitAfterLabel = (words1[words1.length - 1].text || '').trim();
+    showToast(splitAfterLabel ? `Split line after "${splitAfterLabel}"` : 'Line split', 'success', 1800);
+  }
+
+  btn.addEventListener('pointerenter', () => {
+    isHoveringBtn = true;
+    guide.classList.add('armed');
+  });
+
+  btn.addEventListener('pointerleave', () => {
+    isHoveringBtn = false;
+    guide.classList.remove('armed');
+  });
+
+  btn.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+  });
+
+  btn.addEventListener('mousedown', (e) => {
+    e.stopPropagation();
+  });
+
+  btn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (activePlan) performQuickSplit(activePlan);
+  });
+
+  document.addEventListener('pointermove', (e) => {
+    if (e.pointerType === 'touch') return;
+    if (isHoveringBtn || e.target === btn || btn.contains(e.target)) return;
+
+    if (isUiBlocked() || !container) {
+      hideQuickSplit();
+      return;
+    }
+
+    const tc = e.target.closest ? e.target.closest('.track-content') : null;
+    if (!tc || !container.contains(tc)) {
+      if (activeHitRect &&
+          e.clientX >= activeHitRect.left && e.clientX <= activeHitRect.right &&
+          e.clientY >= activeHitRect.top && e.clientY <= activeHitRect.bottom) {
+        return;
+      }
+      hideQuickSplit();
+      return;
+    }
+
+    const containerRect = container.getBoundingClientRect();
+    if (e.clientY < containerRect.top || e.clientY > containerRect.bottom ||
+        e.clientX < containerRect.left || e.clientX > containerRect.right) {
+      hideQuickSplit();
+      return;
+    }
+
+    const lineId = Number(tc.dataset.lineId);
+    const line = lines.find(l => l.id === lineId);
+    const best = findBestBoundary(tc, line, e.clientX);
+    if (!best) {
+      hideQuickSplit();
+      return;
+    }
+
+    if (best.x < containerRect.left + 4 || best.x > containerRect.right - 4) {
+      hideQuickSplit();
+      return;
+    }
+
+    showQuickSplit(best.plan, best.x, best.tcRect, containerRect, best.leftLabel, best.rightLabel);
+  }, { passive: true });
+
+  container.addEventListener('scroll', hideQuickSplit, { passive: true });
+  container.addEventListener('pointerdown', (e) => {
+    if (e.target !== btn && !btn.contains(e.target)) hideQuickSplit();
+  }, { passive: true });
+  window.addEventListener('resize', hideQuickSplit, { passive: true });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') hideQuickSplit();
+  });
+})();

@@ -4,6 +4,7 @@ function detectFormat(filename, content) {
   const t = content.replace(/^\uFEFF/, '').trim();
   const fn = (filename || '').toLowerCase();
   if (t.startsWith('{') && isAppleJSONContent(t)) return 'applejson';
+  if (isLyricsJSONContent(t)) return 'json';
   if (t.startsWith('WEBVTT')) return 'vtt';
   if (/^\s*\[Script Info\]/im.test(t) || (/^\s*\[V4\+?\s*Styles\]/im.test(t) && /^\s*\[Events\]/im.test(t)) || /^\s*Dialogue:\s*\d+,/im.test(t)) return 'ass';
   if (/<(\w+:)?tt[\s>]/.test(t) && /xmlns(:\w+)?\s*=\s*["']http:\/\/www\.w3\.org\/ns\/ttml["']/.test(t)) return 'ttml';
@@ -890,12 +891,260 @@ function parseTXT(content) {
   return cues;
 }
 
+function unwrapTranscriptionJSON(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  // WhisperX v2 polling envelope: { status: "completed", result: { segments: [...] } }
+  if (raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result) &&
+      (Array.isArray(raw.result.segments) || Array.isArray(raw.result.words))) {
+    return raw.result;
+  }
+  return raw;
+}
+
+function isTranscriptionJSON(raw) {
+  const p = unwrapTranscriptionJSON(raw);
+  if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
+  if (Array.isArray(p.cues) || Array.isArray(p.events)) return false;
+
+  // WhisperX segments array (v1 verbose_json or v2 result)
+  if (Array.isArray(p.segments) && p.segments.length > 0) {
+    const s0 = p.segments[0];
+    if (s0 && typeof s0 === 'object' && s0.start !== undefined &&
+        (s0.text !== undefined || Array.isArray(s0.words))) {
+      return true;
+    }
+  }
+
+  // Cohere Transcribe 2 / OpenAI verbose_json flat words array (seconds, w.word)
+  if (Array.isArray(p.words) && p.words.length > 0) {
+    const w0 = p.words[0];
+    if (w0 && typeof w0 === 'object' &&
+        ('word' in w0 || (typeof w0.start === 'number' && !('startMs' in w0)))) {
+      return true;
+    }
+  }
+
+  // Plain Cohere/WhisperX JSON with text only (distinguished from arbitrary objects by metadata keys)
+  if (typeof p.text === 'string' && p.text.trim() &&
+      (p.model || p.mode === 'transcribe' || p.mode === 'align' || p.status === 'success' ||
+       p.task === 'transcribe' || p.task === 'translate' || p.source_file)) {
+    return true;
+  }
+
+  return false;
+}
+
+function isLyricsJSONContent(str) {
+  if (!str) return false;
+  const t = typeof str === 'string' ? str.replace(/^\uFEFF/, '').trim() : '';
+  if (!t) return false;
+  const isObj = t.startsWith('{') && t.endsWith('}');
+  const isArr = t.startsWith('[') && t.endsWith(']');
+  if (!isObj && !isArr) return false;
+  if (isArr && !/^\[\s*\{/.test(t)) return false;
+  try {
+    const p = JSON.parse(t);
+    if (Array.isArray(p)) {
+      if (p.length === 0) return false;
+      const first = p[0];
+      return !!(first && typeof first === 'object' &&
+        ('startMs' in first || 'start' in first || 'text' in first || 'words' in first));
+    }
+    if (p && typeof p === 'object') {
+      if (Array.isArray(p.events) || Array.isArray(p.cues)) return true;
+      if (isTranscriptionJSON(p)) return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function getSavedLineBreakOptsForParser() {
+  const defaults = { pauseGap: 0.6, maxWords: 10, breakDot: false, breakComma: false };
+  try {
+    if (typeof localStorage === 'undefined') return defaults;
+    const raw = JSON.parse(localStorage.getItem('lyricseditor_linebreak_opts') || '{}');
+    const gap = parseFloat(raw.pauseGap);
+    const maxw = parseInt(raw.maxWords, 10);
+    return {
+      pauseGap: Number.isFinite(gap) ? Math.min(2.0, Math.max(0.2, gap)) : defaults.pauseGap,
+      maxWords: Number.isFinite(maxw) ? Math.min(40, Math.max(2, maxw)) : defaults.maxWords,
+      breakDot: Boolean(raw.breakDot),
+      breakComma: Boolean(raw.breakComma),
+    };
+  } catch (_) {
+    return defaults;
+  }
+}
+
+function parseTranscriptionJSON(raw) {
+  const p = unwrapTranscriptionJSON(raw);
+  if (!p) return [];
+
+  const TR_DOT_RE = /[.!?…。！？]["'”’)\]]*$/;
+  const TR_COMMA_RE = /[,;:，、；：]["'”’)\]]*$/;
+  const isAlignMode = p.mode === 'align';
+
+  // Case 1: WhisperX segments array (preferred when present)
+  if (Array.isArray(p.segments) && p.segments.length > 0) {
+    let nextWid = 1;
+    const cues = [];
+    p.segments.forEach((seg, idx) => {
+      if (!seg || typeof seg !== 'object') return;
+      const segStartMs = Math.max(0, Math.round((Number(seg.start) || 0) * 1000));
+      const segEndMs = Math.max(segStartMs + 20, Math.round((Number(seg.end) || Number(seg.start) || 0) * 1000));
+      const speaker = String(seg.speaker || seg.speaker_id || '').trim();
+      let segWords = Array.isArray(seg.words) ? seg.words : [];
+
+      // WhisperX v1 verbose_json returns flat top-level words; reattach to containing segment
+      if (!segWords.length && Array.isArray(p.words) && p.words.length) {
+        const sSec = Number(seg.start) || 0;
+        const eSec = Number(seg.end) || sSec;
+        const isLast = idx === p.segments.length - 1;
+        segWords = p.words.filter((w) => {
+          if (!w || typeof w !== 'object') return false;
+          const at = Number(w.start);
+          return Number.isFinite(at) && at >= sSec - 0.001 && (at < eSec || (isLast && at <= eSec + 0.001));
+        });
+      }
+
+      const normWords = [];
+      segWords.forEach((w) => {
+        if (!w || typeof w !== 'object') return;
+        const wt = String(w.word !== undefined ? w.word : (w.text || '')).trim();
+        if (!wt) return;
+        const wsMs = (w.start !== undefined && w.start !== null && Number.isFinite(Number(w.start)))
+          ? Math.max(0, Math.round(Number(w.start) * 1000))
+          : segStartMs;
+        const weMs = (w.end !== undefined && w.end !== null && Number.isFinite(Number(w.end)))
+          ? Math.max(wsMs + 20, Math.round(Number(w.end) * 1000))
+          : Math.max(wsMs + 20, segEndMs);
+        const wObj = { id: nextWid++, text: wt, startMs: wsMs, endMs: weMs };
+        if (w.score !== undefined && Number.isFinite(Number(w.score))) {
+          wObj.score = Number(w.score);
+          wObj.confidence = Math.round(Number(w.score) * 100);
+        } else if (w.confidence !== undefined && Number.isFinite(Number(w.confidence))) {
+          wObj.confidence = Number(w.confidence);
+        }
+        normWords.push(wObj);
+      });
+
+      const rawText = String(seg.text || '').trim();
+      const bodyText = normWords.length ? normWords.map((w) => w.text).join(' ') : rawText;
+      if (!bodyText && !normWords.length) return;
+      const lineText = speaker && !bodyText.startsWith(speaker + ':') ? `${speaker}: ${bodyText}` : bodyText;
+
+      const startMs = normWords.length ? Math.min(...normWords.map((w) => w.startMs)) : segStartMs;
+      const endMs = normWords.length ? Math.max(startMs + 20, ...normWords.map((w) => w.endMs)) : segEndMs;
+      cues.push({
+        id: cues.length + 1,
+        startMs,
+        endMs,
+        text: lineText,
+        words: normWords.length ? normWords : null,
+      });
+    });
+    return cues;
+  }
+
+  // Case 2: Flat words array (Cohere Transcribe 2 / Forced Align / OpenAI verbose_json)
+  if (Array.isArray(p.words) && p.words.length > 0) {
+    const flatWords = p.words.map((w) => {
+      if (!w || typeof w !== 'object') return null;
+      const wt = String(w.word !== undefined ? w.word : (w.text || '')).trim();
+      if (!wt) return null;
+      const s = Number(w.start) || 0;
+      const e = Math.max(s, Number(w.end) || s);
+      const out = { word: wt, start: s, end: e };
+      if (w.score !== undefined && Number.isFinite(Number(w.score))) {
+        out.score = Number(w.score);
+        out.confidence = Math.round(Number(w.score) * 100);
+      } else if (w.confidence !== undefined && Number.isFinite(Number(w.confidence))) {
+        out.confidence = Number(w.confidence);
+      }
+      return out;
+    }).filter(Boolean);
+
+    if (!flatWords.length) return [];
+
+    let groups = [];
+    // Preserve manual line breaks from Cohere Forced Alignment mode
+    if (isAlignMode && typeof p.text === 'string' && p.text.includes('\n')) {
+      const rawLines = p.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      let cursor = 0;
+      rawLines.forEach((rawLine) => {
+        const count = rawLine.split(/\s+/).filter(Boolean).length;
+        const slice = flatWords.slice(cursor, cursor + count);
+        if (slice.length) groups.push(slice);
+        cursor += count;
+      });
+      if (cursor < flatWords.length) {
+        groups.push(flatWords.slice(cursor));
+      }
+    } else {
+      const opts = getSavedLineBreakOptsForParser();
+      let cur = [];
+      flatWords.forEach((w) => {
+        const prev = cur[cur.length - 1];
+        if (prev) {
+          const gap = w.start - prev.end;
+          const prevTxt = prev.word;
+          const punctBreak =
+            (opts.breakDot && TR_DOT_RE.test(prevTxt)) ||
+            (opts.breakComma && TR_COMMA_RE.test(prevTxt));
+          if (gap > opts.pauseGap || cur.length >= opts.maxWords || punctBreak) {
+            groups.push(cur);
+            cur = [];
+          }
+        }
+        cur.push(w);
+      });
+      if (cur.length) groups.push(cur);
+    }
+
+    let nextWid = 1;
+    return groups.map((grp, i) => {
+      const normWords = grp.map((w) => {
+        const startMs = Math.max(0, Math.round(w.start * 1000));
+        const endMs = Math.max(startMs + 20, Math.round(w.end * 1000));
+        const obj = { id: nextWid++, text: w.word, startMs, endMs };
+        if (w.score !== undefined) obj.score = w.score;
+        if (w.confidence !== undefined) obj.confidence = w.confidence;
+        return obj;
+      });
+      const startMs = Math.min(...normWords.map((w) => w.startMs));
+      const endMs = Math.max(startMs + 20, ...normWords.map((w) => w.endMs));
+      return {
+        id: i + 1,
+        startMs,
+        endMs,
+        text: normWords.map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim(),
+        words: normWords,
+      };
+    });
+  }
+
+  // Case 3: Text-only Cohere / WhisperX JSON
+  if (typeof p.text === 'string' && p.text.trim()) {
+    const rawLines = p.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    return rawLines.map((txt, i) => ({
+      id: i + 1,
+      startMs: i * 3000,
+      endMs: (i + 1) * 3000,
+      text: txt,
+      words: null,
+    }));
+  }
+
+  return [];
+}
+
 function parseJSON_(content) {
   try {
-    if (isAppleJSONContent(content)) {
-      return parseAppleJSON(content);
+    const clean = typeof content === 'string' ? content.replace(/^\uFEFF/, '') : content;
+    if (isAppleJSONContent(clean)) {
+      return parseAppleJSON(clean);
     }
-    const p = JSON.parse(content);
+    const p = JSON.parse(clean);
     if (p.events) {
       return p.events.filter(e => e.segs || e.utf8).map((e, i) => {
         const s = Math.round(e.tStartMs||0), d = Math.round(e.dDurationMs||2000), words = [];
@@ -909,6 +1158,9 @@ function parseJSON_(content) {
         if (words.length) words[words.length-1].endMs = s+d;
         return { id: i+1, startMs: s, endMs: s+d, text: text.trim(), words: words.length?words:null };
       });
+    }
+    if (isTranscriptionJSON(p)) {
+      return parseTranscriptionJSON(p);
     }
     const arr = Array.isArray(p) ? p : (p.cues||[]);
     return arr.map((c,i) => {
@@ -1291,15 +1543,24 @@ function parseMetadata(content, format) {
     }
   } else if (format === 'json') {
     try {
-      if (isAppleJSONContent(content)) {
-        return parseMetadata(content, 'applejson');
+      const clean = typeof content === 'string' ? content.replace(/^\uFEFF/, '') : content;
+      if (isAppleJSONContent(clean)) {
+        return parseMetadata(clean, 'applejson');
       }
-      const p = JSON.parse(content);
+      const p = JSON.parse(clean);
       if (p && p.metadata) {
         Object.assign(metadata, p.metadata);
         if (p.metadata.duration_ms) {
           metadata.durationMs = p.metadata.duration_ms;
         }
+      } else if (isTranscriptionJSON(p)) {
+        const t = unwrapTranscriptionJSON(p);
+        const lang = t.output_language || t.source_language || t.language;
+        if (lang && lang !== 'auto' && lang !== 'unknown') metadata.language = String(lang);
+        if (Number.isFinite(t.duration) && t.duration > 0) metadata.durationMs = Math.round(t.duration * 1000);
+        const srcName = t.filename || t.source_file;
+        if (srcName) metadata.title = String(srcName).replace(/\.[^/.]+$/, '');
+        if (t.model) metadata.by = String(t.model).split('/').pop();
       }
     } catch(e) {}
   }
@@ -2071,6 +2332,7 @@ function msToTTMLTime(ms){ return msToVtt(ms); }
 
 function stringifyTTML(cues, karaoke, durationMs, options = {}) {
   const autoEmpty = options.autoEmptyLines !== false;
+  const autoBlankWords = !!options.autoBlankWords;
   const metadata = options.metadata || {};
   const title = metadata.title || metadata.ttmlTitle || "Lyrics";
   const lang = metadata.language || "en";
@@ -2090,8 +2352,12 @@ function stringifyTTML(cues, karaoke, durationMs, options = {}) {
     pAttrs.push(`style="s1"`);
     let content = (cue.text || "").replace(/\n/g, '<br/>');
     if (karaoke && cue.words && cue.words.length > 0) {
-      const validWords = cue.words.filter(w => (w.text || "").trim().length > 0 && w.text !== "\\");
-      const wordsToExport = validWords.length > 0 ? validWords : cue.words;
+      const wordsToExport = autoBlankWords
+        ? cue.words
+        : (() => {
+            const validWords = cue.words.filter(w => !isGhostWord(w));
+            return validWords.length > 0 ? validWords : cue.words;
+          })();
 
       const isCueBg = !!(cue.isBackground || cue.role === 'x-bg');
       const mainWords = isCueBg ? [] : wordsToExport.filter(w => !w.isBackground && w.role !== 'x-bg');
@@ -2102,15 +2368,20 @@ function stringifyTTML(cues, karaoke, durationMs, options = {}) {
         const we = w.endMs !== undefined ? w.endMs : cue.endMs;
         let extra = '';
         if (w.agent && w.agent !== cue.agent) extra += ` ttm:agent="${w.agent}"`;
-        return `${indent}<span begin="${msToTTMLTime(ws)}" end="${msToTTMLTime(we)}"${extra}>${escapeXML(w.text)}</span>`;
+        return `${indent}<span begin="${msToTTMLTime(ws)}" end="${msToTTMLTime(we)}"${extra}>${escapeXML(isGhostWord(w) ? '' : w.text)}</span>`;
       }
 
       function renderBgGroup(words) {
         if (!words || words.length === 0) return '';
+        const firstRealIdx = words.findIndex(w => !isGhostWord(w));
+        let lastRealIdx = -1;
+        for (let k = words.length - 1; k >= 0; k--) {
+          if (!isGhostWord(words[k])) { lastRealIdx = k; break; }
+        }
         const inner = words.map((w, idx) => {
-          let text = (w.text || "").trim();
-          if (idx === 0 && !text.startsWith('(')) text = '(' + text;
-          if (idx === words.length - 1 && !text.endsWith(')')) text = text + ')';
+          let text = isGhostWord(w) ? '' : (w.text || "").trim();
+          if (idx === firstRealIdx && !text.startsWith('(')) text = '(' + text;
+          if (idx === lastRealIdx && !text.endsWith(')')) text = text + ')';
           const ws = w.startMs !== undefined ? w.startMs : cue.startMs;
           const we = w.endMs !== undefined ? w.endMs : cue.endMs;
           let extra = '';
@@ -2158,6 +2429,7 @@ function stringifyTTML(cues, karaoke, durationMs, options = {}) {
 
 function stringifyAppleTTML(cues, karaoke, durationMs, options = {}) {
   const autoEmpty = options.autoEmptyLines !== false;
+  const autoBlankWords = !!options.autoBlankWords;
   const metadata = options.metadata || {};
   const lang = metadata.language || metadata.xmlLang || "en";
   const timing = metadata.itunesTiming || metadata.appleTiming || (karaoke ? "Word" : "Line");
@@ -2220,8 +2492,12 @@ function stringifyAppleTTML(cues, karaoke, durationMs, options = {}) {
       let content = '';
 
       if (karaoke && cue.words && cue.words.length > 0) {
-        const validWords = cue.words.filter(w => (w.text || "").trim().length > 0 && w.text !== "\\");
-        const wordsToExport = validWords.length > 0 ? validWords : cue.words;
+        const wordsToExport = autoBlankWords
+          ? cue.words
+          : (() => {
+              const validWords = cue.words.filter(w => !isGhostWord(w));
+              return validWords.length > 0 ? validWords : cue.words;
+            })();
 
         const isCueBg = !!(cue.isBackground || cue.role === 'x-bg');
         const mainWords = isCueBg ? [] : wordsToExport.filter(w => !w.isBackground && w.role !== 'x-bg');
@@ -2232,15 +2508,20 @@ function stringifyAppleTTML(cues, karaoke, durationMs, options = {}) {
           const we = w.endMs !== undefined ? w.endMs : cue.endMs;
           let extra = '';
           if (w.agent && w.agent !== cue.agent) extra += ` ttm:agent="${w.agent}"`;
-          return `${indent}<span begin="${msToTTMLTime(ws)}" end="${msToTTMLTime(we)}"${extra}>${escapeXML(w.text)}</span>`;
+          return `${indent}<span begin="${msToTTMLTime(ws)}" end="${msToTTMLTime(we)}"${extra}>${escapeXML(isGhostWord(w) ? '' : w.text)}</span>`;
         }
 
         function renderBgGroup(words) {
           if (!words || words.length === 0) return '';
+          const firstRealIdx = words.findIndex(w => !isGhostWord(w));
+          let lastRealIdx = -1;
+          for (let k = words.length - 1; k >= 0; k--) {
+            if (!isGhostWord(words[k])) { lastRealIdx = k; break; }
+          }
           const inner = words.map((w, idx) => {
-            let text = (w.text || "").trim();
-            if (idx === 0 && !text.startsWith('(')) text = '(' + text;
-            if (idx === words.length - 1 && !text.endsWith(')')) text = text + ')';
+            let text = isGhostWord(w) ? '' : (w.text || "").trim();
+            if (idx === firstRealIdx && !text.startsWith('(')) text = '(' + text;
+            if (idx === lastRealIdx && !text.endsWith(')')) text = text + ')';
             const ws = w.startMs !== undefined ? w.startMs : cue.startMs;
             const we = w.endMs !== undefined ? w.endMs : cue.endMs;
             let extra = '';
@@ -2418,6 +2699,7 @@ function stringifyTXT(cues, options = {}) {
 
 function stringifyLRC(cues, enhanced, durationMs, options = {}) {
   const autoEmpty = options.autoEmptyLines !== false;
+  const autoBlankWords = !!options.autoBlankWords;
   const metadata = options.metadata || {};
   let output = [];
   if (metadata.title) output.push(`[ti:${metadata.title}]`);
@@ -2439,7 +2721,7 @@ function stringifyLRC(cues, enhanced, durationMs, options = {}) {
     const c = cues[i];
     let line = `[${msToLrc(c.startMs)}]`;
     if (enhanced && c.words && c.words.length > 0) {
-      const validWords = c.words.filter(w => (w.text || "").trim().length > 0 && w.text !== "\\");
+      const validWords = autoBlankWords ? c.words : c.words.filter(w => !isGhostWord(w));
       if (validWords.length > 0) {
         const runs = [];
         let curRun = null;
@@ -2455,12 +2737,13 @@ function stringifyLRC(cues, enhanced, durationMs, options = {}) {
         const runStrs = runs.map(run => {
           if (run.isBg) {
             const inner = run.words.map(w => {
+              if (isGhostWord(w)) return `<${msToLrc(w.startMs)}>`;
               const clean = (w.text || "").replace(/^\(/, '').replace(/\)$/, '');
               return `<${msToLrc(w.startMs)}>${clean}`;
             }).join(' ');
             return `(${inner})`;
           } else {
-            return run.words.map(w => `<${msToLrc(w.startMs)}>${w.text}`).join(' ');
+            return run.words.map(w => isGhostWord(w) ? `<${msToLrc(w.startMs)}>` : `<${msToLrc(w.startMs)}>${w.text}`).join(' ');
           }
         });
         line += " " + runStrs.join(' ');
@@ -2555,6 +2838,7 @@ function stringifyLRCMulti(cues, durationMs, options = {}) {
 
 function stringifyLRCTesting(cues, enhanced, durationMs, options = {}) {
   const autoEmpty = options.autoEmptyLines !== false;
+  const autoBlankWords = !!options.autoBlankWords;
   const metadata = options.metadata || {};
   let output = [];
   if (metadata.title) output.push(`[ti:${metadata.title}]`);
@@ -2578,7 +2862,7 @@ function stringifyLRCTesting(cues, enhanced, durationMs, options = {}) {
     const defaultAgent = (c.agent && c.agent.trim()) ? c.agent.trim() : 'v1';
 
     if (enhanced && c.words && c.words.length > 0) {
-      const validWords = c.words.filter(w => (w.text || "").trim().length > 0 && w.text !== "\\");
+      const validWords = autoBlankWords ? c.words : c.words.filter(w => !isGhostWord(w));
       if (validWords.length > 0) {
         const runs = [];
         let curRun = null;
@@ -2596,19 +2880,21 @@ function stringifyLRCTesting(cues, enhanced, durationMs, options = {}) {
         const runStrs = runs.map(run => {
           if (run.isBg) {
             const inner = run.words.map(w => {
+              if (isGhostWord(w)) return `<${msToLrc(w.startMs)}>`;
               const clean = (w.text || "").replace(/^\[?bg(?::|\])\s*/i, '').replace(/^\(/, '').replace(/\)$/, '').replace(/[\[\]]/g, '').trim();
               return `<${msToLrc(w.startMs)}>${clean}`;
             }).filter(Boolean).join(' ');
             const lastWord = run.words[run.words.length - 1];
-            const endTag = (lastWord && lastWord.endMs && lastWord.endMs > lastWord.startMs) ? ` <${msToLrc(lastWord.endMs)}>` : '';
+            const endTag = (lastWord && !isGhostWord(lastWord) && lastWord.endMs && lastWord.endMs > lastWord.startMs) ? ` <${msToLrc(lastWord.endMs)}>` : '';
             return `[bg:${inner}${endTag}]`;
           } else {
             const inner = run.words.map(w => {
+              if (isGhostWord(w)) return `<${msToLrc(w.startMs)}>`;
               const clean = (w.text || "").replace(/^\[?(v\d+|ch)(?::|\])\s*/i, '').replace(/[\[\]]/g, '').trim();
               return `<${msToLrc(w.startMs)}>${clean}`;
             }).filter(Boolean).join(' ');
             const lastWord = run.words[run.words.length - 1];
-            const endTag = (lastWord && lastWord.endMs && lastWord.endMs > lastWord.startMs) ? ` <${msToLrc(lastWord.endMs)}>` : '';
+            const endTag = (lastWord && !isGhostWord(lastWord) && lastWord.endMs && lastWord.endMs > lastWord.startMs) ? ` <${msToLrc(lastWord.endMs)}>` : '';
             return `${run.agent}:${inner}${endTag}`;
           }
         });
@@ -2820,40 +3106,132 @@ function stringifyASS(cues, karaoke, durationMs, options = {}) {
   return lines.join('\n') + '\n';
 }
 
+function isGhostWord(w) {
+  const t = (w && w.text != null ? String(w.text) : "").trim();
+  return !t || t === "\\" || t === "[Empty]";
+}
+
+function fillExportBlankWords(cues) {
+  const GAP_THRESHOLD = 10;
+  cues.forEach(c => {
+    if (!Array.isArray(c.words) || c.words.length === 0) return;
+
+    const lineStart = c.startMs;
+    const lineEnd = c.endMs;
+    const pIsBg = !!(c.isBackground || c.role === 'x-bg');
+    const pAgent = c.agent || null;
+
+    function fillChannel(chWords, isBg, fillEdges) {
+      if (chWords.length === 0) return [];
+      const sorted = chWords.slice().sort((a, b) => a.startMs - b.startMs);
+      const out = [];
+
+      if (fillEdges && sorted[0].startMs > lineStart + GAP_THRESHOLD) {
+        out.push({
+          text: "",
+          startMs: lineStart,
+          endMs: sorted[0].startMs,
+          isBackground: isBg,
+          role: isBg ? 'x-bg' : null,
+          agent: pAgent
+        });
+      }
+
+      for (let i = 0; i < sorted.length; i++) {
+        const cur = sorted[i];
+        out.push(cur);
+        if (i < sorted.length - 1) {
+          const curEnd = (cur.endMs !== undefined && cur.endMs !== null) ? cur.endMs : cur.startMs;
+          const nextStart = sorted[i + 1].startMs;
+          if (nextStart - curEnd > GAP_THRESHOLD) {
+            out.push({
+              text: "",
+              startMs: curEnd,
+              endMs: nextStart,
+              isBackground: isBg,
+              role: isBg ? 'x-bg' : null,
+              agent: cur.agent || pAgent
+            });
+          }
+        }
+      }
+
+      const lastW = out[out.length - 1];
+      const lastEnd = (lastW.endMs !== undefined && lastW.endMs !== null) ? lastW.endMs : lastW.startMs;
+      if (fillEdges && lastEnd < lineEnd - GAP_THRESHOLD) {
+        out.push({
+          text: "",
+          startMs: lastEnd,
+          endMs: lineEnd,
+          isBackground: isBg,
+          role: isBg ? 'x-bg' : null,
+          agent: pAgent
+        });
+      }
+
+      return out;
+    }
+
+    if (pIsBg) {
+      c.words = fillChannel(c.words, true, true);
+    } else {
+      const mainWords = c.words.filter(w => !w.isBackground && w.role !== 'x-bg');
+      const bgWords = c.words.filter(w => w.isBackground || w.role === 'x-bg');
+      if (bgWords.length === 0) {
+        c.words = fillChannel(mainWords, false, true);
+      } else if (mainWords.length === 0) {
+        c.words = fillChannel(bgWords, true, true);
+      } else {
+        const filledMain = fillChannel(mainWords, false, true);
+        const filledBg = fillChannel(bgWords, true, false);
+        c.words = [...filledMain, ...filledBg].sort((a, b) => a.startMs - b.startMs);
+      }
+    }
+  });
+}
+
 // ── Exporters ──
 function exportAs(cues, format, durationMs, options = {}) {
   // Deep copy all cues
   const exportCues = JSON.parse(JSON.stringify(cues));
+  const autoBlankWords = !!options.autoBlankWords;
 
   // Clean text: collapse all whitespace
   exportCues.forEach(c => {
     c.text = (c.text || "").replace(/\s+/g, ' ').trim();
     if (c.words) {
       c.words.forEach(w => {
-        w.text = (w.text || "").trim();
+        w.text = isGhostWord(w) ? "" : (w.text || "").trim();
       });
+      if (!autoBlankWords) {
+        c.words = c.words.filter(w => !isGhostWord(w));
+      }
     }
   });
+
+  if (autoBlankWords) {
+    fillExportBlankWords(exportCues);
+  }
 
   const metadata = options.metadata || {};
 
   switch(format) {
-    case 'lrc': return stringifyLRC(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
+    case 'lrc': return stringifyLRC(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
     case 'lrc_multi': return stringifyLRCMulti(exportCues, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
-    case 'lrc_enhanced': return stringifyLRC(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
-    case 'lrc_enhanced_testing': return stringifyLRCTesting(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
+    case 'lrc_enhanced': return stringifyLRC(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
+    case 'lrc_enhanced_testing': return stringifyLRCTesting(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
     case 'srt': return stringifySRT(exportCues, {metadata});
     case 'vtt': return stringifyVTT(exportCues, false, {metadata, durationMs});
     case 'vtt_karaoke': return stringifyVTT(exportCues, true, {metadata, durationMs});
     case 'ass': return stringifyASS(exportCues, false, durationMs, {metadata});
     case 'ass_karaoke': return stringifyASS(exportCues, true, durationMs, {metadata});
-    case 'ttml': return stringifyTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
-    case 'ttml_karaoke': return stringifyTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
-    case 'apple_ttml': return stringifyAppleTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
-    case 'apple_ttml_karaoke': return stringifyAppleTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
-    case 'applejson': return stringifyAppleJSON(exportCues, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
-    case 'ttml_apple': return stringifyAppleTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
-    case 'ttml_apple_karaoke': return stringifyAppleTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, metadata});
+    case 'ttml': return stringifyTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
+    case 'ttml_karaoke': return stringifyTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
+    case 'apple_ttml': return stringifyAppleTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
+    case 'apple_ttml_karaoke': return stringifyAppleTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
+    case 'applejson': return stringifyAppleJSON(exportCues, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
+    case 'ttml_apple': return stringifyAppleTTML(exportCues, false, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
+    case 'ttml_apple_karaoke': return stringifyAppleTTML(exportCues, true, durationMs, {autoEmptyLines: options.autoEmptyLines, autoBlankWords, metadata});
     case 'srv1': return stringifySRV1(exportCues);
     case 'srv2': return stringifySRV2(exportCues);
     case 'srv3': return stringifySRV3(exportCues);
@@ -2881,9 +3259,9 @@ function exportAs(cues, format, durationMs, options = {}) {
       }))
     }, null, 2);
     case 'json3': return stringifyJSON3(exportCues);
-    case 'lyricsfile': return stringifyLyricsFile(exportCues, durationMs, {metadata});
-    case 'lyricsfile_yaml': return stringifyLyricsFile(exportCues, durationMs, {metadata});
-    case 'yaml': return stringifyLyricsFile(exportCues, durationMs, {metadata});
+    case 'lyricsfile': return stringifyLyricsFile(exportCues, durationMs, {metadata, autoBlankWords});
+    case 'lyricsfile_yaml': return stringifyLyricsFile(exportCues, durationMs, {metadata, autoBlankWords});
+    case 'yaml': return stringifyLyricsFile(exportCues, durationMs, {metadata, autoBlankWords});
     case 'txt_parts': return stringifyTXT(exportCues, { ...options, metadata, includeSongParts: true });
     case 'txt_plain': return stringifyTXT(exportCues, { ...options, metadata, includeSongParts: false });
     case 'txt': return stringifyTXT(exportCues, { ...options, metadata, includeSongParts: options.includeSongParts !== undefined ? options.includeSongParts : false });
@@ -2894,6 +3272,7 @@ function exportAs(cues, format, durationMs, options = {}) {
 
 function stringifyLyricsFile(cues, durationMs, options = {}) {
   const metadata = options.metadata || {};
+  const autoBlankWords = !!options.autoBlankWords;
   let yaml = `version: "1.0"\nmetadata:\n`;
   yaml += `  title: "${(metadata.title || "").replace(/"/g, '\\"')}"\n`;
   yaml += `  artist: "${(metadata.artist || "").replace(/"/g, '\\"')}"\n`;
@@ -2907,11 +3286,11 @@ function stringifyLyricsFile(cues, durationMs, options = {}) {
     yaml += `  - text: "${cleanText.replace(/"/g, '\\"')}"\n`;
     yaml += `    words:\n`;
     if (c.words && c.words.length) {
-      const validWords = c.words.filter(w => (w.text || "").trim().length > 0 && w.text !== "\\");
+      const validWords = autoBlankWords ? c.words : c.words.filter(w => !isGhostWord(w));
       if (validWords.length > 0) {
         validWords.forEach((w, i) => {
-          let txt = w.text;
-          if (i < validWords.length - 1 && !txt.endsWith(' ')) txt += ' ';
+          let txt = isGhostWord(w) ? "" : w.text;
+          if (txt && i < validWords.length - 1 && !txt.endsWith(' ')) txt += ' ';
           yaml += `      - text: "${txt.replace(/"/g, '\\"')}"\n`;
           yaml += `        start_ms: ${Math.round(w.startMs)}\n`;
           if (w.endMs !== undefined && w.endMs !== null && w.endMs > w.startMs) {
@@ -2985,7 +3364,7 @@ function downloadFile(content, filename) {
 function isAppleJSONContent(str) {
   if (!str) return false;
   try {
-    const p = typeof str === 'string' ? JSON.parse(str) : str;
+    const p = typeof str === 'string' ? JSON.parse(str.replace(/^\uFEFF/, '')) : str;
     if (p && typeof p === 'object' && !Array.isArray(p)) {
       if (p.type === 'Syllable' || p.type === 'Line') return true;
       if (p.ttmlContent && typeof p.ttmlContent === 'string' && p.ttmlContent.includes('<tt')) return true;
@@ -3022,7 +3401,7 @@ function msToAppleTTMLTime(ms) {
 function parseAppleJSON(content) {
   let data;
   try {
-    data = typeof content === 'string' ? JSON.parse(content) : content;
+    data = typeof content === 'string' ? JSON.parse(content.replace(/^\uFEFF/, '')) : content;
   } catch(e) {
     return [];
   }
@@ -3137,6 +3516,7 @@ function parseAppleJSON(content) {
 
 function stringifyAppleJSON(cues, durationMs, options = {}) {
   const metadata = options.metadata || {};
+  const autoBlankWords = !!options.autoBlankWords;
   let songwriters = metadata.songwriters || metadata.appleSongwriters || [];
   if (typeof songwriters === 'string') {
     songwriters = songwriters.split('\n').map(s=>s.trim()).filter(Boolean);
@@ -3192,8 +3572,12 @@ function stringifyAppleJSON(cues, durationMs, options = {}) {
     let bgWords = [];
 
     if (c.words && c.words.length > 0) {
-      const validWords = c.words.filter(w => (w.text || "").trim().length > 0 && w.text !== "\\");
-      const wordsToExport = validWords.length > 0 ? validWords : c.words;
+      const wordsToExport = autoBlankWords
+        ? c.words
+        : (() => {
+            const validWords = c.words.filter(w => !isGhostWord(w));
+            return validWords.length > 0 ? validWords : c.words;
+          })();
 
       if (isCueBg) {
         bgWords = wordsToExport;
@@ -3230,7 +3614,7 @@ function stringifyAppleJSON(cues, durationMs, options = {}) {
         let isPart = false;
         if (w.part !== undefined) {
           isPart = !!w.part;
-        } else if (refLineText && wIdx < wList.length - 1) {
+        } else if (clean && refLineText && wIdx < wList.length - 1) {
           const foundIdx = refLineText.indexOf(clean, cursor);
           if (foundIdx !== -1) {
             const afterIdx = foundIdx + clean.length;
@@ -3290,7 +3674,7 @@ function stringifyAppleJSON(cues, durationMs, options = {}) {
       }
     }
     const lastW = words[words.length - 1];
-    if (lastW && lastW.endtime) {
+    if (lastW && lastW.text !== '' && lastW.endtime) {
       str += `<${msToLrc(lastW.endtime)}>`;
     }
     return str;
@@ -3374,10 +3758,15 @@ function stringifyAppleJSON(cues, durationMs, options = {}) {
       if (item.backgroundText.length > 0) {
         if (item.text.length > 0) ttml += ' ';
         ttml += `<span ttm:role="x-bg">`;
+        const firstRealIdx = item.backgroundText.findIndex(bw => bw.text !== '');
+        let lastRealIdx = -1;
+        for (let k = item.backgroundText.length - 1; k >= 0; k--) {
+          if (item.backgroundText[k].text !== '') { lastRealIdx = k; break; }
+        }
         item.backgroundText.forEach((w, wIdx) => {
           let text = w.text;
-          if (wIdx === 0 && !text.startsWith('(')) text = '(' + text;
-          if (wIdx === item.backgroundText.length - 1 && !text.endsWith(')')) text = text + ')';
+          if (wIdx === firstRealIdx && !text.startsWith('(')) text = '(' + text;
+          if (wIdx === lastRealIdx && !text.endsWith(')')) text = text + ')';
           ttml += `<span begin="${msToAppleTTMLTime(w.timestamp)}" end="${msToAppleTTMLTime(w.endtime)}">${escapeXML(text)}</span>`;
           if (!w.part && wIdx < item.backgroundText.length - 1) {
             ttml += ' ';

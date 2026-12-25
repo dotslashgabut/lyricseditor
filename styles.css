@@ -203,6 +203,11 @@ html, body {
     color: var(--text-muted);
 }
 
+.view-mode-toggle .btn:not(.active):hover {
+    color: var(--text-main);
+    background: var(--bg-panel-hover);
+}
+
 .view-mode-toggle .btn.active {
     background: var(--accent);
     color: #fff;
@@ -360,6 +365,38 @@ html, body {
     font-size: 11px;
     text-transform: uppercase;
     letter-spacing: 1px;
+}
+
+.timeline-title {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.timeline-title-inner {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.header-action-btns {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+#file-info-display {
+    display: flex;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-muted);
+    align-items: center;
+    border-left: 1px solid var(--border);
+    padding-left: 10px;
+    flex-shrink: 0;
 }
 
 .timeline-controls {
@@ -530,6 +567,8 @@ html, body {
 .add-line-wrapper {
     display: flex;
     justify-content: center;
+    align-items: center;
+    gap: 8px;
     margin: -6px 0;
     opacity: 0;
     transition: opacity 0.2s ease;
@@ -541,7 +580,8 @@ html, body {
     display: none !important;
 }
 
-.add-line-wrapper:hover {
+.add-line-wrapper:hover,
+.add-line-wrapper:focus-within {
     opacity: 1;
 }
 
@@ -1648,7 +1688,8 @@ select:focus-visible {
 
 /* ── Add-line affordance: subtly visible ── */
 .add-line-wrapper { opacity: 0.18; }
-.add-line-wrapper:hover { opacity: 1; }
+.add-line-wrapper:hover,
+.add-line-wrapper:focus-within { opacity: 1; }
 
 /* ── Search match counter ── */
 #search-count {
@@ -2158,4 +2199,213 @@ body.show-drop-overlay .drop-overlay {
     }
     #btn-allow-overlap span { display: none !important; }
     #btn-allow-overlap i { margin: 0 !important; font-size: 14px !important; }
+}
+
+/* Keep the toolbar from clipping Export when both Overlap and Transcribe labels appear (1441–1560px) */
+@media (min-width: 1441px) and (max-width: 1560px) {
+    .toolbar {
+        padding-left: 12px;
+        padding-right: 12px;
+        gap: 6px;
+    }
+    .toolbar-left,
+    .toolbar-right {
+        gap: 5px;
+    }
+    .toolbar-center {
+        display: none;
+    }
+    .logo {
+        margin-right: 4px;
+    }
+    #btn-split-header,
+    #btn-merge-header,
+    #btn-smart-merge-header,
+    #btn-smart-replace-header {
+        width: 32px;
+        padding: 0;
+        justify-content: center;
+    }
+    .toolbar .btn.tool-btn:not(#btn-split-header):not(#btn-merge-header):not(#btn-smart-merge-header):not(#btn-smart-replace-header) {
+        padding: 6px 10px;
+        gap: 6px;
+    }
+}
+
+/* ── Desktop Timeline Header Adaptive Layout (>= 1280px) ── */
+@media (min-width: 1201px) and (max-width: 1279px) {
+    .search-box {
+        width: 120px;
+    }
+}
+
+@media (min-width: 1280px) {
+    .timeline-header {
+        flex-wrap: nowrap;
+        gap: 8px;
+        min-width: 0;
+    }
+
+    /* Flatten wrappers into direct flex items so search-box and file-info-display share remaining width with zero overlap */
+    .timeline-title,
+    .timeline-title-inner {
+        display: contents;
+    }
+
+    .timeline-title-inner > label[for="check-all-lines"] {
+        flex: 0 0 auto;
+        white-space: nowrap;
+    }
+
+    .search-box {
+        flex: 1 1 140px;
+        width: auto;
+        min-width: 100px;
+        max-width: 240px;
+    }
+
+    .header-action-btns {
+        flex: 0 0 auto;
+        flex-wrap: nowrap;
+        gap: 5px;
+        margin-right: auto;
+    }
+
+    .header-action-btns > .btn {
+        white-space: nowrap;
+        flex-shrink: 0;
+    }
+
+    .timeline-controls {
+        flex-wrap: nowrap !important;
+        flex-shrink: 0;
+    }
+
+    #file-info-display {
+        flex: 0 1 auto;
+        min-width: 0;
+        max-width: 270px;
+        gap: 6px;
+        padding-left: 8px;
+        white-space: nowrap;
+        overflow: hidden;
+    }
+
+    #audio-filename-display,
+    #lyrics-filename-display {
+        flex: 0 1 auto;
+        min-width: 0;
+        max-width: 100%;
+    }
+
+    #file-info-display .fname {
+        flex: 1 1 auto;
+        min-width: 30px;
+        max-width: 110px;
+    }
+}
+
+@media (min-width: 1441px) {
+    .timeline-header {
+        gap: 10px;
+    }
+
+    .header-action-btns {
+        gap: 6px;
+    }
+
+    .search-box {
+        flex: 1 1 220px;
+        min-width: 140px;
+        max-width: 360px;
+    }
+
+    #file-info-display {
+        max-width: 460px;
+        gap: 8px;
+        padding-left: 10px;
+    }
+
+    #file-info-display .fname {
+        max-width: 200px;
+    }
+}
+
+/* ── Quick Split Line (Hover Scissors Between Word Blocks) ── */
+.quick-split-guide {
+    position: fixed;
+    width: 0;
+    border-left: 1.5px dashed rgba(255, 107, 0, 0.8);
+    pointer-events: none;
+    z-index: 119;
+    opacity: 0;
+    transition: opacity 0.12s ease, border-color 0.12s ease, filter 0.12s ease;
+    transform: translateX(-0.75px);
+}
+
+.quick-split-guide.visible {
+    opacity: 1;
+}
+
+.quick-split-guide.armed {
+    border-left-color: var(--accent);
+    filter: drop-shadow(0 0 4px rgba(255, 107, 0, 0.7));
+}
+
+.quick-split-btn {
+    position: fixed;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--bg-panel);
+    border: 1px solid var(--accent);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    cursor: pointer;
+    z-index: 120;
+    padding: 0;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(-50%) scale(0.82);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 107, 0, 0.18);
+    transition: opacity 0.12s ease, transform 0.12s ease, background-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+}
+
+/* Seamless hover bridge downward toward the word-block boundary */
+.quick-split-btn::after {
+    content: '';
+    position: absolute;
+    left: -8px;
+    right: -8px;
+    top: -6px;
+    bottom: -10px;
+}
+
+.quick-split-btn.visible {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(-50%) scale(1);
+}
+
+.quick-split-btn.visible:hover,
+.quick-split-btn.visible:focus-visible {
+    background: var(--accent);
+    color: #fff;
+    transform: translateX(-50%) scale(1.12);
+    box-shadow: 0 4px 14px rgba(255, 107, 0, 0.5);
+    outline: none;
+}
+
+.quick-split-btn.compact {
+    width: 20px;
+    height: 20px;
+    font-size: 9px;
+}
+
+.quick-split-btn i {
+    pointer-events: none;
+    line-height: 1;
 }
