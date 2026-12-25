@@ -567,6 +567,8 @@ html, body {
 .add-line-wrapper {
     display: flex;
     justify-content: center;
+    align-items: center;
+    gap: 8px;
     margin: -6px 0;
     opacity: 0;
     transition: opacity 0.2s ease;
@@ -578,7 +580,8 @@ html, body {
     display: none !important;
 }
 
-.add-line-wrapper:hover {
+.add-line-wrapper:hover,
+.add-line-wrapper:focus-within {
     opacity: 1;
 }
 
@@ -1685,7 +1688,8 @@ select:focus-visible {
 
 /* ── Add-line affordance: subtly visible ── */
 .add-line-wrapper { opacity: 0.18; }
-.add-line-wrapper:hover { opacity: 1; }
+.add-line-wrapper:hover,
+.add-line-wrapper:focus-within { opacity: 1; }
 
 /* ── Search match counter ── */
 #search-count {

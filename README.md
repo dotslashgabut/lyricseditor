@@ -30,6 +30,7 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - **Real-Time Waveform Background**: Visualizes audio peaks directly behind word blocks for ultra-precise timing.
     - Drag edges to resize or drag the center to move words.
     - **Quick Split Line**: Hover between word blocks to split a line at that boundary with an inline scissors button.
+    - **Quick Merge Lines**: Hover between two consecutive lines and click the inline merge button next to **+** to merge them together.
     - **Horizontal Auto-Follow**: When expanded (`1x`–`4x` via **A**), the timeline smoothly follows active word blocks and the playhead during playback.
     - Automatic gap filling and overlapping prevention, with an **Overlap Mode** toggle for when lines are meant to overlap (e.g. duets and background vocals).
     - Set a line's exact start/end in the Edit Line popup (`HH:MM:SS.xxx`), and optionally **Distribute Words by Letters** on apply.
@@ -44,6 +45,7 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - **Background Vocals**: Convert BG Vocals to Main Lines, Remove Background Vocals.
     - **Word Tools**: Auto-Generate Word Timings, Fill Gaps, Convert Word Blocks to Lines (including ghost blocks to empty lines), Convert Empty Lines to Ghost Words, Convert Ghost Words to Empty Lines, Convert Ghost Words to Empty Lines (≥ 1s), Convert Ghost Words to Empty Lines (≥ ms)..., Remove Word Overlaps, Remove Empty Words, Compact Whitespace, Clear Word Timings, Merge Words in Lines, Split Words in Lines, Join Words (No Spaces), Distribute Words Evenly, Distribute Words by Letters.
     - **Text Formatting**: Change Case (Title, Sentence, Upper, Lower), Remove Punctuation.
+    - **Line Attributes**: Set Song Part, Set Vocal Agent, Set Background Voice (for selected lines).
     - **Hot Fix**: One-click cleanup (compact whitespace, remove empty words, fill gaps).
 - **Visual Feedback**:
     - **Word-Block Highlighting**: Words illuminate in real-time as the playback cursor passes over them, ensuring perfect synchronization.
@@ -169,6 +171,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | **H** | Open Find & Replace |
 | **T** | Open Global Time Shift modal |
 | **F** | **Hot Fix** (One-click cleanup: compact, remove empty, fill gaps) |
+| **B** | **Quick Transcribe** (Open Local API Transcribe popup) |
 | **G** | **Jump to Line Number** |
 | **W** | **Jump to Word Number** |
 | **D** | Toggle Default / Compact View Mode |
@@ -236,7 +239,8 @@ These advanced tools are designed to fix one of the most common issues in lyric 
   - **Isolated per-provider state**: switching between the *Cohere Transcribe 2* and *WhisperX Local* tabs keeps each provider's Preview, Raw JSON, Stats, Warnings, and elapsed time separate (including when importing Raw JSON).
   - Built-in audio preview (defaults to the loaded editor audio, drop/browse another audio/video file, or **record directly from your microphone** with device selector, refresh, and live timer) with real-time synced word & line highlighting (`requestAnimationFrame`), dimmed past words, click-to-seek on preview lines/words, toggleable auto-scroll, word filter highlighting, line/word timestamp toggles, Raw JSON tab with copy/import, and **Ctrl+Enter** to run.
   - **Load Audio / Mic into Editor**: when using a custom file or microphone recording, click **To Editor** in the Audio Input card to replace only the editor's audio, or click **Load Mic + Result** / **Load Audio + Result** (left of *Load into Editor*) in the footer to replace both the editor's audio and lyrics in one step.
-  - **Quick Transcribe** (icon-only microphone button right of *Hot Fix*): opens a confirmation dialog summarizing your saved provider, URL, and audio (with *Configure...* keeping the Quick Transcribe popup open underneath so closing settings with `×`, *Close*, or `Esc` returns straight to it with refreshed info). Clicking *Continue* runs in the background with a compact floating **progress & Abort** widget below the toolbar and a spinner on the toolbar button (the full config modal is only opened if no audio is loaded yet).
+  - **Reset Defaults**: footer button to reset provider, connection URLs, API key, model, parameters, line formatting, and preview toggles back to defaults (with confirmation) while keeping loaded audio, lyrics, and results.
+  - **Quick Transcribe** (microphone button right of *Hot Fix*, shortcut **`B`**): opens a confirmation dialog summarizing your saved provider, URL, and audio (with *Configure...* keeping the Quick Transcribe popup open underneath so closing settings with `×`, *Close*, or `Esc` returns straight to it with refreshed info). Clicking *Continue* runs in the background with a compact floating **progress & Abort** widget below the toolbar and a spinner on the toolbar button (the full config modal is only opened if no audio is loaded yet).
   - Proper modal stacking and `Esc` handling: pressing `Esc` closes only the topmost popup (*Import Raw JSON* → *Local API Transcribe* → *Quick Transcribe*).
 - **Raw JSON Import (Cohere / WhisperX)**:
   - New **Import Raw JSON (Cohere / WhisperX)...** modal (paste, browse, or drag-and-drop `.json`) with **Preview & Format** (opens in the matching provider tab of the transcription preview so you can tune line-break rules first) or **Load Direct**.
@@ -247,6 +251,9 @@ These advanced tools are designed to fix one of the most common issues in lyric 
   - **Quick Break: Max Words / Line...**: opens a compact popup to enter a custom word limit (`2`–`40`, with quick presets `4`, `6`, `8`, `10`, `12` and live split count preview) and splits only lines exceeding that limit while keeping all existing line breaks untouched.
 - **Quick Split Line (Hover Scissors)**:
   - On non-touch devices, hovering between word blocks displays a dashed cut guide and a circular scissors button to split the line at that exact boundary in one click (supports overlapping main/`x-bg` lines and undo).
+- **Quick Merge Lines**:
+  - Added an inline merge button right next to the **+** (**Add new line here**) button between two consecutive lines, letting you merge adjacent lines in one click without checking their boxes first.
+  - Reuses the same merge logic as *Merge Selected Lines* (preserving word timings, background vocals, and undo/redo), is omitted before the first line and after the last line, stays hidden during search, and appears on hover or keyboard focus.
 - **Multi-File Loader (`~` / `` ` `` shortcut)**:
   - Press **`~`** or the backquote key (`` ` ``) to open a multi-select file picker and load audio/video + lyrics together (uses the same validation rules as drag-and-drop).
 - **Single View Mode Toggle & Shortcut Updates**:
@@ -267,6 +274,12 @@ These advanced tools are designed to fix one of the most common issues in lyric 
   - Clearing the timeline now also resets and hides the low-confidence flagged word indicator.
   - **Full Lyrics Preview**: added **`Home` / `End`** (first/last line) and **`PgUp` / `PgDn`** (±5 lines) keyboard shortcuts, integer-rounded lyrics viewport bounds for crisper compositing, higher DPR cap (`3`), and max canvas dimension increased to `4096`.
   - Fixed `jumpLines` clamping when jumping forward while before the first line.
+- **Individual Line Attributes Tools (Selected Lines)** (*Tools → Line Attributes*):
+  - Added three dedicated tools so you can batch-edit each attribute independently on checked lines (shows a warning toast if no lines are selected, keeps your selection after applying, and supports undo/redo):
+    - **Set Song Part...**: Set or clear `songPart` (`itunes:song-part`) using standard presets (`Verse`, `Chorus`, `Bridge`, `Intro`, `Outro`, `Pre-Chorus`, `Hook`, `Solo`) or a custom name, without touching `agent` or background-vocal flags. Pre-fills when all selected lines match, and includes an optional **Also apply to subsequent lines (until next part)** checkbox (off by default).
+    - **Set Vocal Agent...**: Set or clear `agent` (`ttm:agent`) on selected lines and their word blocks, listing agents from Metadata Editor plus any extra agent IDs already present on the selected lines, without touching `songPart` or background-vocal flags.
+    - **Set Background Voice...**: One-click actions to **Set as Background Vocal** (`x-bg`), **Set as Main Vocal** (clears `x-bg` and stale `bgPos`), or **Toggle Background / Main** per line, without touching `songPart` or `agent`.
+  - Global keyboard shortcuts now ignore `<select>` elements so typing or using arrow keys inside dropdowns no longer triggers editor shortcuts.
 
 ### v0.1.5
 

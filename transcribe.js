@@ -866,9 +866,11 @@
         const runTopBtn = el('tr-btn-run-top');
         const abortBtn = el('tr-btn-abort');
         const abortTopBtn = el('tr-btn-abort-top');
+        const resetBtn = el('tr-btn-reset');
         const qtAbortBtn = el('qt-prog-abort');
         const quickBtn = el('btn-quick-transcribe');
         if (runBtn) runBtn.disabled = running;
+        if (resetBtn) resetBtn.disabled = running;
         if (runTopBtn) {
             runTopBtn.disabled = running;
             runTopBtn.classList.toggle('tr-hidden', running);
@@ -891,7 +893,7 @@
             quickBtn.classList.toggle('is-busy', running);
             quickBtn.title = running
                 ? 'Transcribing... click to view progress / abort'
-                : 'Quick Transcribe (Local API: Cohere / WhisperX)';
+                : 'Quick Transcribe (Local API: Cohere / WhisperX) (B)';
             quickBtn.innerHTML = running
                 ? '<i class="fas fa-spinner fa-spin"></i> <span>Transcribe</span>'
                 : '<i class="fas fa-microphone"></i> <span>Transcribe</span>';
@@ -904,7 +906,7 @@
         if (cfg.provider === 'cohere') {
             label = cfg.cohere.mode === 'align' ? 'Run Forced Alignment' : 'Run Transcription';
         } else {
-            label = cfg.whisperx.task === 'translate' ? 'Start Translation' : 'Start Transcription';
+            label = cfg.whisperx.task === 'translate' ? 'Run Translation' : 'Run Transcription';
         }
         const runBtn = el('tr-btn-run');
         if (runBtn) runBtn.textContent = label;
@@ -1896,6 +1898,22 @@
         updateApplyButton();
     }
 
+    function resetTranscribeSettings() {
+        if (isRunning) return;
+        if (!confirm('Reset Local API Transcribe settings to defaults? (Provider, connection URLs, API key, model, parameters, line formatting, and preview toggles will be reset. Loaded audio, lyrics, and results will be kept.)')) {
+            return;
+        }
+        cfg = JSON.parse(JSON.stringify(DEFAULT_CFG));
+        lbOpts = { ...DEFAULT_LB, showPreview: lbOpts.showPreview };
+        saveCfg();
+        saveLbOpts();
+        if (el('tr-word-filter')) el('tr-word-filter').value = '';
+        syncTranscribeFormFromState();
+        syncResultViewForProvider();
+        checkHealth(false);
+        notify('Local API Transcribe settings reset to defaults.', 'info', 2500);
+    }
+
     function syncLineBreakControls() {
         const gapStr = lbOpts.pauseGap.toFixed(1);
         if (el('tr-lb-pause')) el('tr-lb-pause').value = gapStr;
@@ -2619,9 +2637,10 @@
             openTranscribeModal();
         };
 
-        // Transcribe modal close buttons
+        // Transcribe modal close & reset buttons
         if (el('tr-close-top')) el('tr-close-top').onclick = closeTranscribeModal;
         if (el('tr-btn-cancel-modal')) el('tr-btn-cancel-modal').onclick = closeTranscribeModal;
+        if (el('tr-btn-reset')) el('tr-btn-reset').onclick = resetTranscribeSettings;
 
         // Provider switch
         el('tr-prov-cohere').onclick = () => {

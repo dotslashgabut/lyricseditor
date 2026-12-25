@@ -598,7 +598,9 @@ function renderTimeline() {
             v0.1.6
         </div>
       </div>`;
-    statL.textContent=0;statW.textContent=0;return;
+    statL.textContent=0;statW.textContent=0;
+    updateSelectionCount();
+    return;
   }
   let tw=0;
   
@@ -861,8 +863,29 @@ container.onclick = (e) => {
 function createAddLineBtn(idx) {
   const wr = document.createElement('div');
   wr.className = 'add-line-wrapper';
-  wr.innerHTML = `<button class="add-line-btn" title="Add new line here"><i class="fas fa-plus"></i></button>`;
-  wr.querySelector('button').onclick = () => insertBlankLine(idx);
+
+  const addBtn = document.createElement('button');
+  addBtn.type = 'button';
+  addBtn.className = 'add-line-btn';
+  addBtn.title = 'Add new line here';
+  addBtn.setAttribute('aria-label', 'Add new line here');
+  addBtn.innerHTML = '<i class="fas fa-plus"></i>';
+  addBtn.onclick = () => insertBlankLine(idx);
+  wr.appendChild(addBtn);
+
+  if (idx > 0 && idx < lines.length) {
+    const prevLineId = lines[idx - 1].id;
+    const nextLineId = lines[idx].id;
+    const mergeBtn = document.createElement('button');
+    mergeBtn.type = 'button';
+    mergeBtn.className = 'add-line-btn merge-line-btn';
+    mergeBtn.title = `Merge lines ${idx} and ${idx + 1}`;
+    mergeBtn.setAttribute('aria-label', `Merge lines ${idx} and ${idx + 1}`);
+    mergeBtn.innerHTML = '<i class="fas fa-object-group"></i>';
+    mergeBtn.onclick = () => mergeLinesByIds([prevLineId, nextLineId]);
+    wr.appendChild(mergeBtn);
+  }
+
   return wr;
 }
 
@@ -2880,47 +2903,75 @@ $('tool-clear-session').onclick=()=>{
     }
 };
 
+function mergeLinesByIds(ids) {
+  const idSet = new Set(ids);
+  const selected = lines.filter(l => idSet.has(l.id));
+  if (selected.length < 2) return false;
+
+  const first = selected[0];
+  first.endMs = Math.max(...selected.map(l => l.endMs));
+  first.text = selected.map(l => (l.text || "").trim()).filter(t => t).join(' ');
+
+  const allocWordId = wordIdAllocator();
+  const allWords = [];
+  selected.forEach(l => {
+    if (l.words && l.words.length > 0) {
+      l.words.forEach(w => {
+        const newWord = { ...w };
+        if (allWords.length > 0 && !(newWord.isBackground || newWord.role === 'x-bg')) {
+          const prevWord = allWords[allWords.length - 1];
+          if (!(prevWord.isBackground || prevWord.role === 'x-bg') && prevWord.endMs < newWord.startMs) {
+            prevWord.endMs = newWord.startMs;
+          }
+        }
+        allWords.push(newWord);
+      });
+    } else {
+      const lIsBg = !!(l.isBackground || l.role === 'x-bg');
+      const trimmed = (l.text || '').trim();
+      const wordText = trimmed && trimmed !== '[Empty]'
+        ? (lIsBg ? stripOuterParentheses(trimmed) : trimmed)
+        : '';
+      if (allWords.length > 0 && !lIsBg) {
+        const prevWord = allWords[allWords.length - 1];
+        if (!(prevWord.isBackground || prevWord.role === 'x-bg') && prevWord.endMs < l.startMs) prevWord.endMs = l.startMs;
+      }
+      allWords.push({
+        id: allocWordId(),
+        text: wordText,
+        startMs: l.startMs,
+        endMs: l.endMs,
+        isBackground: lIsBg,
+        role: lIsBg ? 'x-bg' : null,
+        agent: l.agent || null
+      });
+    }
+  });
+  first.words = allWords;
+  const hasMainW = first.words.some(w => !w.isBackground && w.role !== 'x-bg');
+  const hasBgW = first.words.some(w => w.isBackground || w.role === 'x-bg');
+  const allPureBg = !hasMainW && hasBgW;
+  first.isBackground = allPureBg;
+  first.role = allPureBg ? 'x-bg' : null;
+  if (!(hasMainW && hasBgW)) {
+    autoFillWords([first]);
+  }
+  // If the merged result is purely blank, revert to empty line placeholder
+  normalizeLines([first]);
+  if (first.words && first.words.length > 0) {
+    first.text = formatLineDisplayText(first.words, isLinePureBackground(first));
+  }
+
+  lines = lines.filter(l => l.id === first.id || !idSet.has(l.id));
+  pushHistory();
+  renderTimeline();
+  return true;
+}
+
 function mergeSelectedLines() {
   const checks = Array.from(document.querySelectorAll('.line-checkbox:checked')).map(c => Number(c.dataset.id));
   if (checks.length > 1) {
-    const selected = lines.filter(l => checks.includes(l.id));
-    const first = selected[0], last = selected[selected.length - 1];
-    first.endMs = last.endMs;
-    first.text = selected.map(l => (l.text || "").trim()).filter(t => t).join(' ');
-
-    // Collect words from all selected lines
-    // Empty lines (no words, no text) become blank word blocks using line timestamps
-    const allWords = [];
-    selected.forEach(l => {
-      if (l.words && l.words.length > 0) {
-        l.words.forEach(w => {
-          const newWord = { ...w };
-          if (allWords.length > 0) {
-            const prevWord = allWords[allWords.length - 1];
-            if (prevWord.endMs < newWord.startMs) {
-              prevWord.endMs = newWord.startMs;
-            }
-          }
-          allWords.push(newWord);
-        });
-      } else {
-        // Preserve empty lines as blank words during merge
-        if (allWords.length > 0) {
-          const prevWord = allWords[allWords.length - 1];
-          if (prevWord.endMs < l.startMs) prevWord.endMs = l.startMs;
-        }
-        allWords.push({ id: Math.floor(Math.random() * 1000000), text: "", startMs: l.startMs, endMs: l.endMs });
-      }
-    });
-    first.words = allWords;
-    // Ensure the merged line's words cover the full duration without gaps
-    autoFillWords([first]);
-    // If the merged result is purely blank, revert to empty line placeholder
-    normalizeLines([first]);
-
-    lines = lines.filter(l => l.id === first.id || !checks.includes(l.id));
-    pushHistory();
-    renderTimeline();
+    mergeLinesByIds(checks);
   } else {
     showToast("Please select at least two lines to merge.", 'warning');
   }
@@ -4097,21 +4148,90 @@ $('tool-sync-line-words').onclick=()=>{lines.forEach(l=>{if(l.words&&l.words.len
 
 $('tool-format-text').onclick=()=>{$('tools-menu').classList.remove('open');$('format-text-modal').style.display='flex';};
 $('format-cancel').onclick=()=>$('format-text-modal').style.display='none';
-const applyFormat=(type)=>{const checks=document.querySelectorAll('.line-checkbox:checked');const sIds=Array.from(checks).map(c=>parseInt(c.dataset.id));const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;tgts.forEach(l=>{if(type==='upper')l.text=l.text.toUpperCase();else if(type==='lower')l.text=l.text.toLowerCase();else if(type==='title')l.text=l.text.split(' ').map(w=>w?w[0].toUpperCase()+w.slice(1).toLowerCase():'').join(' ');else if(type==='sentence')l.text=l.text?l.text[0].toUpperCase()+l.text.slice(1).toLowerCase():'';if(l.words&&l.words.length===l.text.split(' ').length){const ws=l.text.split(' ');l.words.forEach((w,i)=>w.text=ws[i]);}});pushHistory();renderTimeline();$('format-text-modal').style.display='none';};
+const applyFormat=(type)=>{
+  const fmtStr=(s)=>{
+    if(!s)return s;
+    if(type==='upper')return s.toUpperCase();
+    if(type==='lower')return s.toLowerCase();
+    if(type==='title')return s.split(' ').map(w=>{
+      if(!w)return '';
+      const m=w.match(/^(\(+)?(.*)$/);
+      const prefix=m[1]||'';
+      const rest=m[2]||'';
+      return prefix+(rest?rest[0].toUpperCase()+rest.slice(1).toLowerCase():'');
+    }).join(' ');
+    if(type==='sentence'){
+      const idx=s.search(/[^\s(]/);
+      if(idx===-1)return s;
+      return s.slice(0,idx)+s[idx].toUpperCase()+s.slice(idx+1).toLowerCase();
+    }
+    return s;
+  };
+  const checks=document.querySelectorAll('.line-checkbox:checked');
+  const sIds=Array.from(checks).map(c=>parseInt(c.dataset.id));
+  const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;
+  tgts.forEach(l=>{
+    if(l.words&&l.words.length>0){
+      let didFirstSentence=false;
+      l.words.forEach(w=>{
+        const wt=(w.text||'').trim();
+        if(!wt||wt==='\\')return;
+        if(type==='sentence'){
+          if(!didFirstSentence){w.text=fmtStr(w.text);didFirstSentence=true;}
+          else{w.text=w.text.toLowerCase();}
+        }else{
+          w.text=fmtStr(w.text);
+        }
+      });
+      l.text=formatLineDisplayText(l.words,isLinePureBackground(l));
+    }else{
+      l.text=fmtStr(l.text||'');
+    }
+  });
+  pushHistory();renderTimeline();$('format-text-modal').style.display='none';
+};
 $('format-title-case').onclick=()=>applyFormat('title');$('format-sentence-case').onclick=()=>applyFormat('sentence');$('format-uppercase').onclick=()=>applyFormat('upper');$('format-lowercase').onclick=()=>applyFormat('lower');
 
-$('tool-remove-punct').onclick=()=>{lines.forEach(l=>{l.text=l.text.replace(/[.,\/#!$%\^&\*;:{}=\-_`~()â™ª]/g,"");if(l.words)l.words.forEach(w=>w.text=w.text.replace(/[.,\/#!$%\^&\*;:{}=\-_`~()â™ª]/g,""));});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
+$('tool-remove-punct').onclick=()=>{
+  const punctRe=/[.,\/#!$%\^&\*;:{}=\-_`~()â™ª]/g;
+  lines.forEach(l=>{
+    if(l.words&&l.words.length>0){
+      l.words.forEach(w=>w.text=(w.text||'').replace(punctRe,""));
+      l.text=formatLineDisplayText(l.words,isLinePureBackground(l));
+    }else{
+      const isBg=!!(l.isBackground||l.role==='x-bg');
+      const cleaned=(l.text||'').replace(punctRe,"");
+      l.text=isBg&&cleaned.trim()?ensureParentheses(cleaned.trim()):cleaned;
+    }
+  });
+  pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
+};
 $('tool-clear-words').onclick=()=>{lines.forEach(l=>l.words=[]);pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
 $('tool-distribute-words').onclick=()=>{const checks=document.querySelectorAll('.line-checkbox:checked');const sIds=Array.from(checks).map(c=>parseInt(c.dataset.id));const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;tgts.forEach(l=>{if(l.words&&l.words.length){const p=(l.endMs-l.startMs)/l.words.length;l.words.forEach((w,i)=>{w.startMs=Math.round(l.startMs+p*i);w.endMs=Math.round(l.startMs+p*(i+1));});}});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
 $('tool-merge-words-in-lines').onclick=()=>{
   const checks=document.querySelectorAll('.line-checkbox:checked');
   const sIds=Array.from(checks).map(c=>Number(c.dataset.id));
   const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;
+  const allocWordId=wordIdAllocator();
   tgts.forEach(l=>{
     if(l.words && l.words.length > 0){
-      const startMs = l.words[0].startMs;
-      const endMs = l.words[l.words.length - 1].endMs;
-      l.words = [{ id: Math.floor(Math.random() * 1000000), text: l.text.trim(), startMs, endMs }];
+      const startMs = Math.min(...l.words.map(w => w.startMs));
+      const endMs = Math.max(...l.words.map(w => w.endMs));
+      const isBg = isLinePureBackground(l);
+      const formatted = formatLineDisplayText(l.words, isBg);
+      const mergedText = isBg ? stripOuterParentheses(formatted) : formatted;
+      l.isBackground = isBg;
+      l.role = isBg ? 'x-bg' : null;
+      l.words = [{
+        id: allocWordId(),
+        text: mergedText,
+        startMs,
+        endMs,
+        isBackground: isBg,
+        role: isBg ? 'x-bg' : null,
+        agent: l.agent || null
+      }];
+      l.text = formatLineDisplayText(l.words, isBg);
     }
   });
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
@@ -4121,12 +4241,28 @@ $('tool-join-words').onclick=()=>{
   const checks=document.querySelectorAll('.line-checkbox:checked');
   const sIds=Array.from(checks).map(c=>Number(c.dataset.id));
   const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;
+  const allocWordId=wordIdAllocator();
   tgts.forEach(l=>{
-    l.text = l.text.replace(/\s+/g, '');
     if(l.words && l.words.length > 0){
-        const startMs = l.words[0].startMs;
-        const endMs = l.words[l.words.length - 1].endMs;
-        l.words = [{ id: Math.floor(Math.random() * 1000000), text: l.text, startMs, endMs }];
+      const startMs = Math.min(...l.words.map(w => w.startMs));
+      const endMs = Math.max(...l.words.map(w => w.endMs));
+      const isBg = isLinePureBackground(l);
+      const rawJoined = l.words.map(w => (w.text || '').trim()).filter(t => t && t !== '\\').join('');
+      const joinedText = isBg ? rawJoined.replace(/^\(+/, '').replace(/\)+$/, '') : rawJoined;
+      l.isBackground = isBg;
+      l.role = isBg ? 'x-bg' : null;
+      l.words = [{
+        id: allocWordId(),
+        text: joinedText,
+        startMs,
+        endMs,
+        isBackground: isBg,
+        role: isBg ? 'x-bg' : null,
+        agent: l.agent || null
+      }];
+      l.text = formatLineDisplayText(l.words, isBg);
+    } else {
+      l.text = (l.text || '').replace(/\s+/g, '');
     }
   });
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
@@ -4975,36 +5111,52 @@ function mergeEmptyWordsInLine(l) {
       return true; // Keep valid blank durations for merging
   });
 
-  if(l.words.length < 2) return;
-
-  // 2. Pass 1: Merge blanks into previous word
-  const pass1 = [];
-  l.words.forEach(w => {
-    const t = (w.text || "").trim();
-    const isBlank = !t || t === "\\";
-    if(!isBlank) {
-      pass1.push({...w});
-    } else {
-      if(pass1.length > 0) {
-        pass1[pass1.length - 1].endMs = w.endMs;
-      } else {
-        pass1.push({...w, text: ""});
-      }
-    }
-  });
-
-  // 3. Pass 2: Merge leading blanks into the first real word
-  let finalWs = pass1;
-  const firstRealIdx = pass1.findIndex(w => (w.text || "").trim());
-  if (firstRealIdx !== -1 && firstRealIdx > 0) {
-      const startMs = pass1[0].startMs;
-      finalWs = pass1.slice(firstRealIdx);
-      finalWs[0].startMs = startMs;
+  if(l.words.length < 2) {
+    l.text = formatLineDisplayText(l.words, isLinePureBackground(l));
+    return;
   }
-  
-  l.words = finalWs;
-  // Sync the line text to the remaining words
-  l.text = l.words.map(w => w.text).join(' ').replace(/\s+/g, ' ').trim();
+
+  function mergeChannelBlanks(ws) {
+    if (ws.length < 2) return ws;
+    const pass1 = [];
+    ws.forEach(w => {
+      const t = (w.text || "").trim();
+      const isBlank = !t || t === "\\";
+      if (!isBlank) {
+        pass1.push({ ...w });
+      } else if (pass1.length > 0) {
+        pass1[pass1.length - 1].endMs = Math.max(pass1[pass1.length - 1].endMs, w.endMs);
+      } else {
+        pass1.push({ ...w, text: "" });
+      }
+    });
+    const firstRealIdx = pass1.findIndex(w => (w.text || "").trim());
+    if (firstRealIdx > 0) {
+      const startMs = pass1[0].startMs;
+      const sliced = pass1.slice(firstRealIdx);
+      sliced[0].startMs = Math.min(sliced[0].startMs, startMs);
+      return sliced;
+    }
+    return pass1;
+  }
+
+  const mainWs = l.words.filter(w => !w.isBackground && w.role !== 'x-bg');
+  const bgWs = l.words.filter(w => w.isBackground || w.role === 'x-bg');
+  if (mainWs.length > 0 && bgWs.length > 0) {
+    const startBg = bgWs.filter(w => w.bgPos === 'start');
+    const endBg = bgWs.filter(w => w.bgPos === 'end');
+    const otherBg = bgWs.filter(w => w.bgPos !== 'start' && w.bgPos !== 'end');
+    l.words = [
+      ...mergeChannelBlanks(startBg),
+      ...mergeChannelBlanks(mainWs),
+      ...mergeChannelBlanks(endBg),
+      ...mergeChannelBlanks(otherBg)
+    ];
+  } else {
+    l.words = mergeChannelBlanks(l.words);
+  }
+  // Sync the line text to the remaining words while preserving BG parentheses
+  l.text = formatLineDisplayText(l.words, isLinePureBackground(l));
 }
 
 $('tool-remove-empty').onclick=()=>{
@@ -5168,7 +5320,14 @@ $('fr-apply').onclick=()=>{
   const checks = document.querySelectorAll('.line-checkbox:checked');
   const selectedIds = Array.from(checks).map(c => Number(c.dataset.id));
   const targetLines = selectedIds.length ? lines.filter(l => selectedIds.includes(l.id)) : lines;
-  targetLines.forEach(l=>{l.text=l.text.split(f).join(r);if(l.words)l.words.forEach(w=>w.text=w.text.split(f).join(r));});
+  targetLines.forEach(l=>{
+    if(l.words && l.words.length > 0){
+      l.words.forEach(w=>{w.text=(w.text||'').split(f).join(r);});
+      l.text=formatLineDisplayText(l.words,isLinePureBackground(l));
+    }else{
+      l.text=(l.text||'').split(f).join(r);
+    }
+  });
   pushHistory();renderTimeline();$('find-replace-modal').style.display='none';
 };
 
@@ -5676,6 +5835,46 @@ function partitionBgWords(bgWords, mainWords) {
   return { startBg, endBg };
 }
 
+function isLinePureBackground(line) {
+  if (!line) return false;
+  if (!line.words || line.words.length === 0) {
+    return !!(line.isBackground || line.role === 'x-bg');
+  }
+  const isLineBg = !!(line.isBackground || line.role === 'x-bg');
+  const validWords = line.words.filter(w => w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\");
+  const hasMainWords = validWords.some(w => !w.isBackground && w.role !== 'x-bg');
+  const hasExplicitBgPos = validWords.some(w => (w.isBackground || w.role === 'x-bg') && (w.bgPos === 'start' || w.bgPos === 'end'));
+  return !hasMainWords && !hasExplicitBgPos && (isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg')));
+}
+
+function setLineBackgroundState(line, isBg) {
+  if (!line) return;
+  const flag = !!isBg;
+  line.isBackground = flag;
+  line.role = flag ? 'x-bg' : null;
+  if (line.words && line.words.length > 0) {
+    line.words.forEach(w => {
+      w.isBackground = flag;
+      w.role = flag ? 'x-bg' : null;
+      delete w.bgPos;
+      if (flag) {
+        const wt = (w.text || '').trim();
+        if (wt && wt !== '\\' && wt !== '[Empty]') {
+          const stripped = wt.replace(/^\(+/, '').replace(/\)+$/, '').trim();
+          if (stripped) w.text = stripped;
+        }
+      }
+    });
+    line.words.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    line.text = formatLineDisplayText(line.words, flag);
+  } else {
+    const trimmed = (line.text || '').trim();
+    if (trimmed && trimmed !== '[Empty]') {
+      line.text = flag ? ensureParentheses(stripOuterParentheses(trimmed)) : stripOuterParentheses(trimmed);
+    }
+  }
+}
+
 function separateLineWordsForEdit(line) {
   if (!line.words || line.words.length === 0) {
     const txt = (line.text || "").trim();
@@ -5685,12 +5884,10 @@ function separateLineWordsForEdit(line) {
     return { startBg: '', main: txt, endBg: '', isPureBg: false, startBgRange: null, endBgRange: null };
   }
 
-  const isLineBg = !!(line.isBackground || line.role === 'x-bg');
   const validWords = line.words.filter(w => (w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\"));
-  const hasMainWords = validWords.some(w => !w.isBackground && w.role !== 'x-bg');
   const hasExplicitBgPos = validWords.some(w => (w.isBackground || w.role === 'x-bg') && (w.bgPos === 'start' || w.bgPos === 'end'));
 
-  const allBg = !hasMainWords && !hasExplicitBgPos && (isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg')));
+  const allBg = isLinePureBackground(line);
 
   function formatMainWordList(arr) {
     return arr.map(w => {
@@ -5720,7 +5917,7 @@ function separateLineWordsForEdit(line) {
   }
 
   const mainWords = line.words.filter(w => !w.isBackground && w.role !== 'x-bg');
-  const bgWords = line.words.filter(w => (w.isBackground || w.role === 'x-bg') && (w.text || "").trim() !== "\\");
+  const bgWords = line.words.filter(w => w.isBackground || w.role === 'x-bg');
 
   if (bgWords.length === 0) {
     return { startBg: '', main: formatMainWordList(mainWords), endBg: '', isPureBg: false, startBgRange: null, endBgRange: null };
@@ -6239,12 +6436,15 @@ $('et-apply').onclick = () => {
   }
 
   const allocWordId = wordIdAllocator();
-  const wasLineBg = !!(editingLine.isBackground || editingLine.role === 'x-bg');
+  const wasLineBg = isLinePureBackground(editingLine);
   const hasDedicatedBgSection = (showStart && startVal.length > 0) || (showEnd && endVal.length > 0) || showStart || showEnd;
   const mainIsPureBg = wasLineBg && !hasDedicatedBgSection && isEntirelyParenthesized(mainVal);
+  const effectiveMainVal = (wasLineBg && hasDedicatedBgSection && isEntirelyParenthesized(mainVal))
+    ? stripOuterParentheses(mainVal)
+    : mainVal;
 
   const startTokens = parseBgBoxTokens(startVal);
-  const mainTokens = mainIsPureBg ? parseBgBoxTokens(mainVal) : parseMainBoxTokens(mainVal);
+  const mainTokens = mainIsPureBg ? parseBgBoxTokens(mainVal) : parseMainBoxTokens(effectiveMainVal);
   const endTokens = parseBgBoxTokens(endVal);
 
   const newTokens = [];
@@ -6263,14 +6463,9 @@ $('et-apply').onclick = () => {
     return;
   }
 
-  const hasBgWords = editingLine.words && editingLine.words.some(w => w.isBackground || w.role === 'x-bg');
-  const isLineOrBg = wasLineBg || hasBgWords || hasDedicatedBgSection;
-
   let oldWords = [];
   if (editingLine.words && editingLine.words.length > 0) {
-    oldWords = isLineOrBg
-      ? editingLine.words.filter(w => w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\")
-      : editingLine.words;
+    oldWords = editingLine.words;
   } else {
     const fallbackSrc = wasLineBg ? stripOuterParentheses(editingLine.text || '') : (editingLine.text || '').trim();
     const fallbackToks = fallbackSrc.split(/\s+/).filter(Boolean);
@@ -7246,7 +7441,7 @@ window.addEventListener('keydown', e => {
     return;
   }
 
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
 
   // Handle Alt key combinations (e.g. Alt+N / Alt+P for flagged low-confidence words)
   if (e.altKey && !isMod) {
@@ -7299,6 +7494,11 @@ window.addEventListener('keydown', e => {
     if (e.key === 'h' || e.key === 'H') { e.preventDefault(); $('tool-find-replace').click(); }
     if (e.key === 't' || e.key === 'T') { e.preventDefault(); $('tool-shift-time').click(); }
     if (e.key === 'f' || e.key === 'F') { e.preventDefault(); $('btn-hotfix').click(); }
+    if ((e.key === 'b' || e.key === 'B') && !e.altKey && !e.repeat) {
+        e.preventDefault();
+        const qtBtn = $('btn-quick-transcribe');
+        if (qtBtn) qtBtn.click();
+    }
     if (e.key === 'g' || e.key === 'G') { 
         e.preventDefault(); 
         $('jump-line-input').value = '';
@@ -7976,37 +8176,59 @@ window.getLyricsPreviewContext = () => ({ lines, currentTime, duration, isPlayin
 
 // Line Attributes Modal Controller
 let attrEditingLine = null;
+const STANDARD_SONG_PARTS = ['Verse', 'Chorus', 'Bridge', 'Intro', 'Outro', 'Pre-Chorus', 'Hook', 'Solo'];
 
-function openLineAttrModal(line) {
-  attrEditingLine = line;
-  
-  const selectPart = $('line-attr-song-part');
-  const customWrapper = $('line-attr-custom-part-wrapper');
-  const customInput = $('line-attr-custom-part');
-  
-  const partVal = line.songPart || '';
-  const standardParts = ['Verse', 'Chorus', 'Bridge', 'Intro', 'Outro', 'Pre-Chorus', 'Hook', 'Solo'];
-  if (partVal === '') {
-    selectPart.value = '';
-    customWrapper.style.display = 'none';
-  } else if (standardParts.includes(partVal)) {
-    selectPart.value = partVal;
-    customWrapper.style.display = 'none';
-  } else {
-    selectPart.value = 'custom';
-    customInput.value = partVal;
-    customWrapper.style.display = 'flex';
-  }
-  
-  const selectAgent = $('line-attr-agent');
-  selectAgent.innerHTML = '<option value="">None</option>';
+function populateAgentSelect(selectEl, extraAgentIds = [], emptyLabel = 'None') {
+  selectEl.innerHTML = '';
+  const noneOpt = document.createElement('option');
+  noneOpt.value = '';
+  noneOpt.textContent = emptyLabel;
+  selectEl.appendChild(noneOpt);
+
+  const seen = new Set();
   const metaAgents = (window.appMetadata && window.appMetadata.agents) ? window.appMetadata.agents : [];
   metaAgents.forEach(a => {
+    if (!a || !a.id || seen.has(a.id)) return;
+    seen.add(a.id);
     const opt = document.createElement('option');
     opt.value = a.id;
     opt.textContent = `${a.id} (${a.name || 'Vocalist'})`;
-    selectAgent.appendChild(opt);
+    selectEl.appendChild(opt);
   });
+
+  extraAgentIds.forEach(id => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const opt = document.createElement('option');
+    opt.value = id;
+    opt.textContent = id;
+    selectEl.appendChild(opt);
+  });
+}
+
+function setSongPartInputs(selectEl, customWrapper, customInput, partVal) {
+  const val = partVal || '';
+  if (val === '') {
+    selectEl.value = '';
+    customWrapper.style.display = 'none';
+    customInput.value = '';
+  } else if (STANDARD_SONG_PARTS.includes(val)) {
+    selectEl.value = val;
+    customWrapper.style.display = 'none';
+    customInput.value = '';
+  } else {
+    selectEl.value = 'custom';
+    customInput.value = val;
+    customWrapper.style.display = 'flex';
+  }
+}
+
+function openLineAttrModal(line) {
+  attrEditingLine = line;
+  setSongPartInputs($('line-attr-song-part'), $('line-attr-custom-part-wrapper'), $('line-attr-custom-part'), line.songPart || '');
+  
+  const selectAgent = $('line-attr-agent');
+  populateAgentSelect(selectAgent, line.agent ? [line.agent] : [], 'None');
   selectAgent.value = line.agent || '';
   
   $('line-attr-bg').checked = !!(line.isBackground || line.role === 'x-bg');
@@ -8049,23 +8271,184 @@ $('line-attr-save').onclick = () => {
   }
   
   attrEditingLine.agent = $('line-attr-agent').value || null;
-  
-  const isBg = $('line-attr-bg').checked;
-  attrEditingLine.isBackground = isBg;
-  attrEditingLine.role = isBg ? 'x-bg' : null;
-  
   if (attrEditingLine.words) {
     attrEditingLine.words.forEach(w => {
-      w.isBackground = isBg;
-      w.role = isBg ? 'x-bg' : null;
       w.agent = attrEditingLine.agent;
     });
   }
+
+  const isBg = $('line-attr-bg').checked;
+  setLineBackgroundState(attrEditingLine, isBg);
   
   $('line-attr-modal').style.display = 'none';
   pushHistory();
   renderTimeline();
 };
+
+// ── Individual Line Attribute Tools (Selected Lines) ──
+function getSelectedLinesForAttr() {
+  const checkedIds = Array.from(document.querySelectorAll('.line-checkbox:checked')).map(c => Number(c.dataset.id));
+  if (!checkedIds.length) {
+    showToast('Please select at least one line first.', 'warning');
+    return null;
+  }
+  const selectedSet = new Set(checkedIds);
+  return lines.filter(l => selectedSet.has(l.id));
+}
+
+function formatLineCountText(count) {
+  return `${count} selected line${count === 1 ? '' : 's'}`;
+}
+
+// 1. Set Song Part (Selected Lines)
+if ($('tool-set-song-part')) {
+  $('tool-set-song-part').onclick = () => {
+    $('tools-menu').classList.remove('open');
+    const selected = getSelectedLinesForAttr();
+    if (!selected) return;
+
+    $('set-song-part-info').textContent = `Applying to ${formatLineCountText(selected.length)}.`;
+    const firstPart = selected[0].songPart || '';
+    const allSame = selected.every(l => (l.songPart || '') === firstPart);
+    setSongPartInputs($('bulk-song-part'), $('bulk-custom-part-wrapper'), $('bulk-custom-part'), allSame ? firstPart : '');
+    if ($('bulk-part-apply-subsequent')) $('bulk-part-apply-subsequent').checked = false;
+
+    $('set-song-part-modal').style.display = 'flex';
+    $('bulk-song-part').focus();
+  };
+}
+if ($('bulk-song-part')) {
+  $('bulk-song-part').onchange = (e) => {
+    const showCustom = e.target.value === 'custom';
+    $('bulk-custom-part-wrapper').style.display = showCustom ? 'flex' : 'none';
+    if (showCustom) $('bulk-custom-part').focus();
+  };
+}
+if ($('bulk-custom-part')) {
+  $('bulk-custom-part').onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      $('set-song-part-save').click();
+    }
+  };
+}
+['set-song-part-cancel', 'set-song-part-close-top'].forEach(id => {
+  if ($(id)) $(id).onclick = () => { $('set-song-part-modal').style.display = 'none'; };
+});
+if ($('set-song-part-save')) {
+  $('set-song-part-save').onclick = () => {
+    const selected = getSelectedLinesForAttr();
+    if (!selected) { $('set-song-part-modal').style.display = 'none'; return; }
+
+    const partSelect = $('bulk-song-part').value;
+    const partValue = partSelect === 'custom' ? $('bulk-custom-part').value.trim() : partSelect;
+    selected.forEach(l => { l.songPart = partValue; });
+
+    if ($('bulk-part-apply-subsequent') && $('bulk-part-apply-subsequent').checked) {
+      const lastLine = selected[selected.length - 1];
+      const idx = lines.findIndex(l => l.id === lastLine.id);
+      if (idx !== -1) {
+        for (let j = idx + 1; j < lines.length; j++) {
+          if (lines[j].songPart && lines[j].songPart !== partValue) break;
+          lines[j].songPart = partValue;
+        }
+      }
+    }
+
+    $('set-song-part-modal').style.display = 'none';
+    pushHistory();
+    renderTimeline();
+    showToast(
+      partValue
+        ? `Set Song Part to "${partValue}" on ${formatLineCountText(selected.length)}.`
+        : `Cleared Song Part on ${formatLineCountText(selected.length)}.`,
+      'success'
+    );
+  };
+}
+
+// 2. Set Vocal Agent (Selected Lines)
+if ($('tool-set-vocal-agent')) {
+  $('tool-set-vocal-agent').onclick = () => {
+    $('tools-menu').classList.remove('open');
+    const selected = getSelectedLinesForAttr();
+    if (!selected) return;
+
+    $('set-agent-info').textContent = `Applying to ${formatLineCountText(selected.length)}.`;
+    populateAgentSelect($('bulk-agent'), selected.map(l => l.agent), 'None (Clear)');
+    const firstAgent = selected[0].agent || '';
+    const allSame = selected.every(l => (l.agent || '') === firstAgent);
+    $('bulk-agent').value = allSame ? firstAgent : '';
+
+    $('set-agent-modal').style.display = 'flex';
+    $('bulk-agent').focus();
+  };
+}
+['set-agent-cancel', 'set-agent-close-top'].forEach(id => {
+  if ($(id)) $(id).onclick = () => { $('set-agent-modal').style.display = 'none'; };
+});
+if ($('set-agent-save')) {
+  $('set-agent-save').onclick = () => {
+    const selected = getSelectedLinesForAttr();
+    if (!selected) { $('set-agent-modal').style.display = 'none'; return; }
+
+    const agentValue = $('bulk-agent').value || null;
+    selected.forEach(l => {
+      l.agent = agentValue;
+      if (l.words) {
+        l.words.forEach(w => { w.agent = agentValue; });
+      }
+    });
+
+    $('set-agent-modal').style.display = 'none';
+    pushHistory();
+    renderTimeline();
+    showToast(
+      agentValue
+        ? `Set Vocal Agent to "${agentValue}" on ${formatLineCountText(selected.length)}.`
+        : `Cleared Vocal Agent on ${formatLineCountText(selected.length)}.`,
+      'success'
+    );
+  };
+}
+
+// 3. Set Background Voice (Selected Lines)
+function applyBulkBgVoice(mode) {
+  const selected = getSelectedLinesForAttr();
+  if (!selected) { $('set-bg-voice-modal').style.display = 'none'; return; }
+
+  selected.forEach(l => {
+    const isBg = mode === 'toggle' ? !isLinePureBackground(l) : (mode === 'bg');
+    setLineBackgroundState(l, isBg);
+  });
+
+  $('set-bg-voice-modal').style.display = 'none';
+  pushHistory();
+  renderTimeline();
+  const msg = mode === 'bg'
+    ? `Set ${formatLineCountText(selected.length)} as Background Vocal.`
+    : mode === 'main'
+      ? `Set ${formatLineCountText(selected.length)} as Main Vocal.`
+      : `Toggled Background Voice on ${formatLineCountText(selected.length)}.`;
+  showToast(msg, 'success');
+}
+
+if ($('tool-set-bg-voice')) {
+  $('tool-set-bg-voice').onclick = () => {
+    $('tools-menu').classList.remove('open');
+    const selected = getSelectedLinesForAttr();
+    if (!selected) return;
+
+    $('set-bg-voice-info').textContent = `Applying to ${formatLineCountText(selected.length)}.`;
+    $('set-bg-voice-modal').style.display = 'flex';
+  };
+}
+['set-bg-voice-cancel', 'set-bg-voice-close-top'].forEach(id => {
+  if ($(id)) $(id).onclick = () => { $('set-bg-voice-modal').style.display = 'none'; };
+});
+if ($('bulk-bg-set')) $('bulk-bg-set').onclick = () => applyBulkBgVoice('bg');
+if ($('bulk-bg-clear')) $('bulk-bg-clear').onclick = () => applyBulkBgVoice('main');
+if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('toggle');
 
 // ── Quick Split Line (Hover Scissors Between Word Blocks) ──
 (function initQuickSplitLine() {

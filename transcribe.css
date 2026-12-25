@@ -950,6 +950,17 @@
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
+}
+.tr-btn-reset {
+    color: var(--text-muted);
+}
+.tr-btn-reset:hover:not(:disabled) {
+    color: var(--text-main);
+}
+.tr-btn-reset:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
 }
 .tr-apply-both-btn {
     border-color: rgba(255, 107, 0, 0.5) !important;

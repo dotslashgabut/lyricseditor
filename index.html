@@ -79,6 +79,11 @@
                     <div class="dropdown-item" id="tool-format-text" title="Change the case (Title, Sentence, UPPER, lower) of the selected lines, or of all lines if none are selected"><i class="fas fa-font"></i> Change Case / Format...</div>
                     <div class="dropdown-item" id="tool-remove-punct" title="Remove punctuation characters from every line and word block"><i class="fas fa-eraser"></i> Remove Punctuation</div>
                     <div class="dropdown-divider"></div>
+                    <div class="dropdown-section-title">Line Attributes</div>
+                    <div class="dropdown-item" id="tool-set-song-part" title="Set or clear the Song Part (itunes:song-part) tag for selected lines"><i class="fas fa-tag"></i> Set Song Part...</div>
+                    <div class="dropdown-item" id="tool-set-vocal-agent" title="Set or clear the Vocal Agent (ttm:agent) tag for selected lines"><i class="fas fa-user"></i> Set Vocal Agent...</div>
+                    <div class="dropdown-item" id="tool-set-bg-voice" title="Set selected lines as Background Vocal (ttm:role=&quot;x-bg&quot;) or Main Vocal"><i class="fas fa-microphone-lines"></i> Set Background Voice...</div>
+                    <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Background Vocals</div>
                     <div class="dropdown-item" id="tool-bg-to-main" title="Convert background vocals into main lyrics lines (selected lines, or all if none are selected)"><i class="fas fa-microphone"></i> Convert BG Vocals to Main Lines</div>
                     <div class="dropdown-item" id="tool-remove-bg-vocals" title="Remove background vocal lines and inline background vocal words (selected lines, or all if none are selected)"><i class="fas fa-microphone-slash"></i> Remove Background Vocals</div>
@@ -124,7 +129,7 @@
             <!-- Hot Fix (one-click) -->
             <button class="btn tool-btn" id="btn-hotfix" title="Hot Fix: compact whitespace + remove empty + fill gaps"><i class="fas fa-bolt"></i> <span>Hot Fix</span></button>
             <!-- Quick Transcribe (right of Hot Fix; text shown on screens > 1440px) -->
-            <button class="btn tool-btn" id="btn-quick-transcribe" title="Quick Transcribe (Local API: Cohere / WhisperX)" aria-label="Quick Transcribe"><i class="fas fa-microphone"></i> <span>Transcribe</span></button>
+            <button class="btn tool-btn" id="btn-quick-transcribe" title="Quick Transcribe (Local API: Cohere / WhisperX) (B)" aria-label="Quick Transcribe"><i class="fas fa-microphone"></i> <span>Transcribe</span></button>
         </div>
         <div class="toolbar-center" aria-hidden="true"></div>
         <div class="toolbar-right">
@@ -736,6 +741,10 @@
                     <kbd style="background:var(--bg-dark); padding:2px 6px; border-radius:3px; border:1px solid var(--border);">F</kbd>
                 </div>
                 <div class="shortcut-item" style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--border);">
+                    <span style="color:var(--text-muted);">Quick Transcribe</span>
+                    <kbd style="background:var(--bg-dark); padding:2px 6px; border-radius:3px; border:1px solid var(--border);">B</kbd>
+                </div>
+                <div class="shortcut-item" style="display:flex; justify-content:space-between; padding:6px 0; border-bottom:1px solid var(--border);">
                     <span style="color:var(--text-muted);">Shortcuts Info</span>
                     <kbd style="background:var(--bg-dark); padding:2px 6px; border-radius:3px; border:1px solid var(--border);">K</kbd>
                 </div>
@@ -984,6 +993,104 @@
             <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:20px; border-top:1px solid var(--border); padding-top:16px;">
                 <button class="btn" id="line-attr-cancel">Cancel</button>
                 <button class="btn btn-primary" id="line-attr-save"><i class="fas fa-check"></i> Apply</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Set Song Part Modal (Selected Lines) -->
+    <div class="modal-overlay" id="set-song-part-modal" style="display:none">
+        <div class="modal-box" style="max-width:400px; width:90vw;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                <h3 style="margin:0; display:flex; align-items:center; gap:8px;"><i class="fas fa-tag" style="color:var(--accent);"></i> Set Song Part</h3>
+                <button class="icon-btn" id="set-song-part-close-top"><i class="fas fa-times"></i></button>
+            </div>
+            <p id="set-song-part-info" style="color:var(--text-muted); font-size:12.5px; margin:0 0 14px 0;">Applying to selected lines.</p>
+            <div style="display:flex; flex-direction:column; gap:14px;">
+                <div style="display:flex; flex-direction:column; gap:6px;">
+                    <label for="bulk-song-part" style="font-size:11px; color:var(--text-muted); text-transform:uppercase; font-weight:600;">Song Part (itunes:song-part)</label>
+                    <select id="bulk-song-part" style="padding:9px 12px; background:var(--bg-dark); color:var(--text-main); border:1px solid var(--border); border-radius:6px;">
+                        <option value="">None (Clear)</option>
+                        <option value="Verse">Verse</option>
+                        <option value="Chorus">Chorus</option>
+                        <option value="Bridge">Bridge</option>
+                        <option value="Intro">Intro</option>
+                        <option value="Outro">Outro</option>
+                        <option value="Pre-Chorus">Pre-Chorus</option>
+                        <option value="Hook">Hook</option>
+                        <option value="Solo">Solo</option>
+                        <option value="custom">Custom...</option>
+                    </select>
+                </div>
+                <div id="bulk-custom-part-wrapper" style="display:none; flex-direction:column; gap:6px;">
+                    <label for="bulk-custom-part" style="font-size:11px; color:var(--text-muted); text-transform:uppercase; font-weight:600;">Custom Song Part Name</label>
+                    <input type="text" id="bulk-custom-part" placeholder="e.g. Verse 3, Chorus (Outro)" style="padding:9px 12px; background:var(--bg-dark); color:var(--text-main); border:1px solid var(--border); border-radius:6px;">
+                </div>
+                <div style="display:flex; gap:8px; align-items:center; margin-top:-4px;">
+                    <label for="bulk-part-apply-subsequent" style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:11.5px; color:var(--text-muted);">
+                        <input type="checkbox" id="bulk-part-apply-subsequent" style="accent-color:var(--accent);"> Also apply to subsequent lines (until next part)
+                    </label>
+                </div>
+            </div>
+            <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:20px; border-top:1px solid var(--border); padding-top:16px;">
+                <button class="btn" id="set-song-part-cancel">Cancel</button>
+                <button class="btn btn-primary" id="set-song-part-save"><i class="fas fa-check"></i> Apply</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Set Vocal Agent Modal (Selected Lines) -->
+    <div class="modal-overlay" id="set-agent-modal" style="display:none">
+        <div class="modal-box" style="max-width:400px; width:90vw;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                <h3 style="margin:0; display:flex; align-items:center; gap:8px;"><i class="fas fa-user" style="color:var(--accent);"></i> Set Vocal Agent</h3>
+                <button class="icon-btn" id="set-agent-close-top"><i class="fas fa-times"></i></button>
+            </div>
+            <p id="set-agent-info" style="color:var(--text-muted); font-size:12.5px; margin:0 0 14px 0;">Applying to selected lines.</p>
+            <div style="display:flex; flex-direction:column; gap:10px;">
+                <div style="display:flex; flex-direction:column; gap:6px;">
+                    <label for="bulk-agent" style="font-size:11px; color:var(--text-muted); text-transform:uppercase; font-weight:600;">Vocal Agent (ttm:agent)</label>
+                    <select id="bulk-agent" style="padding:9px 12px; background:var(--bg-dark); color:var(--text-main); border:1px solid var(--border); border-radius:6px;">
+                        <option value="">None (Clear)</option>
+                    </select>
+                </div>
+                <div style="font-size:11px; color:var(--text-muted); line-height:1.4;">
+                    Manage agents in <b>Tools → Metadata Editor...</b> (TTML / Apple tab).
+                </div>
+            </div>
+            <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:20px; border-top:1px solid var(--border); padding-top:16px;">
+                <button class="btn" id="set-agent-cancel">Cancel</button>
+                <button class="btn btn-primary" id="set-agent-save"><i class="fas fa-check"></i> Apply</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Set Background Voice Modal (Selected Lines) -->
+    <div class="modal-overlay" id="set-bg-voice-modal" style="display:none">
+        <div class="modal-box" style="max-width:400px; width:90vw;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+                <h3 style="margin:0; display:flex; align-items:center; gap:8px;"><i class="fas fa-microphone-lines" style="color:var(--accent);"></i> Set Background Voice</h3>
+                <button class="icon-btn" id="set-bg-voice-close-top"><i class="fas fa-times"></i></button>
+            </div>
+            <p id="set-bg-voice-info" style="color:var(--text-muted); font-size:12.5px; margin:0 0 14px 0;">Applying to selected lines.</p>
+            <div style="display:flex; flex-direction:column; gap:8px;">
+                <button class="btn" id="bulk-bg-set" style="justify-content:flex-start; gap:10px; padding:10px 14px; border-color:rgba(138, 96, 255, 0.35); background:rgba(138, 96, 255, 0.08); color:var(--text-main);">
+                    <i class="fas fa-microphone-lines" style="color:#a78bfa; width:16px; text-align:center;"></i>
+                    <span style="flex:1; text-align:left;">Set as Background Vocal</span>
+                    <span style="font-size:10.5px; color:var(--text-muted); font-family:monospace;">x-bg</span>
+                </button>
+                <button class="btn" id="bulk-bg-clear" style="justify-content:flex-start; gap:10px; padding:10px 14px;">
+                    <i class="fas fa-microphone" style="color:var(--accent); width:16px; text-align:center;"></i>
+                    <span style="flex:1; text-align:left;">Set as Main Vocal</span>
+                    <span style="font-size:10.5px; color:var(--text-muted);">clear</span>
+                </button>
+                <button class="btn" id="bulk-bg-toggle" style="justify-content:flex-start; gap:10px; padding:10px 14px;">
+                    <i class="fas fa-right-left" style="color:var(--text-muted); width:16px; text-align:center;"></i>
+                    <span style="flex:1; text-align:left;">Toggle Background / Main</span>
+                    <span style="font-size:10.5px; color:var(--text-muted);">flip</span>
+                </button>
+            </div>
+            <div style="display:flex; gap:8px; justify-content:flex-end; margin-top:20px; border-top:1px solid var(--border); padding-top:16px;">
+                <button class="btn" id="set-bg-voice-cancel">Cancel</button>
             </div>
         </div>
     </div>
@@ -1467,6 +1574,7 @@
                     <i class="fas fa-info-circle"></i> Preview lines first, then load into the timeline.
                 </div>
                 <div class="tr-foot-btns">
+                    <button type="button" class="btn tr-btn-reset" id="tr-btn-reset" title="Reset Local API Transcribe settings to defaults"><i class="fas fa-undo"></i> Reset Defaults</button>
                     <button type="button" class="btn" id="tr-btn-cancel-modal">Close</button>
                     <button type="button" class="btn tr-apply-both-btn tr-hidden" id="tr-btn-apply-both" disabled title="Load this audio / microphone recording AND the transcription result into the editor"><i class="fas fa-layer-group"></i> Load Mic + Result</button>
                     <button type="button" class="btn tr-apply-btn" id="tr-btn-apply" disabled><i class="fas fa-file-import"></i> Load into Editor</button>
