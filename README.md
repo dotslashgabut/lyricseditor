@@ -10,7 +10,7 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
 
 ![LyricsEditor Screenshot](screenshot.png)
 
-## ✨ Features
+##  Features
 
 - **Word-Level Precision**: Adjust timings for individual words using an intuitive drag-and-drop timeline.
 - **Per-Word Confidence Scoring & Review**:
@@ -35,7 +35,7 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - Automatic gap filling and overlapping prevention, with an **Overlap Mode** toggle for when lines are meant to overlap (e.g. duets and background vocals).
     - Set a line's exact start/end in the Edit Line popup (`HH:MM:SS.xxx`), and optionally **Distribute Words by Letters** on apply.
 - **Local API Transcription & Line Break Tools**:
-    - Built-in **Transcribe / Align (Local API)** integration for **Cohere Transcribe 2** (transcribe & forced align) and **WhisperX Local** (v1 sync / v2 async with progress polling, abort, and optional speaker diarization), with **microphone recording**, **separate per-provider results** (Preview, Raw JSON, Stats, and Warnings stay isolated per tab), and one-click loading of audio/mic recordings + results into the editor.
+    - Built-in **Transcribe / Align (Local API)** integration for [**Cohere Transcribe 2 Local**](https://github.com/dotslashgabut/CohereTranscribe2-Windows-Portable) (transcribe & forced align) and [**WhisperX Local**](https://github.com/dotslashgabut/WhisperX-Studio-WebUI-Windows-Portable) (v1 sync / v2 async with progress polling, abort, and optional speaker diarization), with **microphone recording**, **separate per-provider results** (Preview, Raw JSON, Stats, and Warnings stay isolated per tab), and one-click loading of audio/mic recordings + results into the editor.
     - **Quick Transcribe** toolbar button with a confirmation popup and a compact floating progress & abort widget (doesn't open the full config popup while running).
     - **Raw JSON Import** (paste, browse, or drag-and-drop) and automatic detection for Cohere / WhisperX JSON outputs.
     - **Line Break & Pause Formatter** (`Line Pause`, `Max Words / Line` with custom `▲`/`▼` spinner arrows, `Break at "."`, `Break at ","`) with live preview, plus **Quick Break at "."**, **Quick Break at ","**, and **Quick Break: Max Words / Line...** (custom value popup with presets and live split preview; preserves existing line breaks).
@@ -83,12 +83,12 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
 
 | | | |
 |:-:|:-:|:-:|
-| ![screenshot1](https://github.com/user-attachments/assets/01de2f14-0083-4ffc-a664-7c382a260b7e) | ![screenshot2](https://github.com/user-attachments/assets/fd33e65b-0ebf-4261-a330-d6b09991f2fc) | ![screenshot3](https://github.com/user-attachments/assets/d06c317f-7e0c-4270-a0d0-8410f6c46843) |
-| ![screenshot4](https://github.com/user-attachments/assets/980b27a5-bd83-42c0-b6bd-bd818af4212c) | ![screenshot5](https://github.com/user-attachments/assets/a9998f93-11f8-4b28-9324-7a2fcf83f870) | ![screenshot6](https://github.com/user-attachments/assets/684cd136-94af-4630-b7a8-6b2cc83b042f) |
+| <img width="1366" height="768" alt="chrome_s5QzHBo92J" src="https://github.com/user-attachments/assets/516f4ab0-6538-48be-b02a-9959db2d7304" /> | <img width="1366" height="768" alt="chrome_pI1q44ARe2" src="https://github.com/user-attachments/assets/7fcea248-d303-4e63-9270-c249a6c136e8" /> | <img width="1366" height="768" alt="chrome_YuRcybaLvh" src="https://github.com/user-attachments/assets/db4924a7-b4e1-4476-ae34-d39682be6ba6" /> |
+| <img width="1366" height="768" alt="chrome_HpER3fp8M7" src="https://github.com/user-attachments/assets/54b50c78-cd70-43d0-86e6-ad5b66e92c77" /> | <img width="1366" height="768" alt="chrome_bcdqTtP8Xj" src="https://github.com/user-attachments/assets/5cf6b02f-2621-4d82-a93b-b4c2450424d3" /> | <img width="1366" height="768" alt="chrome_4hWIwKrOvm" src="https://github.com/user-attachments/assets/fe6e6316-ea21-4995-bddd-60276edb2a51" /> |
 
 https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 
-## 📥 Supported Formats
+##  Supported Formats
 
 ### Import
 - Apple JSON (.applejson, .applejson.json, or .json with Apple JSON schema)
@@ -109,7 +109,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 - **Karaoke (Word-Level)**: Apple JSON (`.applejson.json`), Enhanced LRC, Enhanced LRC (Testing), VTT (Words), TTML (Words), Apple TTML (Words), LRCLIB / LyricsFile (`.lyricsfile.yaml`), YouTube SRV3 (Words), Audacity Labels (Words)
 - **Other**: YouTube SRV1/SRV2/SRV3, JSON (Bidirectional with Confidence), YouTube JSON3, Audacity Labels, LRCLIB (`.lyricsfile`), YAML (`.yaml`), Plain Text (with Song Parts), Plain Text (without Song Parts)
 
-## 🎵 Audio Precision & Sync
+##  Audio Precision & Sync
 
 For professional, high-precision work, please consider the following:
 
@@ -118,7 +118,7 @@ For professional, high-precision work, please consider the following:
 - **Global & Partial Shift**: Use the **`[`** and **`]`** keys (or the UI buttons) to shift timings. If lines are selected, only those will be shifted.
 - **Flexible Step**: Adjust the millisecond value in the shift input to control how much time is shifted per click.
 
-## 🧠 Smart Merge & Smart Import
+##  Smart Merge & Smart Import
 
 These advanced tools are designed to fix one of the most common issues in lyric editing: **bad line splitting from AI models** (like Whisper or Gemini).
 
