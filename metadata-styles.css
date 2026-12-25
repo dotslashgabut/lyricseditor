@@ -72,6 +72,10 @@
   overflow: hidden;
   white-space: nowrap;
 }
+.part-badge.part-badge-cont {
+  background: #c7c7cc;
+  color: #1a1a1d !important;
+}
 
 /* Multi-row stacking of overlapping word blocks (Main vs Background vocals) - only on Hover or Drag */
 .timeline-track.has-overlapping-words:hover .word-block.bg-word,

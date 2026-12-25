@@ -19,7 +19,7 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
 - **Universal Ghost Word-Block Gap Filling**:
     - Automatically bridges gaps between timestamps across all word-level formats (TTML, `.lyricsfile`, JSON, SRV2/3) with ghost word-blocks (`text: ""`).
     - Keeps word-blocks in each line connected edge-to-edge for continuous dragging, resizing, boundary snapping, and playback transitions.
-    - Automatically filters empty ghost blocks on export for clean, spec-compliant output.
+    - Automatically filters empty ghost blocks on export by default (unless **Auto-insert blank words** is enabled) for clean, spec-compliant output.
 - **Enhanced `.lyricsfile` & YAML Support**:
     - Native support for `.lyricsfile`, `.lyricsfile.yaml`, `.yaml`, and `.yml`.
     - Preserves per-word `confidence` / `score`, vocal agents, background vocals, and explicit `start_ms` / `end_ms`.
@@ -29,12 +29,20 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - Interactive waveform-style word blocks.
     - **Real-Time Waveform Background**: Visualizes audio peaks directly behind word blocks for ultra-precise timing.
     - Drag edges to resize or drag the center to move words.
+    - **Quick Split Line**: Hover between word blocks to split a line at that boundary with an inline scissors button.
+    - **Horizontal Auto-Follow**: When expanded (`1x`–`4x` via **A**), the timeline smoothly follows active word blocks and the playhead during playback.
     - Automatic gap filling and overlapping prevention, with an **Overlap Mode** toggle for when lines are meant to overlap (e.g. duets and background vocals).
-    - Set a line's exact start/end in the Edit Line popup (`HH:MM:SS.xxx`).
+    - Set a line's exact start/end in the Edit Line popup (`HH:MM:SS.xxx`), and optionally **Distribute Words by Letters** on apply.
+- **Local API Transcription & Line Break Tools**:
+    - Built-in **Transcribe / Align (Local API)** integration for **Cohere Transcribe 2** (transcribe & forced align) and **WhisperX Local** (v1 sync / v2 async with progress polling, abort, and optional speaker diarization), with **microphone recording**, **separate per-provider results** (Preview, Raw JSON, Stats, and Warnings stay isolated per tab), and one-click loading of audio/mic recordings + results into the editor.
+    - **Quick Transcribe** toolbar button with a confirmation popup and a compact floating progress & abort widget (doesn't open the full config popup while running).
+    - **Raw JSON Import** (paste, browse, or drag-and-drop) and automatic detection for Cohere / WhisperX JSON outputs.
+    - **Line Break & Pause Formatter** (`Line Pause`, `Max Words / Line` with custom `▲`/`▼` spinner arrows, `Break at "."`, `Break at ","`) with live preview, plus **Quick Break at "."**, **Quick Break at ","**, and **Quick Break: Max Words / Line...** (custom value popup with presets and live split preview; preserves existing line breaks).
 - **Smart Tools**:
+    - **Transcription & Line Breaks**: Transcribe / Align (Local API), Import Raw JSON (Cohere / WhisperX), Line Break & Pause Formatter, Quick Break at ".", Quick Break at ",", Quick Break: Max Words / Line.
     - **Global Tools**: Shift Time, Find & Replace, Sort by Time, Remove Empty Lines, Fill Gaps with Empty Lines, Fill Gap to End of Audio, Fix Overlaps (Shrink), Fix Overlaps (Shrink, Keep BG Vocals), Fix Jumps (Push Sequential), Merge/Split Selected Lines, Smart Merge (via Ref File), Sync Line to Words, Clear All.
     - **Background Vocals**: Convert BG Vocals to Main Lines, Remove Background Vocals.
-    - **Word Tools**: Auto-Generate Word Timings, Fill Gaps, Convert Word Blocks to Lines (including ghost blocks to empty lines), Convert Empty Lines to Ghost Words, Convert Ghost Words to Empty Lines, Remove Word Overlaps, Remove Empty Words, Compact Whitespace, Clear Word Timings, Merge Words in Lines, Split Words in Lines, Join Words (No Spaces), Distribute Words Evenly, Distribute Words by Letters.
+    - **Word Tools**: Auto-Generate Word Timings, Fill Gaps, Convert Word Blocks to Lines (including ghost blocks to empty lines), Convert Empty Lines to Ghost Words, Convert Ghost Words to Empty Lines, Convert Ghost Words to Empty Lines (≥ 1s), Convert Ghost Words to Empty Lines (≥ ms)..., Remove Word Overlaps, Remove Empty Words, Compact Whitespace, Clear Word Timings, Merge Words in Lines, Split Words in Lines, Join Words (No Spaces), Distribute Words Evenly, Distribute Words by Letters.
     - **Text Formatting**: Change Case (Title, Sentence, Upper, Lower), Remove Punctuation.
     - **Hot Fix**: One-click cleanup (compact whitespace, remove empty words, fill gaps).
 - **Visual Feedback**:
@@ -68,6 +76,7 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - **Session Reset**: Clear your workspace and cache with a single "Reset Session" button.
 - **Export Configuration**:
     - **Toggle Empty Lines**: Optional automatic insertion of empty "clear screen" lines in LRC and TTML exports to match the editor's visual state.
+    - **Auto-insert Blank Words**: Optional toggle (default unchecked) in the Export menu for word-level formats (Enhanced LRC, TTML, Apple TTML, Apple JSON, VTT, SRV3, JSON, JSON3, Audacity, LyricsFile). Unchecked exports exclude ghost/blank word-block timestamps (`""`, `\`, `[Empty]`); checked keeps blank words and automatically inserts empty word timestamps in gaps (>10 ms).
 - **Undo/Redo**: Full history support for all editing actions, including file loading and removal (up to 50 steps).
 
 | | | |
@@ -87,6 +96,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 - TTML (Timed Text Markup Language / Apple iTunes / Apple Music, including `itunes:song-part` / `itunes:songPart` song parts)
 - LRCLIB & LyricsFile (`.lyricsfile`, `.lyricsfile.yaml`, `.yaml`, `.yml`)
 - Bidirectional JSON (.json with Confidence, Agents, & Song Parts)
+- Cohere Transcribe 2 & WhisperX JSON (`.json` — `verbose_json`, v2 result/job wrapper, flat `words` arrays, or text-only output)
 - YouTube XML (SRV1, SRV2, SRV3)
 - YouTube JSON3
 - Audacity Labels (.txt)
@@ -137,6 +147,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 ### Editing & Selection
 | Shortcut | Action |
 | :--- | :--- |
+| **C** | Check / Uncheck Active Line |
 | **N** | Insert New Blank Line |
 | **Delete** | Delete Selected Lines |
 | **Up / Down** | Select Previous / Next Line |
@@ -150,6 +161,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | Shortcut | Action |
 | :--- | :--- |
 | **1 / 2** | Load Audio / Load Lyrics |
+| **~** | Load Audio/Video + Lyrics together (multi-select) |
 | **Alt + N** | **Next Flagged Word** (Jump to next low-confidence word) |
 | **Alt + P** | **Prev Flagged Word** (Jump to previous low-confidence word) |
 | **E** | **Quick Export** (Prioritizes Word-Level/Karaoke formats) |
@@ -159,7 +171,8 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | **F** | **Hot Fix** (One-click cleanup: compact, remove empty, fill gaps) |
 | **G** | **Jump to Line Number** |
 | **W** | **Jump to Word Number** |
-| **D / C** | Default View / Compact View Mode |
+| **D** | Toggle Default / Compact View Mode |
+| **A** | Cycle Expand Timeline Width (`1x`–`4x`) |
 | **P** | Toggle Fullscreen |
 | **K** | Open Keyboard Shortcuts help |
 | **V** | Open **Full Lyrics Preview** (fullscreen) |
@@ -171,6 +184,8 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | **Space** | Play / Pause |
 | **Left / Right** | Seek Audio (-5s / +5s) |
 | **Up / Down** | Previous / Next Line |
+| **Home / End** | Jump to First / Last Line |
+| **PgUp / PgDn** | Jump 5 Lines Backward / Forward |
 | **S** | Toggle Preview Settings |
 | **V** | Close Preview |
 | **Esc** | Exit Fullscreen / Close Settings / Close Preview |
@@ -210,8 +225,48 @@ These advanced tools are designed to fix one of the most common issues in lyric 
   - **Distribute Words by Letters** (right below *Distribute Words Evenly*) re-times the word blocks of each line in proportion to their number of letters (letters and digits in any script; punctuation-only words still get a small slice), the same estimate the Full Lyrics Preview uses for lines without word timing. Background (`x-bg`) words keep their own time range and blank/ghost blocks stay where they are.
   - **Auto-Generate Word Timings** now behaves predictably: it only creates word blocks for lines that have none (existing, possibly hand-edited word blocks are never overwritten), times them by letter count instead of equal slices, respects the selected lines, keeps existing word ids, and no longer fails silently: a message tells how many lines were generated, or that everything already has word blocks and which tool to use to re-time them. Previously it did nothing at all after an import (every line already had word blocks) and ignored the selection.
   - The Full Lyrics Preview also estimates timing by letter count for lines without word blocks.
+- **Convert Ghost Words to Empty Lines (≥ 1s) & Custom (≥ ms)...** (new tools, right below *Convert Ghost Words to Empty Lines* in Tools → Word Tools):
+  - **Convert Ghost Words to Empty Lines (≥ 1s)**: Works like *Convert Ghost Words to Empty Lines*, but only converts ghost/blank word-block segments (`""`, `\`, `[Empty]`) whose duration is 1 second or longer (`≥ 1000 ms`) into empty gap lines. Consecutive ghost blocks are measured as one combined span.
+  - **Convert Ghost Words to Empty Lines (≥ ms)...**: Opens a modal where you can enter any custom minimum duration in milliseconds (with quick presets for `500`, `1000`, `2000`, and `3000` ms) and see a live count of how many ghost word-blocks and empty lines will be converted before applying.
+  - Shorter ghost blocks stay in place inside their lyric line (without polluting the line's text). Lines without any matching ghost segment are left untouched. Both tools use the selected lines (or all lines if none are selected) and can be undone.
 - **Tooltips for every Tools menu item**: hovering an item now explains what it does and whether it works on the selected lines or on all lines.
-- **Toolbar**: the *Overlap* toggle is icon-only on laptop-width screens (1400 px and narrower, e.g. 1280 / 1360 / 1366), and keeps its label on wider screens.
+- **Local API Transcription & Forced Alignment** (*Tools → Transcription & Line Breaks → Transcribe / Align (Local API)...*):
+  - Integrated client for **Cohere Transcribe 2** (`/v2/audio/transcriptions`, `/align`, `/models/switch`, `/health`, `/abort`, optional `X-API-Key`, 14 languages + auto-detect, `10ms`/`80ms` resolution, `verbatim`/`clean` transcript mode, word timestamps, punctuation, advanced generation parameters, and **Forced Align** mode that preserves manual line breaks and includes a **Fill from Editor** button). Note: Cohere's local API returns flat word timestamps without a `segments` array in Transcribe mode; use Forced Align or *Break at "."* for sentence-style line breaks.
+  - Integrated client for **WhisperX Local** (`v2` async job polling with live progress and abort, `v1` sync OpenAI-compatible `verbose_json`, transcribe/translate, model/device/precision/batch size controls, word-level alignment, auto fallback to Small, optional speaker diarization with Hugging Face token **not** stored in browser storage, min/max speakers, and an option to keep original WhisperX segments).
+  - **Isolated per-provider state**: switching between the *Cohere Transcribe 2* and *WhisperX Local* tabs keeps each provider's Preview, Raw JSON, Stats, Warnings, and elapsed time separate (including when importing Raw JSON).
+  - Built-in audio preview (defaults to the loaded editor audio, drop/browse another audio/video file, or **record directly from your microphone** with device selector, refresh, and live timer) with real-time synced word & line highlighting (`requestAnimationFrame`), dimmed past words, click-to-seek on preview lines/words, toggleable auto-scroll, word filter highlighting, line/word timestamp toggles, Raw JSON tab with copy/import, and **Ctrl+Enter** to run.
+  - **Load Audio / Mic into Editor**: when using a custom file or microphone recording, click **To Editor** in the Audio Input card to replace only the editor's audio, or click **Load Mic + Result** / **Load Audio + Result** (left of *Load into Editor*) in the footer to replace both the editor's audio and lyrics in one step.
+  - **Quick Transcribe** (icon-only microphone button right of *Hot Fix*): opens a confirmation dialog summarizing your saved provider, URL, and audio (with *Configure...* keeping the Quick Transcribe popup open underneath so closing settings with `×`, *Close*, or `Esc` returns straight to it with refreshed info). Clicking *Continue* runs in the background with a compact floating **progress & Abort** widget below the toolbar and a spinner on the toolbar button (the full config modal is only opened if no audio is loaded yet).
+  - Proper modal stacking and `Esc` handling: pressing `Esc` closes only the topmost popup (*Import Raw JSON* → *Local API Transcribe* → *Quick Transcribe*).
+- **Raw JSON Import (Cohere / WhisperX)**:
+  - New **Import Raw JSON (Cohere / WhisperX)...** modal (paste, browse, or drag-and-drop `.json`) with **Preview & Format** (opens in the matching provider tab of the transcription preview so you can tune line-break rules first) or **Load Direct**.
+  - Normal lyrics import (`parser.js`) now auto-detects and parses Cohere Transcribe 2 and WhisperX JSON, including WhisperX v2 polling envelopes, v1 `verbose_json` flat `words` reattachment to segments, speaker labels, confidence/score values, alignment line breaks, and metadata extraction (language, duration, source filename, model).
+- **Line Break & Pause Formatter & Quick Break Tools**:
+  - **Line Break & Pause Formatter...** (*Tools → Transcription & Line Breaks*): re-formats loaded lyrics (all lines or selected lines only) using **Line Pause** (`0.2s`–`2.0s`), **Max Words / Line** (`2`–`40`, with custom `▲`/`▼` spinner arrows in both this modal and the transcription modal), **Break at "."** (`. ! ? … 。！？`), and **Break at ","** (`, ; : ，、；：`), with live line-count summary, optional preview, and undo support. Settings persist and are reused during transcription JSON import.
+  - **Quick Break at "."** and **Quick Break at ","**: one-click line splitting after sentence-ending or clause punctuation.
+  - **Quick Break: Max Words / Line...**: opens a compact popup to enter a custom word limit (`2`–`40`, with quick presets `4`, `6`, `8`, `10`, `12` and live split count preview) and splits only lines exceeding that limit while keeping all existing line breaks untouched.
+- **Quick Split Line (Hover Scissors)**:
+  - On non-touch devices, hovering between word blocks displays a dashed cut guide and a circular scissors button to split the line at that exact boundary in one click (supports overlapping main/`x-bg` lines and undo).
+- **Multi-File Loader (`~` / `` ` `` shortcut)**:
+  - Press **`~`** or the backquote key (`` ` ``) to open a multi-select file picker and load audio/video + lyrics together (uses the same validation rules as drag-and-drop).
+- **Single View Mode Toggle & Shortcut Updates**:
+  - Merged the Default / Compact view buttons into a single toggle button (**`D`**).
+  - Assigned **`C`** to check/uncheck the active lyrics line.
+  - Reassigned **`A`** to cycle the expanded timeline width (`1x` → `1.5x` → `2x` → `3x` → `4x`).
+- **Expanded Timeline Horizontal Auto-Follow**:
+  - When timeline width is `>1x` during playback, the timeline smoothly follows active word blocks / the playhead horizontally (merged with vertical scrolling so neither cancels the other).
+  - Pauses auto-follow briefly after manual horizontal wheel, touch, or scrollbar scrolling, and respects `prefers-reduced-motion`.
+- **Export: Auto-insert Blank Words**:
+  - Replaced **Hide ghost wordblocks** with an **Auto-insert blank words** toggle (default unchecked) in the Export menu, mirroring **Auto-insert empty lines** for word-level formats (Enhanced LRC, Enhanced LRC Testing, TTML, Apple TTML, Apple JSON, VTT, SRV3, JSON, JSON3, Audacity, LyricsFile).
+  - Unchecked exports strip blank/ghost word-block timestamps (`""`, `\`, `[Empty]`); checked exports keep existing blank words (normalized to `""`) and automatically insert empty word timestamps into gaps (>10 ms) at line edges and between words. Background vocal parentheses in TTML/Apple JSON only wrap the first and last real words, and `part` is kept `false` on blank words in Apple JSON.
+- **Edit Line Text: Distribute Words by Letters**:
+  - Added a **Distribute Words by Letters** checkbox in the *Edit Line Text* popup (mutually exclusive with *Keep Word Timings*) to re-time word blocks proportionally to letter count on apply while preserving background vocal ranges.
+- **UI & Full Lyrics Preview Polish**:
+  - Adaptive single-row desktop timeline header layout (`≥ 1280px` / `≥ 1441px`) so search, action buttons, and filenames share space cleanly without overlap.
+  - Repeated consecutive song-part badges now use muted light-grey styling (`.part-badge-cont`) so section transitions stand out more clearly.
+  - Clearing the timeline now also resets and hides the low-confidence flagged word indicator.
+  - **Full Lyrics Preview**: added **`Home` / `End`** (first/last line) and **`PgUp` / `PgDn`** (±5 lines) keyboard shortcuts, integer-rounded lyrics viewport bounds for crisper compositing, higher DPR cap (`3`), and max canvas dimension increased to `4096`.
+  - Fixed `jumpLines` clamping when jumping forward while before the first line.
 
 ### v0.1.5
 
@@ -456,6 +511,7 @@ Once the files are downloaded, you can simply open `index.html` in any modern we
 - **Framework**: No framework (Vanilla JS).
 - **Precision**: Uses `requestAnimationFrame` for high-precision synchronization between audio and UI.
 - **Full Lyrics Preview**: Canvas 2D renderer (`lyrics-preview.js` / `lyrics-preview.css`) that reads the editor's live playback state and uses the Fullscreen API with a full-viewport fallback.
+- **Local API Transcription**: Standalone client module (`transcribe.js` / `transcribe.css`) communicating directly with user-configured local Cohere Transcribe 2 or WhisperX servers (no cloud upload required).
 - **Persistence**: Implements a dual-storage system:
     - **LocalStorage**: Stores text metadata, editing lines, and UI preferences.
     - **IndexedDB**: Persists large binary assets (Audio & Lyrics files) to allow instant re-loading without server-side storage.
