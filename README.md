@@ -132,7 +132,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
     - Choose **Smart Import** to manually select which track is the **Primary** source and which is the **Reference** source.
     - The editor will execute the merge logic using the internal data of the single file, including built-in line-count validation and text similarity checks.
 
-## ⌨️ Keyboard Shortcuts
+##  Keyboard Shortcuts
 
 ### Playback & Volume
 | Shortcut | Action |
@@ -195,7 +195,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 
 > While the preview is open it takes over the keyboard, so editor shortcuts cannot change your lyrics behind it.
 
-## 🌟 What's New
+##  What's New
 
 ### v0.1.6
 
@@ -495,7 +495,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 
 ---
 
-## 🔌 Offline Mode Setup
+##  Offline Mode Setup
 
 To use LyricsEditor without an internet connection, you need to localize external dependencies:
 
@@ -519,7 +519,7 @@ Once the files are downloaded, you can simply open `index.html` in any modern we
 
 ---
 
-## 🛠️ Technical Details
+##  Technical Details
 
 - **Framework**: No framework (Vanilla JS).
 - **Precision**: Uses `requestAnimationFrame` for high-precision synchronization between audio and UI.
@@ -530,6 +530,6 @@ Once the files are downloaded, you can simply open `index.html` in any modern we
     - **IndexedDB**: Persists large binary assets (Audio & Lyrics files) to allow instant re-loading without server-side storage.
 - **Privacy & Security**: 100% Client-Side. No data is ever uploaded to a server. All processing and storage happen locally within your browser's private sandbox.
 
-## 📄 License
+##  License
 
 MIT License
