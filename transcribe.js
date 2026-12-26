@@ -74,6 +74,11 @@
     let abortCtrl = null;
     let activeJobId = null;
     let activeJobProvider = null;
+    let activeJobUrl = '';
+    let activeJobApiMode = 'v2';
+    let micStarting = false;
+    let micSeq = 0;
+    let openSeq = 0;
     let abortRequested = false;
     let abortFallbackTimer = null;
     let pollTimer = null;
@@ -91,16 +96,39 @@
     let pvActiveLineIdx = -1;
     let pvPastCount = 0;
     let pvRafId = 0;
+    const MAX_RAW_JSON_BYTES = 20 * 1024 * 1024;
+    const MAX_WAV_CONVERT_BYTES = 40 * 1024 * 1024;
+    const POLL_MAX_DURATION_MS = 60 * 60 * 1000;
+    const POLL_MAX_ERRORS = 5;
 
     const el = (id) => document.getElementById(id);
+
+    function isPlainObj(v) {
+        return !!v && typeof v === 'object' && !Array.isArray(v);
+    }
 
     function loadCfg() {
         try {
             const raw = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
+            if (!isPlainObj(raw)) return JSON.parse(JSON.stringify(DEFAULT_CFG));
+            const rawCohere = isPlainObj(raw.cohere) ? raw.cohere : {};
+            const rawWx = isPlainObj(raw.whisperx) ? raw.whisperx : {};
+            const cohere = { ...DEFAULT_CFG.cohere, ...rawCohere };
+            const whisperx = { ...DEFAULT_CFG.whisperx, ...rawWx };
+            // Never load/persist Cohere API key from localStorage (matches HF token security policy)
+            cohere.apiKey = '';
+            cohere.maxTokens = Math.round(clampNum(Number(cohere.maxTokens), 32, 4096, DEFAULT_CFG.cohere.maxTokens));
+            cohere.numBeams = Math.round(clampNum(Number(cohere.numBeams), 1, 8, DEFAULT_CFG.cohere.numBeams));
+            cohere.temperature = clampNum(Number(cohere.temperature), 0, 1.5, DEFAULT_CFG.cohere.temperature);
+            cohere.repPenalty = clampNum(Number(cohere.repPenalty), 0.8, 2.0, DEFAULT_CFG.cohere.repPenalty);
+            whisperx.batchSize = Math.round(clampNum(Number(whisperx.batchSize), 1, 64, DEFAULT_CFG.whisperx.batchSize));
+            whisperx.minSpeakers = Math.round(clampNum(Number(whisperx.minSpeakers), 0, 20, 0));
+            whisperx.maxSpeakers = Math.round(clampNum(Number(whisperx.maxSpeakers), 0, 20, 0));
+            if (whisperx.apiMode !== 'v1' && whisperx.apiMode !== 'v2') whisperx.apiMode = DEFAULT_CFG.whisperx.apiMode;
             return {
                 provider: raw.provider === 'whisperx' ? 'whisperx' : 'cohere',
-                cohere: { ...DEFAULT_CFG.cohere, ...(raw.cohere || {}) },
-                whisperx: { ...DEFAULT_CFG.whisperx, ...(raw.whisperx || {}) },
+                cohere,
+                whisperx,
                 showWordTs: Boolean(raw.showWordTs),
                 showLineTs: raw.showLineTs !== undefined ? Boolean(raw.showLineTs) : true,
                 autoScroll: raw.autoScroll !== undefined ? Boolean(raw.autoScroll) : true,
@@ -112,7 +140,12 @@
 
     function saveCfg() {
         try {
-            localStorage.setItem(CFG_KEY, JSON.stringify(cfg));
+            // Strip plaintext apiKey before persisting
+            const safe = {
+                ...cfg,
+                cohere: { ...cfg.cohere, apiKey: '' },
+            };
+            localStorage.setItem(CFG_KEY, JSON.stringify(safe));
         } catch (_) {}
     }
 
@@ -142,13 +175,50 @@
         return Math.min(max, Math.max(min, v));
     }
 
+    function isLocalOrPrivateHost(host) {
+        const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+        if (h === 'localhost' || h === '::1') return true;
+        if (/^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+        if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+        if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+        const m172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(h);
+        if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+        return false;
+    }
+
     function normalizeUrl(raw, fallback) {
         let u = String(raw || '').trim().replace(/\/+$/, '');
         if (!u) return fallback;
         if (!/^https?:\/\//i.test(u)) {
-            u = (/^(localhost|127\.|192\.168\.|10\.)/.test(u) ? 'http://' : 'https://') + u;
+            const hostPart = u.split('/')[0].split('?')[0].split('#')[0].replace(/:\d+$/, '');
+            u = (isLocalOrPrivateHost(hostPart) ? 'http://' : 'https://') + u;
         }
-        return u;
+        try {
+            const parsed = new URL(u);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return fallback;
+            parsed.username = '';
+            parsed.password = '';
+            parsed.search = '';
+            parsed.hash = '';
+            return parsed.toString().replace(/\/+$/, '');
+        } catch (_) {
+            return fallback;
+        }
+    }
+
+    function extractApiError(payload, status) {
+        if (payload && typeof payload === 'object') {
+            if (typeof payload.detail === 'string' && payload.detail) return payload.detail;
+            if (Array.isArray(payload.detail)) {
+                const msgs = payload.detail.map(d => (d && typeof d === 'object' ? (d.msg || JSON.stringify(d)) : String(d))).filter(Boolean);
+                if (msgs.length) return msgs.join('; ');
+            }
+            if (payload.error && typeof payload.error === 'object' && payload.error.message) return String(payload.error.message);
+            if (typeof payload.error === 'string' && payload.error) return payload.error;
+            if (typeof payload.message === 'string' && payload.message) return payload.message;
+        }
+        if (typeof payload === 'string' && payload.trim()) return payload.trim().slice(0, 300);
+        return `HTTP ${status}`;
     }
 
     function cohereHeaders(extra = {}) {
@@ -157,10 +227,11 @@
     }
 
     function formatBytes(bytes) {
-        if (!bytes) return '0 B';
+        const n = Number(bytes);
+        if (!Number.isFinite(n) || n <= 0) return '0 B';
         const u = ['B', 'KB', 'MB', 'GB'];
-        const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), 3);
-        return `${(bytes / Math.pow(1024, i)).toFixed(i ? 1 : 0)} ${u[i]}`;
+        const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), 3);
+        return `${(n / Math.pow(1024, i)).toFixed(i ? 1 : 0)} ${u[i]}`;
     }
 
     function fmtClock(sec) {
@@ -415,7 +486,12 @@
 
         const hasWords = Array.isArray(result.words) && result.words.length > 0;
         const providerTag = result.provider === 'whisperx' ? 'WhisperX' : 'Cohere';
-        const baseName = String(result.filename || audioFilename || 'transcript').replace(/\.[^/.]+$/, '');
+        const rawBase = String(result.filename || audioFilename || 'transcript')
+            .split(/[\\/]/).pop()
+            .replace(/[\u0000-\u001F\u007F<>:"|?*]/g, '')
+            .replace(/\.[^/.]+$/, '')
+            .trim();
+        const baseName = rawBase || 'transcript';
         const ext = hasWords ? 'elrc' : 'lrc';
         const virtualName = `${baseName} (${providerTag}).${ext}`;
 
@@ -429,18 +505,21 @@
             originalFilename = baseName;
         }
 
-        // Update language metadata if detected
-        if (window.appMetadata && result.language && result.language !== 'auto' && result.language !== 'unknown') {
-            window.appMetadata.language = String(result.language);
+        // Update language metadata if detected and valid BCP-47-like code
+        const cleanLang = String(result.language || '').trim();
+        if (window.appMetadata && cleanLang && cleanLang !== 'auto' && cleanLang !== 'unknown' && /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(cleanLang)) {
+            window.appMetadata.language = cleanLang;
             if (typeof window.saveAppMetadata === 'function') window.saveAppMetadata();
         }
 
         // Project duration fallback when no audio loaded
-        if (!audio.src) {
+        if (typeof audio === 'undefined' || !audio || !audio.src) {
             if (Number.isFinite(result.duration) && result.duration > 0) {
                 duration = Math.round(result.duration * 1000);
             } else if (lines.length) {
-                duration = lines[lines.length - 1].endMs + 2000;
+                let maxEnd = 0;
+                for (let i = 0; i < lines.length; i++) if (lines[i].endMs > maxEnd) maxEnd = lines[i].endMs;
+                duration = maxEnd + 2000;
             }
         }
 
@@ -684,6 +763,7 @@
     }
 
     async function toggleMicRecording() {
+        if (micStarting) return;
         if (micRecorder && micRecorder.state === 'recording') {
             if (el('tr-mic-label')) el('tr-mic-label').textContent = 'Finishing...';
             try { micRecorder.stop(); } catch (err) {
@@ -703,7 +783,10 @@
             return;
         }
 
+        const myMicSeq = ++micSeq;
+        micStarting = true;
         const deviceId = el('tr-mic-device') ? el('tr-mic-device').value : '';
+        if (el('tr-mic-btn')) el('tr-mic-btn').disabled = true;
         if (el('tr-mic-device')) el('tr-mic-device').disabled = true;
         if (el('tr-mic-refresh')) el('tr-mic-refresh').disabled = true;
         setMicStatus('Requesting microphone access...');
@@ -712,24 +795,46 @@
             const audioConstraints = deviceId
                 ? { deviceId: { exact: deviceId }, echoCancellation: true, noiseSuppression: true, autoGainControl: true }
                 : { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-            micStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+            if (myMicSeq !== micSeq) {
+                stream.getTracks().forEach(t => { try { t.stop(); } catch (_) {} });
+                return;
+            }
+            micStream = stream;
+            micStream.getTracks().forEach(track => {
+                track.onended = () => {
+                    if (micRecorder && micRecorder.state === 'recording') {
+                        try { micRecorder.stop(); } catch (_) {}
+                        setMicStatus('Microphone disconnected — recording stopped.', true);
+                    }
+                };
+            });
             await refreshMicDevices(false);
+            if (myMicSeq !== micSeq) {
+                releaseMicStream();
+                return;
+            }
             if (el('tr-mic-device')) el('tr-mic-device').disabled = true;
             if (el('tr-mic-refresh')) el('tr-mic-refresh').disabled = true;
 
             const preferred = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
             const mimeType = preferred.find((t) => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) || '';
-            micRecorder = mimeType ? new MediaRecorder(micStream, { mimeType }) : new MediaRecorder(micStream);
+            const rec = mimeType ? new MediaRecorder(micStream, { mimeType }) : new MediaRecorder(micStream);
+            micRecorder = rec;
             micChunks = [];
 
-            micRecorder.ondataavailable = (evt) => {
-                if (evt.data && evt.data.size > 0) micChunks.push(evt.data);
+            rec.ondataavailable = (evt) => {
+                if (myMicSeq === micSeq && evt.data && evt.data.size > 0) micChunks.push(evt.data);
             };
-            micRecorder.onerror = (evt) => {
+            rec.onerror = (evt) => {
                 setMicStatus(`Recording error: ${(evt.error && evt.error.message) || 'Unknown error'}`, true);
+                micRecorder = null;
+                micChunks = [];
+                releaseMicStream();
             };
-            micRecorder.onstop = async () => {
-                const actualMime = (micRecorder && micRecorder.mimeType) || (micChunks[0] && micChunks[0].type) || 'audio/webm';
+            rec.onstop = async () => {
+                if (myMicSeq !== micSeq) { releaseMicStream(); return; }
+                const actualMime = rec.mimeType || (micChunks[0] && micChunks[0].type) || 'audio/webm';
                 const ext = actualMime.includes('ogg') ? 'ogg' : actualMime.includes('mp4') ? 'm4a' : actualMime.includes('wav') ? 'wav' : 'webm';
                 const blob = new Blob(micChunks, { type: actualMime });
                 micChunks = [];
@@ -744,8 +849,9 @@
                 const baseName = `mic-recording-${stamp}`;
                 setMicStatus('Finalizing recording...');
 
-                // Convert MediaRecorder WebM/OGG to PCM WAV so duration header is exact (avoids Infinity:NaN.NaN)
-                let recFile = await blobToWavFile(blob, baseName);
+                // Skip heavy PCM WAV conversion for oversized clips to avoid ~400MB+ RAM spikes
+                let recFile = blob.size <= MAX_WAV_CONVERT_BYTES ? await blobToWavFile(blob, baseName) : null;
+                if (myMicSeq !== micSeq) return; // superseded by newer recording/clear
                 if (!recFile) {
                     recFile = new File([blob], `${baseName}.${ext}`, { type: actualMime });
                 }
@@ -757,7 +863,7 @@
                 setMicStatus(`Recording ready (${formatBytes(recFile.size)}). Click "To Editor" to replace editor audio.`);
             };
 
-            micRecorder.start(250);
+            rec.start(250);
             micStartedAt = Date.now();
             if (el('tr-mic-btn')) el('tr-mic-btn').classList.add('recording');
             if (el('tr-mic-label')) el('tr-mic-label').textContent = 'Stop Recording (00:00)';
@@ -778,6 +884,9 @@
                         ? 'Microphone is already in use by another app.'
                         : (err.message || err.name);
             setMicStatus(`Mic error: ${detail}`, true);
+        } finally {
+            micStarting = false;
+            if (el('tr-mic-btn')) el('tr-mic-btn').disabled = false;
         }
     }
 
@@ -871,6 +980,9 @@
         const quickBtn = el('btn-quick-transcribe');
         if (runBtn) runBtn.disabled = running;
         if (resetBtn) resetBtn.disabled = running;
+        ['tr-prov-cohere', 'tr-prov-whisperx', 'tr-cohere-url', 'tr-cohere-switch', 'tr-wx-url', 'tr-wx-apimode'].forEach((id) => {
+            if (el(id)) el(id).disabled = running;
+        });
         if (runTopBtn) {
             runTopBtn.disabled = running;
             runTopBtn.classList.toggle('tr-hidden', running);
@@ -946,6 +1058,7 @@
                 } catch (e) {
                     if (!/\/api$/.test(base) && String(e.message).startsWith('NOT_JSON')) {
                         out = await fetchCohereHealth(`${base}/api`, ctrl.signal);
+                        if (seq !== healthSeq) return false;
                         cfg.cohere.url = `${base}/api`;
                         if (el('tr-cohere-url')) el('tr-cohere-url').value = cfg.cohere.url;
                         saveCfg();
@@ -955,7 +1068,7 @@
                 }
                 if (seq !== healthSeq) return false;
                 const { res, data } = out;
-                if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+                if (!res.ok) throw new Error(extractApiError(data, res.status));
 
                 const isUp = data.status === 'ready' || data.status === 'ok';
                 const activeModel = data.model || data.active_model;
@@ -965,9 +1078,12 @@
                     pill.className = 'tr-health-pill ok';
                     label.textContent = `${data.offline ? 'Offline' : 'Online'} · ${short} (${data.device || '?'})`;
                     if (syncDropdown && el('tr-cohere-model')) {
-                        el('tr-cohere-model').value = activeModel;
-                        cfg.cohere.model = activeModel;
-                        saveCfg();
+                        const sel = el('tr-cohere-model');
+                        if (Array.from(sel.options).some(o => o.value === activeModel)) {
+                            sel.value = activeModel;
+                            cfg.cohere.model = activeModel;
+                            saveCfg();
+                        }
                     }
                     return true;
                 } else if (isUp) {
@@ -1039,6 +1155,10 @@
     }
 
     async function switchCohereModel() {
+        if (isRunning) {
+            notify('Cannot switch models while a transcription job is running.', 'warning');
+            return;
+        }
         const targetModel = el('tr-cohere-model').value;
         const base = normalizeUrl(cfg.cohere.url, 'http://127.0.0.1:8000');
         const btn = el('tr-cohere-switch');
@@ -1046,19 +1166,23 @@
         setStatus(`Switching model to ${targetModel.split('/').pop()}...`);
         setProgress(0, true, true);
         const t0 = startTimer();
+        const swCtrl = new AbortController();
+        const swTimer = setTimeout(() => swCtrl.abort(), 120000);
         try {
             const res = await fetch(`${base}/models/switch`, {
                 method: 'POST',
                 headers: cohereHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify({ model: targetModel }),
+                signal: swCtrl.signal,
             });
             const data = await res.json().catch(() => ({}));
-            if (el('tr-json-out')) el('tr-json-out').textContent = JSON.stringify(data, null, 2);
-            if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+            if (!res.ok) throw new Error(extractApiError(data, res.status));
             const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
             if (data.fallback_used) {
-                if (data.model) {
-                    el('tr-cohere-model').value = data.model;
+                if (data.model && el('tr-cohere-model')) {
+                    if (Array.from(el('tr-cohere-model').options).some(o => o.value === data.model)) {
+                        el('tr-cohere-model').value = data.model;
+                    }
                     cfg.cohere.model = data.model;
                     saveCfg();
                 }
@@ -1070,9 +1194,11 @@
             }
             checkHealth(true);
         } catch (err) {
-            setStatus(`Model switch error: ${err.message}`, 'err');
-            notify(err.message, 'error', 4500);
+            const msg = err && err.name === 'AbortError' ? 'Model switch timed out after 120s.' : err.message;
+            setStatus(`Model switch error: ${msg}`, 'err');
+            notify(msg, 'error', 4500);
         } finally {
+            clearTimeout(swTimer);
             stopTimer();
             setProgress(0, false, false);
             btn.disabled = false;
@@ -1081,62 +1207,90 @@
 
     // ── Normalize API Payloads ──
     function normalizeCohereResult(data, file, fallbackMode) {
-        const words = Array.isArray(data.words)
-            ? data.words.map((w) => ({
+        const safeData = isPlainObj(data) ? data : {};
+        const words = Array.isArray(safeData.words)
+            ? safeData.words.filter(isPlainObj).map((w) => ({
                 word: String(w.word || w.text || '').trim(),
-                start: Number(w.start) || 0,
-                end: Number(w.end) || Number(w.start) || 0,
+                start: Number.isFinite(Number(w.start)) ? Number(w.start) : 0,
+                end: Number.isFinite(Number(w.end)) ? Number(w.end) : (Number.isFinite(Number(w.start)) ? Number(w.start) : 0),
             })).filter((w) => w.word)
             : [];
+        const warnings = [];
+        if (safeData.model_fallback) {
+            const fbModel = isPlainObj(safeData.model_fallback) ? (safeData.model_fallback.fallback_model || safeData.model) : safeData.model;
+            const fbReason = isPlainObj(safeData.model_fallback) ? (safeData.model_fallback.reason || 'memory limit') : 'auto-fallback';
+            warnings.push(`Model auto-fallback to ${fbModel} (${fbReason}).`);
+        } else if (safeData.alignment_error) {
+            warnings.push(`Alignment warning: ${safeData.alignment_error}`);
+        }
         return {
             provider: 'cohere',
-            mode: data.mode || fallbackMode || 'transcribe',
-            model: data.model || cfg.cohere.model,
-            device: data.device || '',
-            filename: data.filename || (file && file.name) || 'audio',
-            language: data.language || cfg.cohere.language || 'auto',
-            duration: Number(data.duration) || 0,
-            text: data.text || words.map((w) => w.word).join(' '),
+            mode: safeData.mode || fallbackMode || 'transcribe',
+            model: safeData.model || cfg.cohere.model,
+            device: safeData.device || '',
+            filename: safeData.filename || (file && file.name) || 'audio',
+            language: safeData.language || cfg.cohere.language || 'auto',
+            duration: Number.isFinite(Number(safeData.duration)) ? Number(safeData.duration) : 0,
+            text: typeof safeData.text === 'string' ? safeData.text : words.map((w) => w.word).join(' '),
             words,
             segments: [],
-            warnings: data.model_fallback
-                ? [`Model auto-fallback to ${data.model_fallback.fallback_model || data.model} (${data.model_fallback.reason || 'memory limit'}).`]
-                : (data.alignment_error ? [`Alignment warning: ${data.alignment_error}`] : []),
-            raw: data,
+            warnings,
+            raw: safeData,
         };
     }
 
     function normalizeWhisperXResult(res, file) {
-        const rawSegments = Array.isArray(res.segments) ? res.segments : [];
+        const safeRes = isPlainObj(res) ? res : {};
+        const rawSegments = Array.isArray(safeRes.segments) ? safeRes.segments.filter(isPlainObj) : [];
+        const flatSortedWords = Array.isArray(safeRes.words)
+            ? safeRes.words.filter(w => isPlainObj(w) && Number.isFinite(Number(w.start))).slice().sort((a, b) => Number(a.start) - Number(b.start))
+            : [];
+        let flatCursor = 0;
         const flatWords = [];
+        const pushNormWord = (w, fallbackStart, speaker) => {
+            if (!isPlainObj(w)) return null;
+            const txt = String(w.word || w.text || '').trim();
+            if (!txt) return null;
+            const hasStart = w.start !== undefined && w.start !== null && typeof w.start !== 'boolean' && Number.isFinite(Number(w.start));
+            const hasEnd = w.end !== undefined && w.end !== null && typeof w.end !== 'boolean' && Number.isFinite(Number(w.end));
+            const ws = hasStart ? Number(w.start) : fallbackStart;
+            const we = hasEnd ? Number(w.end) : ws;
+            const obj = { word: txt, start: ws, end: we, speaker: speaker || '' };
+            const hasScore = w.score !== undefined && w.score !== null && w.score !== '' && typeof w.score !== 'boolean' && Number.isFinite(Number(w.score));
+            if (hasScore) {
+                obj.confidence = Math.round(Number(w.score) * 100);
+                obj.score = Number(w.score);
+            }
+            return obj;
+        };
+
         const normSegments = rawSegments.map((seg, idx) => {
-            const segStart = Number(seg.start) || 0;
-            const segEnd = Number(seg.end) || segStart;
+            const segStart = Number.isFinite(Number(seg.start)) ? Number(seg.start) : 0;
+            const segEnd = Number.isFinite(Number(seg.end)) ? Number(seg.end) : segStart;
             const speaker = seg.speaker || seg.speaker_id || '';
             let segWords = Array.isArray(seg.words) ? seg.words : [];
 
-            // OpenAI v1 verbose_json returns flat top-level words array
-            if (!segWords.length && Array.isArray(res.words) && res.words.length) {
-                segWords = res.words.filter((w) => {
-                    const at = Number(w.start);
-                    return Number.isFinite(at) && at >= segStart - 0.001 && (at < segEnd || (idx === rawSegments.length - 1 && at <= segEnd + 0.001));
-                });
+            // Assign each flat v1 word to at most one segment (prevents boundary duplication & gap loss)
+            if (!segWords.length && flatSortedWords.length) {
+                const nextSeg = rawSegments[idx + 1];
+                const nextStart = nextSeg && Number.isFinite(Number(nextSeg.start)) ? Number(nextSeg.start) : Infinity;
+                const upper = idx === rawSegments.length - 1 ? Infinity : Math.min(segEnd, nextStart);
+                const assigned = [];
+                while (flatCursor < flatSortedWords.length) {
+                    const at = Number(flatSortedWords[flatCursor].start);
+                    if (at < upper || (idx === rawSegments.length - 1 && at <= segEnd + 0.001)) {
+                        assigned.push(flatSortedWords[flatCursor++]);
+                    } else {
+                        break;
+                    }
+                }
+                segWords = assigned;
             }
 
             const normWords = [];
             for (const w of segWords) {
-                if (!w || typeof w !== 'object') continue;
-                const txt = String(w.word || w.text || '').trim();
-                if (!txt) continue;
-                const hasStart = w.start !== undefined && w.start !== null && Number.isFinite(Number(w.start));
-                const hasEnd = w.end !== undefined && w.end !== null && Number.isFinite(Number(w.end));
-                const ws = hasStart ? Number(w.start) : segStart;
-                const we = hasEnd ? Number(w.end) : ws;
-                const obj = { word: txt, start: ws, end: we, speaker };
-                if (w.score !== undefined && Number.isFinite(Number(w.score))) {
-                    obj.confidence = Math.round(Number(w.score) * 100);
-                    obj.score = Number(w.score);
-                }
+                const obj = pushNormWord(w, segStart, speaker);
+                if (!obj) continue;
                 normWords.push(obj);
                 flatWords.push(obj);
             }
@@ -1150,23 +1304,17 @@
             };
         });
 
-        // If no segments returned but flat words exist
-        if (!flatWords.length && Array.isArray(res.words)) {
-            for (const w of res.words) {
-                const txt = String(w.word || w.text || '').trim();
-                if (!txt) continue;
-                flatWords.push({
-                    word: txt,
-                    start: Number(w.start) || 0,
-                    end: Number(w.end) || Number(w.start) || 0,
-                    speaker: '',
-                });
+        // If no segments returned but flat words exist (preserving score/confidence)
+        if (!flatWords.length && Array.isArray(safeRes.words)) {
+            for (const w of safeRes.words) {
+                const obj = pushNormWord(w, 0, '');
+                if (obj) flatWords.push(obj);
             }
         }
 
-        const warnings = Array.isArray(res.warnings) ? res.warnings.slice() : [];
-        if (res.fallback_used && res.requested_model && res.requested_model !== res.model) {
-            warnings.unshift(`Auto-fallback: ${res.requested_model} → ${res.model} (${res.device || ''}).`);
+        const warnings = Array.isArray(safeRes.warnings) ? safeRes.warnings.slice() : [];
+        if (safeRes.fallback_used && safeRes.requested_model && safeRes.requested_model !== safeRes.model) {
+            warnings.unshift(`Auto-fallback: ${safeRes.requested_model} → ${safeRes.model} (${safeRes.device || ''}).`);
         }
 
         return {
@@ -1209,6 +1357,12 @@
         abortRequested = false;
         const jobProvider = cfg.provider;
         activeJobProvider = jobProvider;
+        activeJobUrl = jobProvider === 'whisperx'
+            ? normalizeUrl(cfg.whisperx.url, 'http://127.0.0.1:8765')
+            : normalizeUrl(cfg.cohere.url, 'http://127.0.0.1:8000');
+        activeJobApiMode = jobProvider === 'whisperx' ? cfg.whisperx.apiMode : 'v2';
+        const initialLyricsSig = (typeof lines !== 'undefined' && Array.isArray(lines)) ? JSON.stringify(lines) : '[]';
+        const initialAudioName = typeof audioFilename !== 'undefined' ? String(audioFilename || '') : '';
         abortCtrl = new AbortController();
         clearTimeout(pollTimer);
         clearTimeout(abortFallbackTimer);
@@ -1258,14 +1412,25 @@
             setProgress(100, false, false);
 
             if (autoLoadOnSuccess) {
+                const curLyricsSig = (typeof lines !== 'undefined' && Array.isArray(lines)) ? JSON.stringify(lines) : '[]';
+                const curAudioName = typeof audioFilename !== 'undefined' ? String(audioFilename || '') : '';
+                const userChangedEditor = (curLyricsSig !== initialLyricsSig) || (curAudioName !== initialAudioName);
                 const hadLyrics = (typeof lines !== 'undefined' && lines.length > 0) || Boolean(typeof lyricsFullname !== 'undefined' && lyricsFullname);
-                const ok = applyResultToEditor(normalized, { replaced: hadLyrics });
-                if (quickWidgetMode) {
-                    setQuickWidgetVisible(true, warnState, ok ? `${verb} & Loaded` : `${verb} (check warnings)`);
-                    scheduleQuickWidgetHide(2800);
-                }
-                if (ok && !quickWidgetMode) {
-                    closeTranscribeModal();
+                if (userChangedEditor && !confirm('You edited lyrics or audio while transcription was running. Replace current lyrics with the transcription result?')) {
+                    if (quickWidgetMode) {
+                        setQuickWidgetVisible(true, 'info', `${verb} Done (click to review)`);
+                        scheduleQuickWidgetHide(4500);
+                    }
+                    notify(`${verb} finished (${elapsed}s). Open Transcribe to review & load.`, 'info', 4500);
+                } else {
+                    const ok = applyResultToEditor(normalized, { replaced: hadLyrics });
+                    if (quickWidgetMode) {
+                        setQuickWidgetVisible(true, warnState, ok ? `${verb} & Loaded` : `${verb} (check warnings)`);
+                        scheduleQuickWidgetHide(2800);
+                    }
+                    if (ok && !quickWidgetMode) {
+                        closeTranscribeModal({ dismissQuickConfirm: true });
+                    }
                 }
             } else {
                 if (quickWidgetMode) {
@@ -1343,10 +1508,11 @@
 
         const ct = res.headers.get('content-type') || '';
         let data;
-        if (ct.includes('application/json')) {
-            data = await res.json();
-            if (res.status === 499 || data.status === 'aborted') return null;
-            if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+        if (ct.includes('json')) {
+            data = await res.json().catch(() => null);
+            if (res.status === 499 || (data && data.status === 'aborted')) return null;
+            if (!res.ok) throw new Error(extractApiError(data, res.status));
+            if (!isPlainObj(data)) throw new Error('Cohere returned an invalid JSON payload.');
         } else {
             const textBody = await res.text();
             if (res.status === 499) return null;
@@ -1359,11 +1525,15 @@
         if (headerModel && (!data.model || headerFallback)) {
             data.model = headerModel;
         }
-        return normalizeCohereResult(data, file, cfg.cohere.mode);
+        const normalized = normalizeCohereResult(data, file, cfg.cohere.mode);
+        if (headerFallback && !data.model_fallback) {
+            normalized.warnings.unshift(`Model auto-fallback to ${headerModel || data.model}.`);
+        }
+        return normalized;
     }
 
     async function runWhisperX(file, signal) {
-        const base = normalizeUrl(cfg.whisperx.url, 'http://127.0.0.1:8765');
+        const base = activeJobUrl || normalizeUrl(cfg.whisperx.url, 'http://127.0.0.1:8765');
         const wx = cfg.whisperx;
         const fd = new FormData();
         fd.append('file', file, file.name);
@@ -1375,7 +1545,11 @@
         fd.append('task', wx.task);
         fd.append('align', wx.task === 'transcribe' && wx.align ? 'true' : 'false');
         fd.append('diarize', wx.diarize ? 'true' : 'false');
-        fd.append('hf_token', el('tr-wx-hftoken') ? el('tr-wx-hftoken').value : '');
+        // Security: only send Hugging Face token when diarization is actually enabled
+        if (wx.diarize) {
+            const hfVal = el('tr-wx-hftoken') ? el('tr-wx-hftoken').value.trim() : '';
+            if (hfVal) fd.append('hf_token', hfVal);
+        }
         fd.append('min_speakers', String(wx.minSpeakers || 0));
         fd.append('max_speakers', String(wx.maxSpeakers || 0));
         fd.append('auto_fallback', wx.autoFallback ? 'true' : 'false');
@@ -1389,54 +1563,89 @@
             setStatus(`Sending synchronous WhisperX v1 ${wx.task} request...`);
             const res = await fetch(`${base}${path}`, { method: 'POST', body: fd, signal });
             const ct = res.headers.get('content-type') || '';
-            const payload = ct.includes('json') ? await res.json() : await res.text();
+            const payload = ct.includes('json') ? await res.json().catch(() => null) : await res.text();
             if (!res.ok) {
-                const detail = payload && payload.detail ? payload.detail : (typeof payload === 'string' ? payload.slice(0, 300) : `HTTP ${res.status}`);
-                throw new Error(detail);
+                throw new Error(extractApiError(payload, res.status));
             }
             return normalizeWhisperXResult(payload, file);
         }
 
-        // v2 async job with polling + abort
+        // v2 async job with bounded polling, transient retry, and clean AbortSignal cleanup
         setStatus('Uploading media to WhisperX v2...');
         const createRes = await fetch(`${base}/v2/audio/transcriptions`, { method: 'POST', body: fd, signal });
         const createCt = createRes.headers.get('content-type') || '';
-        const created = createCt.includes('json') ? await createRes.json() : await createRes.text();
+        const created = createCt.includes('json') ? await createRes.json().catch(() => null) : await createRes.text();
         if (!createRes.ok) {
-            const detail = created && created.detail ? created.detail : `HTTP ${createRes.status}`;
-            throw new Error(detail);
+            throw new Error(extractApiError(created, createRes.status));
         }
-        const jobId = created.job_id || created.id;
+        const jobId = isPlainObj(created) ? (created.job_id || created.id) : null;
         if (!jobId) throw new Error('WhisperX did not return a job_id.');
         activeJobId = jobId;
 
+        const pollStartedAt = Date.now();
+        let consecutiveErrors = 0;
+
         while (true) {
             if (signal.aborted) throw new Error('__ABORTED__');
-            const pRes = await fetch(`${base}/v2/audio/transcriptions/${encodeURIComponent(jobId)}`, { signal, cache: 'no-store' });
-            const job = await pRes.json().catch(() => ({}));
-            if (!pRes.ok) throw new Error(job.detail || `Polling error HTTP ${pRes.status}`);
-
-            const pct = clampNum(Number(job.progress || 0), 0, 100, 0);
-            setProgress(pct, pct === 0, true);
-            setStatus(`${pct}% · ${job.message || job.status || 'Processing...'}`);
-
-            if (job.status === 'completed') {
-                if (!job.result) throw new Error('WhisperX completed without result payload.');
-                return normalizeWhisperXResult(job.result, file);
+            if (Date.now() - pollStartedAt > POLL_MAX_DURATION_MS) {
+                throw new Error('WhisperX job polling timed out after 60 minutes.');
             }
-            if (job.status === 'cancelled') {
-                return null;
+            let job = null;
+            try {
+                const pRes = await fetch(`${base}/v2/audio/transcriptions/${encodeURIComponent(jobId)}`, { signal, cache: 'no-store' });
+                const pCt = pRes.headers.get('content-type') || '';
+                const body = pCt.includes('json') ? await pRes.json().catch(() => null) : null;
+                if (!pRes.ok) {
+                    if (pRes.status >= 500 && ++consecutiveErrors < POLL_MAX_ERRORS) {
+                        setStatus(`Transient HTTP ${pRes.status}, retrying (${consecutiveErrors}/${POLL_MAX_ERRORS})...`, 'warn');
+                    } else {
+                        throw new Error(extractApiError(body, pRes.status));
+                    }
+                } else if (!isPlainObj(body)) {
+                    if (++consecutiveErrors >= POLL_MAX_ERRORS) {
+                        throw new Error('WhisperX returned invalid JSON repeatedly during polling.');
+                    }
+                } else {
+                    consecutiveErrors = 0;
+                    job = body;
+                }
+            } catch (pollErr) {
+                if (signal.aborted || (pollErr && (pollErr.name === 'AbortError' || pollErr.message === '__ABORTED__'))) {
+                    throw new Error('__ABORTED__');
+                }
+                if (++consecutiveErrors >= POLL_MAX_ERRORS) throw pollErr;
             }
-            if (job.status === 'failed') {
-                throw new Error(job.error || job.message || 'WhisperX job failed.');
+
+            if (job) {
+                const pct = clampNum(Number(job.progress || 0), 0, 100, 0);
+                setProgress(pct, pct === 0, true);
+                setStatus(`${pct}% · ${job.message || job.status || 'Processing...'}`);
+
+                if (job.status === 'completed') {
+                    if (!job.result) throw new Error('WhisperX completed without result payload.');
+                    return normalizeWhisperXResult(job.result, file);
+                }
+                if (job.status === 'cancelled') {
+                    return null;
+                }
+                if (job.status === 'failed' || job.status === 'error') {
+                    throw new Error(job.error || job.message || 'WhisperX job failed.');
+                }
+                if (job.status && !['queued', 'pending', 'running', 'processing', 'starting'].includes(String(job.status).toLowerCase())) {
+                    throw new Error(`Unexpected WhisperX job status: ${job.status}`);
+                }
             }
 
             await new Promise((resolve, reject) => {
-                pollTimer = setTimeout(resolve, 1000);
-                signal.addEventListener('abort', () => {
+                const onAbort = () => {
                     clearTimeout(pollTimer);
                     reject(new Error('__ABORTED__'));
-                }, { once: true });
+                };
+                pollTimer = setTimeout(() => {
+                    signal.removeEventListener('abort', onAbort);
+                    resolve();
+                }, consecutiveErrors > 0 ? 2000 : 1000);
+                signal.addEventListener('abort', onAbort, { once: true });
             });
         }
     }
@@ -1444,25 +1653,13 @@
     async function abortActive() {
         if (!isRunning || abortRequested) return;
         abortRequested = true;
-        const abortBtn = el('tr-btn-abort');
-        const abortTopBtn = el('tr-btn-abort-top');
-        const qtAbortBtn = el('qt-prog-abort');
-        if (abortBtn) {
-            abortBtn.disabled = true;
-            abortBtn.textContent = 'Aborting...';
-        }
-        if (abortTopBtn) {
-            abortTopBtn.disabled = true;
-            abortTopBtn.textContent = 'Aborting...';
-        }
-        if (qtAbortBtn) {
-            qtAbortBtn.disabled = true;
-            qtAbortBtn.textContent = 'Aborting...';
-        }
+        ['tr-btn-abort', 'tr-btn-abort-top', 'qt-prog-abort'].forEach((id) => {
+            if (el(id)) { el(id).disabled = true; el(id).textContent = 'Aborting...'; }
+        });
         setStatus('Aborting active job...');
 
         if (activeJobId && activeJobProvider === 'cohere') {
-            const base = normalizeUrl(cfg.cohere.url, 'http://127.0.0.1:8000');
+            const base = activeJobUrl || normalizeUrl(cfg.cohere.url, 'http://127.0.0.1:8000');
             abortFallbackTimer = setTimeout(() => abortCtrl && abortCtrl.abort(), 3500);
             try {
                 const res = await fetch(`${base}/abort`, {
@@ -1474,11 +1671,12 @@
             } catch (_) {
                 if (abortCtrl) abortCtrl.abort();
             }
-        } else if (activeJobId && activeJobProvider === 'whisperx' && cfg.whisperx.apiMode === 'v2') {
-            const base = normalizeUrl(cfg.whisperx.url, 'http://127.0.0.1:8765');
+        } else if (activeJobId && activeJobProvider === 'whisperx' && activeJobApiMode === 'v2') {
+            const base = activeJobUrl || normalizeUrl(cfg.whisperx.url, 'http://127.0.0.1:8765');
             abortFallbackTimer = setTimeout(() => abortCtrl && abortCtrl.abort(), 6000);
             try {
-                await fetch(`${base}/v2/audio/transcriptions/${encodeURIComponent(activeJobId)}/abort`, { method: 'POST' });
+                const res = await fetch(`${base}/v2/audio/transcriptions/${encodeURIComponent(activeJobId)}/abort`, { method: 'POST' });
+                if (!res.ok && abortCtrl) abortCtrl.abort();
             } catch (_) {
                 if (abortCtrl) abortCtrl.abort();
             }
@@ -1841,6 +2039,8 @@
         const isCohere = cfg.provider === 'cohere';
         el('tr-prov-cohere').classList.toggle('active', isCohere);
         el('tr-prov-whisperx').classList.toggle('active', !isCohere);
+        el('tr-prov-cohere').setAttribute('aria-selected', String(isCohere));
+        el('tr-prov-whisperx').setAttribute('aria-selected', String(!isCohere));
         el('tr-conn-cohere').classList.toggle('tr-hidden', !isCohere);
         el('tr-conn-whisperx').classList.toggle('tr-hidden', isCohere);
         el('tr-params-cohere').classList.toggle('tr-hidden', !isCohere);
@@ -1863,6 +2063,8 @@
         const isAlign = cfg.cohere.mode === 'align';
         el('tr-tab-transcribe').classList.toggle('active', !isAlign);
         el('tr-tab-align').classList.toggle('active', isAlign);
+        el('tr-tab-transcribe').setAttribute('aria-selected', String(!isAlign));
+        el('tr-tab-align').setAttribute('aria-selected', String(isAlign));
         el('tr-cohere-trans-panel').classList.toggle('tr-hidden', isAlign);
         el('tr-cohere-align-panel').classList.toggle('tr-hidden', !isAlign);
 
@@ -1940,9 +2142,11 @@
         const modal = el('transcribe-modal');
         if (!modal) return;
         returnToQuickConfirm = Boolean(opts.fromQuickConfirm);
+        const myOpenSeq = ++openSeq;
         modal.style.display = 'flex';
         syncTranscribeFormFromState();
         resolveEditorAudioFile().then(() => {
+            if (myOpenSeq !== openSeq || modal.style.display !== 'flex') return;
             refreshAudioUI();
             if (opts.autoRun && getSelectedAudioFile()) {
                 runRequest({ autoLoad: Boolean(opts.autoLoad) });
@@ -1957,6 +2161,15 @@
     }
 
     function closeTranscribeModal(opts = {}) {
+        if (micRecorder && micRecorder.state === 'recording') {
+            if (!confirm('Microphone recording is active. Stop recording and close?')) return;
+            micSeq++;
+            try { micRecorder.stop(); } catch (_) {}
+            micRecorder = null;
+            micChunks = [];
+            releaseMicStream();
+        }
+        openSeq++;
         cancelAnimationFrame(pvRafId);
         const modal = el('transcribe-modal');
         if (modal) modal.style.display = 'none';
@@ -2058,21 +2271,23 @@
         // Flatten words from source lines, preserving metadata
         const tokens = [];
         for (const l of sourceLines) {
-            const lineStart = Number(l.startMs) || 0;
-            const lineEnd = Math.max(lineStart + 20, Number(l.endMs) || lineStart + 20);
+            const lineStart = Number.isFinite(Number(l.startMs)) ? Number(l.startMs) : 0;
+            const lineEnd = Math.max(lineStart + 20, Number.isFinite(Number(l.endMs)) ? Number(l.endMs) : lineStart + 20);
             if (Array.isArray(l.words) && l.words.length > 0) {
                 for (const w of l.words) {
                     const txt = String(w.text || '').trim();
-                    if (!txt) continue;
+                    if (!txt || isBlankGhostToken(txt)) continue;
+                    const ws = Number.isFinite(Number(w.startMs)) ? Number(w.startMs) : lineStart;
+                    const we = Math.max(ws, Number.isFinite(Number(w.endMs)) ? Number(w.endMs) : ws);
                     tokens.push({
                         text: txt,
-                        startMs: Number(w.startMs) || lineStart,
-                        endMs: Math.max(Number(w.startMs) || lineStart, Number(w.endMs) || Number(w.startMs) || lineStart),
+                        startMs: ws,
+                        endMs: we,
                         confidence: w.confidence,
                         score: w.score,
-                        isBackground: w.isBackground,
-                        role: w.role,
-                        agent: l.agent,
+                        isBackground: w.isBackground || l.isBackground,
+                        role: w.role || l.role,
+                        agent: w.agent || l.agent,
                         songPart: l.songPart,
                     });
                 }
@@ -2083,6 +2298,8 @@
                         text: s.text,
                         startMs: s.startMs,
                         endMs: s.endMs,
+                        isBackground: l.isBackground,
+                        role: l.role,
                         agent: l.agent,
                         songPart: l.songPart,
                     });
@@ -2112,8 +2329,14 @@
 
         let nextWId = 1;
         return groups.map((grp, gi) => {
-            const startMs = Math.min(...grp.map((w) => w.startMs));
-            const endMs = Math.max(startMs + 20, ...grp.map((w) => w.endMs));
+            let startMs = grp[0].startMs;
+            let endMs = grp[0].endMs;
+            for (let i = 1; i < grp.length; i++) {
+                if (grp[i].startMs < startMs) startMs = grp[i].startMs;
+                if (grp[i].endMs > endMs) endMs = grp[i].endMs;
+            }
+            endMs = Math.max(startMs + 20, endMs);
+            const allBg = grp.every((w) => w.isBackground || w.role === 'x-bg');
             const obj = {
                 id: gi + 1,
                 startMs,
@@ -2130,9 +2353,11 @@
                     if (w.score !== undefined) wo.score = w.score;
                     if (w.isBackground) wo.isBackground = true;
                     if (w.role) wo.role = w.role;
+                    if (w.agent) wo.agent = w.agent;
                     return wo;
                 }),
             };
+            if (allBg) { obj.isBackground = true; obj.role = 'x-bg'; }
             if (grp[0].agent) obj.agent = grp[0].agent;
             if (grp[0].songPart) obj.songPart = grp[0].songPart;
             return obj;
@@ -2157,7 +2382,7 @@
             };
         }
 
-        // Replace selected lines in-place cleanly (consecutive blocks)
+        // Deep-clone unselected lines so previewing NEVER mutates live editor line/word IDs
         const out = [];
         let buf = [];
         const flushBuf = () => {
@@ -2170,7 +2395,7 @@
                 buf.push(l);
             } else {
                 flushBuf();
-                out.push(l);
+                out.push(JSON.parse(JSON.stringify(l)));
             }
         }
         flushBuf();
@@ -2479,7 +2704,7 @@
     function unwrapRawJson(raw) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
         if (raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result) &&
-            (Array.isArray(raw.result.segments) || Array.isArray(raw.result.words))) {
+            (Array.isArray(raw.result.segments) || Array.isArray(raw.result.words) || (typeof raw.result.text === 'string' && raw.result.text.trim()))) {
             return raw.result;
         }
         return raw;
@@ -2548,6 +2773,11 @@
             normalized = detectAndNormalizeRawJson(parsed, fileName);
         } catch (err) {
             showErr(err.message);
+            return false;
+        }
+
+        if (isRunning && mode !== 'direct') {
+            notify('Wait for the running transcription job to finish (or abort it) before loading into Preview.', 'warning', 4000);
             return false;
         }
 
@@ -2661,9 +2891,19 @@
         // Health pill
         el('tr-health-pill').onclick = () => checkHealth(false);
 
-        // Cohere connection & params
-        el('tr-cohere-url').onchange = () => { cfg.cohere.url = el('tr-cohere-url').value.trim(); saveCfg(); checkHealth(false); };
-        el('tr-cohere-key').onchange = () => { cfg.cohere.apiKey = el('tr-cohere-key').value.trim(); saveCfg(); checkHealth(false); };
+        // Cohere connection & params (don't auto-send existing X-API-Key to a newly edited URL)
+        el('tr-cohere-url').onchange = () => {
+            const newUrl = el('tr-cohere-url').value.trim();
+            const changed = newUrl !== cfg.cohere.url;
+            cfg.cohere.url = newUrl;
+            saveCfg();
+            if (changed && cfg.cohere.apiKey) {
+                setStatus('URL changed — click the health pill to verify connection.', 'idle');
+            } else {
+                checkHealth(false);
+            }
+        };
+        el('tr-cohere-key').onchange = () => { cfg.cohere.apiKey = el('tr-cohere-key').value.trim(); checkHealth(false); };
         el('tr-cohere-model').onchange = () => { cfg.cohere.model = el('tr-cohere-model').value; saveCfg(); };
         el('tr-cohere-switch').onclick = switchCohereModel;
         el('tr-tab-transcribe').onclick = () => { cfg.cohere.mode = 'transcribe'; saveCfg(); syncTranscribeFormFromState(); };
@@ -2816,12 +3056,16 @@
         el('tr-out-tab-preview').onclick = () => {
             el('tr-out-tab-preview').classList.add('active');
             el('tr-out-tab-json').classList.remove('active');
+            el('tr-out-tab-preview').setAttribute('aria-selected', 'true');
+            el('tr-out-tab-json').setAttribute('aria-selected', 'false');
             el('tr-out-view-preview').classList.remove('tr-hidden');
             el('tr-out-view-json').classList.add('tr-hidden');
         };
         el('tr-out-tab-json').onclick = () => {
             el('tr-out-tab-json').classList.add('active');
             el('tr-out-tab-preview').classList.remove('active');
+            el('tr-out-tab-json').setAttribute('aria-selected', 'true');
+            el('tr-out-tab-preview').setAttribute('aria-selected', 'false');
             el('tr-out-view-json').classList.remove('tr-hidden');
             el('tr-out-view-preview').classList.add('tr-hidden');
         };
@@ -2831,56 +3075,69 @@
 
         // Import Raw JSON Modal events
         let irjLoadedFilename = '';
-        if (el('irj-close-top')) el('irj-close-top').onclick = () => { el('import-raw-json-modal').style.display = 'none'; };
-        if (el('irj-cancel')) el('irj-cancel').onclick = () => { el('import-raw-json-modal').style.display = 'none'; };
+        let irjLoadedSnapshot = '';
+        const loadIrjFile = (f) => {
+            if (!f) return;
+            if (f.size > MAX_RAW_JSON_BYTES) {
+                notify('JSON file is too large (max 20 MB).', 'error');
+                return;
+            }
+            const reader = new FileReader();
+            reader.onload = () => {
+                const txt = String(reader.result || '');
+                irjLoadedFilename = f.name;
+                irjLoadedSnapshot = txt;
+                el('irj-textarea').value = txt;
+                const st = el('irj-status');
+                const stText = el('irj-status-text');
+                if (st && stText) {
+                    st.className = 'tr-status-line ok';
+                    stText.textContent = `Loaded file: ${f.name} (${formatBytes(f.size)})`;
+                }
+            };
+            reader.onerror = () => notify('Failed to read JSON file.', 'error');
+            reader.readAsText(f);
+        };
+        const closeIrj = () => {
+            irjLoadedFilename = '';
+            irjLoadedSnapshot = '';
+            if (el('irj-file-input')) el('irj-file-input').value = '';
+            if (el('import-raw-json-modal')) el('import-raw-json-modal').style.display = 'none';
+        };
+        if (el('irj-close-top')) el('irj-close-top').onclick = closeIrj;
+        if (el('irj-cancel')) el('irj-cancel').onclick = closeIrj;
         if (el('irj-browse-btn')) el('irj-browse-btn').onclick = () => el('irj-file-input').click();
         if (el('irj-file-input')) {
             el('irj-file-input').onchange = (e) => {
                 const f = e.target.files && e.target.files[0];
-                if (!f) return;
-                irjLoadedFilename = f.name;
-                const reader = new FileReader();
-                reader.onload = () => {
-                    el('irj-textarea').value = String(reader.result || '');
-                    const st = el('irj-status');
-                    const stText = el('irj-status-text');
-                    if (st && stText) {
-                        st.className = 'tr-status-line ok';
-                        stText.textContent = `Loaded file: ${f.name} (${formatBytes(f.size)})`;
-                    }
-                };
-                reader.onerror = () => notify('Failed to read JSON file.', 'error');
-                reader.readAsText(f);
+                e.target.value = '';
+                loadIrjFile(f);
             };
         }
         if (el('irj-load-preview')) {
             el('irj-load-preview').onclick = () => {
-                importRawJsonText(el('irj-textarea').value, 'preview', irjLoadedFilename);
+                const val = el('irj-textarea').value;
+                const fn = val === irjLoadedSnapshot ? irjLoadedFilename : '';
+                if (importRawJsonText(val, 'preview', fn)) { irjLoadedFilename = ''; irjLoadedSnapshot = ''; }
             };
         }
         if (el('irj-load-direct')) {
             el('irj-load-direct').onclick = () => {
-                importRawJsonText(el('irj-textarea').value, 'direct', irjLoadedFilename);
+                const val = el('irj-textarea').value;
+                const fn = val === irjLoadedSnapshot ? irjLoadedFilename : '';
+                if (importRawJsonText(val, 'direct', fn)) { irjLoadedFilename = ''; irjLoadedSnapshot = ''; }
             };
         }
         if (el('irj-textarea')) {
+            el('irj-textarea').oninput = () => {
+                if (el('irj-textarea').value !== irjLoadedSnapshot) irjLoadedFilename = '';
+            };
             el('irj-textarea').ondragover = (e) => { e.preventDefault(); };
             el('irj-textarea').ondrop = (e) => {
                 const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
                 if (!f) return;
                 e.preventDefault();
-                irjLoadedFilename = f.name;
-                const reader = new FileReader();
-                reader.onload = () => {
-                    el('irj-textarea').value = String(reader.result || '');
-                    const st = el('irj-status');
-                    const stText = el('irj-status-text');
-                    if (st && stText) {
-                        st.className = 'tr-status-line ok';
-                        stText.textContent = `Loaded file: ${f.name} (${formatBytes(f.size)})`;
-                    }
-                };
-                reader.readAsText(f);
+                loadIrjFile(f);
             };
         }
         el('tr-word-filter').oninput = renderPreview;
@@ -3045,7 +3302,12 @@
                 if (irjOpen) {
                     e.preventDefault();
                     e.stopPropagation();
-                    el('import-raw-json-modal').style.display = 'none';
+                    if (isRunning && mode !== 'direct') {
+            notify('Wait for the running transcription job to finish (or abort it) before loading into Preview.', 'warning', 4000);
+            return false;
+        }
+
+        el('import-raw-json-modal').style.display = 'none';
                     return;
                 }
                 if (qmwOpen) {
@@ -3075,13 +3337,18 @@
                 }
                 return;
             }
-            if (trOpen && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isRunning) {
+            if (trOpen && !irjOpen && !qmwOpen && (e.ctrlKey || e.metaKey) && e.key === 'Enter' && !isRunning) {
                 e.preventDefault();
                 e.stopPropagation();
                 runRequest({ autoLoad: false });
                 return;
             }
             if (e.target && (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) {
+                e.stopPropagation();
+                return;
+            }
+            // Prevent editor shortcuts (including Ctrl+Z/S/E/etc.) from firing behind open modals
+            if ((e.ctrlKey || e.metaKey) && ['z', 'y', 's', 'e', 'o', '[', ']', '{', '}'].includes((e.key || '').toLowerCase())) {
                 e.stopPropagation();
                 return;
             }

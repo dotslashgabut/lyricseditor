@@ -1,19 +1,26 @@
 // Database (IndexedDB) for True Persistence
 const DB_NAME = 'LyricsEditorDB', DB_STORE = 'files';
+let _dbPromise = null;
 function openDB() {
-    return new Promise((resolve, reject) => {
+    if (_dbPromise) return _dbPromise;
+    _dbPromise = new Promise((resolve, reject) => {
         const req = indexedDB.open(DB_NAME, 1);
         req.onupgradeneeded = () => req.result.createObjectStore(DB_STORE);
-        req.onsuccess = () => resolve(req.result);
-        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+            const db = req.result;
+            db.onversionchange = () => { try { db.close(); } catch(e) {} _dbPromise = null; };
+            resolve(db);
+        };
+        req.onerror = () => { _dbPromise = null; reject(req.error); };
     });
+    return _dbPromise;
 }
 async function saveFileToDB(key, file) {
     try {
         const db = await openDB();
         const tx = db.transaction(DB_STORE, 'readwrite');
         tx.objectStore(DB_STORE).put(file, key);
-        return new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; });
+        await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; tx.onabort = rej; });
     } catch(e) { console.error("DB Save Failed", e); }
 }
 async function getFileFromDB(key) {
@@ -21,7 +28,7 @@ async function getFileFromDB(key) {
         const db = await openDB();
         const tx = db.transaction(DB_STORE, 'readonly');
         const req = tx.objectStore(DB_STORE).get(key);
-        return new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = rej; });
+        return await new Promise((res, rej) => { req.onsuccess = () => res(req.result); req.onerror = rej; });
     } catch(e) { return null; }
 }
 async function clearDB() {
@@ -29,20 +36,25 @@ async function clearDB() {
         const db = await openDB();
         const tx = db.transaction(DB_STORE, 'readwrite');
         tx.objectStore(DB_STORE).clear();
-        await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; });
-        db.close();
-    } catch(e) { console.error("DB Clear Failed", e); }
+        await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; tx.onabort = rej; });
+    } catch(e) {
+        console.error("DB Clear Failed", e);
+        throw e;
+    }
 }
 async function deleteFileFromDB(key) {
     try {
         const db = await openDB();
         const tx = db.transaction(DB_STORE, 'readwrite');
         tx.objectStore(DB_STORE).delete(key);
+        await new Promise((res, rej) => { tx.oncomplete = res; tx.onerror = rej; tx.onabort = rej; });
     } catch(e) { console.error("DB Delete Failed", e); }
 }
 
 // Global State
-let audio = new Audio(), lines = [];
+let audio = new Audio(), lines = [], linesVersion = 0;
+let isRestoringAudio = false;
+const activeDragPointers = new Set();
 let currentTime = 0, duration = 0, rafId = null, activeLineId = null, lockedWord = null;
 let isPlaying = false, isRepeat = false, isWordRepeat = false, isSongRepeat = false;
 let isWaveformEnabled = true, isWordHighlightEnabled = true;
@@ -78,14 +90,24 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
+function nextLineId(arr) {
+  let maxId = 0;
+  for (let i = 0; i < arr.length; i++) {
+    const n = Number(arr[i] && arr[i].id);
+    if (Number.isFinite(n) && n > maxId) maxId = n;
+  }
+  return Math.floor(maxId) + 1;
+}
+
 // Toast notifications (non-blocking replacement for alert())
 const TOAST_ICONS = { info: 'fa-info-circle', success: 'fa-check-circle', warning: 'fa-exclamation-triangle', error: 'fa-times-circle' };
 function showToast(msg, type = 'info', duration = 2800) {
   let box = $('toast-container');
   if (!box) { alert(msg); return; }
+  const safeType = Object.prototype.hasOwnProperty.call(TOAST_ICONS, type) ? type : 'info';
   const t = document.createElement('div');
-  t.className = `toast toast-${type}`;
-  t.innerHTML = `<i class="fas ${TOAST_ICONS[type] || TOAST_ICONS.info}"></i><span>${escapeHtml(msg)}</span>`;
+  t.className = `toast toast-${safeType}`;
+  t.innerHTML = `<i class="fas ${TOAST_ICONS[safeType]}"></i><span>${escapeHtml(msg)}</span>`;
   box.appendChild(t);
   while (box.children.length > 4) box.firstChild.remove();
   setTimeout(() => {
@@ -112,12 +134,18 @@ allowLineOverlap = !!loadPrefs().allowLineOverlap;
 // Modal helpers
 function closeAllModals() {
   document.querySelectorAll('.modal-overlay').forEach(m => m.style.display = 'none');
+  editingLine = null;
+  if (typeof attrEditingLine !== 'undefined') attrEditingLine = null;
+  if (typeof pendingFile !== 'undefined') pendingFile = null;
+  if (typeof pendingSegments !== 'undefined') pendingSegments = [];
+  if (typeof editSyncInterval !== 'undefined' && editSyncInterval) { clearInterval(editSyncInterval); editSyncInterval = null; }
   if (typeof clearFindHighlights === 'function') clearFindHighlights();
 }
 
 function fmt(s) {
   if(!Number.isFinite(s)||s<0)return'00:00.000';
-  const m=Math.floor(s/60),sc=Math.floor(s%60),ms=Math.floor((s%1)*1000);
+  const totalMs = Math.round(s * 1000);
+  const m = Math.floor(totalMs / 60000), sc = Math.floor((totalMs % 60000) / 1000), ms = totalMs % 1000;
   return`${String(m).padStart(2,'0')}:${String(sc).padStart(2,'0')}.${String(ms).padStart(3,'0')}`;
 }
 
@@ -200,6 +228,8 @@ function cloneAppMetadata() {
 
 // History
 function pushHistory() {
+  cancelNudgeHistory();
+  linesVersion++;
   const snap = {
     lines: JSON.parse(JSON.stringify(lines)),
     audioFN: audioFilename,
@@ -235,6 +265,7 @@ function pushHistory() {
   updateUndoRedoUI();
   if (droppedBranch || shifted) pruneHistoryAudioDB();
 }
+window.onMetadataChanged = () => { pushHistory(); renderTimeline(); };
 
 function updateUndoRedoUI() {
   const u = $('btn-undo'), r = $('btn-redo');
@@ -243,28 +274,47 @@ function updateUndoRedoUI() {
 }
 
 function saveSession() {
+    const session = {
+        lines: lines,
+        audioFN: audioFilename,
+        lyricsFN: lyricsFilename,
+        audioFull: audioFullname,
+        lyricsFull: lyricsFullname,
+        origFN: originalFilename,
+        audioKey: audioKey,
+        duration: duration,
+        lastImportFormat: lastImportFormat,
+        isWaveformEnabled: isWaveformEnabled
+    };
     try {
-        const session = {
-            lines: lines,
-            audioFN: audioFilename,
-            lyricsFN: lyricsFilename,
-            audioFull: audioFullname,
-            lyricsFull: lyricsFullname,
-            origFN: originalFilename,
-            audioKey: audioKey,
-            duration: duration,
-            lastImportFormat: lastImportFormat,
-            isWaveformEnabled: isWaveformEnabled
-        };
         localStorage.setItem('lyricseditor_session', JSON.stringify(session));
+    } catch(e) {
+        console.error("Auto-save session failed", e);
+        showToast("Auto-save failed: browser storage is full.", 'warning', 4000);
+        return;
+    }
 
-        // Persist history stack and index as well
-        const histSession = {
-            history: history,
-            histIdx: histIdx
-        };
-        localStorage.setItem('lyricseditor_history', JSON.stringify(histSession));
-    } catch(e) { console.error("Auto-save failed", e); }
+    // Persist history stack safely; trim older snapshots on QuotaExceededError so session & history never desync
+    let savedHist = false;
+    let tryStart = 0;
+    while (!savedHist && tryStart <= histIdx) {
+        try {
+            const slice = tryStart > 0 ? history.slice(tryStart) : history;
+            const adjustedIdx = Math.max(0, Math.min(slice.length - 1, histIdx - tryStart));
+            localStorage.setItem('lyricseditor_history', JSON.stringify({ history: slice, histIdx: adjustedIdx }));
+            savedHist = true;
+            if (tryStart > 0) {
+                console.warn(`Trimmed ${tryStart} older history snapshot(s) to fit storage quota.`);
+            }
+        } catch(e) {
+            if (tryStart === histIdx) {
+                try { localStorage.removeItem('lyricseditor_history'); } catch(_) {}
+                console.error("History auto-save failed (quota exceeded)", e);
+                break;
+            }
+            tryStart = Math.min(histIdx, tryStart + Math.max(1, Math.ceil((histIdx - tryStart) / 2)));
+        }
+    }
 }
 
 function ensureUniqueWordIds(targetLines) {
@@ -302,30 +352,36 @@ function loadSession() {
     if (!data) return false;
     try {
         const snap = JSON.parse(data);
-        lines = snap.lines || [];
+        if (!snap || typeof snap !== 'object') return false;
+        lines = Array.isArray(snap.lines) ? snap.lines.filter(l => l && typeof l === 'object') : [];
         ensureUniqueWordIds(lines);
-        audioFilename = snap.audioFN || '';
-        lyricsFilename = snap.lyricsFN || '';
-        audioFullname = snap.audioFull || '';
-        lyricsFullname = snap.lyricsFull || '';
-        originalFilename = snap.origFN || 'lyrics';
-        audioKey = snap.audioKey || '';
-        duration = snap.duration || 0;
-        lastImportFormat = snap.lastImportFormat || 'lrc';
+        linesVersion++;
+        audioFilename = typeof snap.audioFN === 'string' ? snap.audioFN : '';
+        lyricsFilename = typeof snap.lyricsFN === 'string' ? snap.lyricsFN : '';
+        audioFullname = typeof snap.audioFull === 'string' ? snap.audioFull : '';
+        lyricsFullname = typeof snap.lyricsFull === 'string' ? snap.lyricsFull : '';
+        originalFilename = typeof snap.origFN === 'string' ? snap.origFN : 'lyrics';
+        audioKey = typeof snap.audioKey === 'string' ? snap.audioKey : '';
+        duration = Number.isFinite(Number(snap.duration)) ? Number(snap.duration) : 0;
+        lastImportFormat = typeof snap.lastImportFormat === 'string' ? snap.lastImportFormat : 'lrc';
         if (snap.isWaveformEnabled !== undefined) {
-            isWaveformEnabled = snap.isWaveformEnabled;
+            isWaveformEnabled = !!snap.isWaveformEnabled;
             const btn = $('btn-toggle-waveform');
-            if (btn) btn.style.color = isWaveformEnabled ? 'var(--accent)' : 'var(--text-muted)';
+            if (btn) btn.style.color = isWaveformEnabled ? 'var(--accent-text)' : 'var(--text-muted)';
         }
         
-        // Restore history stack and current index if they exist
+        // Restore history stack and clamp index safely
         const histData = localStorage.getItem('lyricseditor_history');
         if (histData) {
             try {
                 const parsedHist = JSON.parse(histData);
-                if (parsedHist && Array.isArray(parsedHist.history) && parsedHist.history.length > 0) {
-                    history = parsedHist.history;
-                    histIdx = typeof parsedHist.histIdx === 'number' ? parsedHist.histIdx : history.length - 1;
+                const validHist = (parsedHist && Array.isArray(parsedHist.history))
+                    ? parsedHist.history.filter(h => h && typeof h === 'object' && Array.isArray(h.lines))
+                    : [];
+                if (validHist.length > 0) {
+                    history = validHist;
+                    const rawIdx = Number(parsedHist.histIdx);
+                    histIdx = Number.isFinite(rawIdx) ? Math.max(0, Math.min(history.length - 1, Math.trunc(rawIdx))) : history.length - 1;
                 } else {
                     initializeFallbackHistory();
                 }
@@ -353,8 +409,8 @@ function loadSession() {
         }
         
         updateFileUI();
+        updateUndoRedoUI();
         renderTimeline();
-        updateDisplay();
         return true;
     } catch(e) {
         console.error("Session load failed", e);
@@ -514,6 +570,12 @@ function applySnapshot(snap) {
   );
 
   lines = JSON.parse(JSON.stringify(snap.lines));
+  ensureUniqueWordIds(lines);
+  linesVersion++;
+  focusLineId = null;
+  lockedWord = null;
+  currentFlaggedWordId = null;
+  editingLine = null;
   audioFilename = snap.audioFN;
   lyricsFilename = snap.lyricsFN;
   audioFullname = snap.audioFull;
@@ -522,8 +584,12 @@ function applySnapshot(snap) {
   if (snap.importFmt !== undefined && snap.importFmt !== null && snap.importFmt !== '') {
     lastImportFormat = snap.importFmt;
   }
-  if (snap.metadata !== undefined && snap.metadata !== null && window.appMetadata) {
-    window.appMetadata = JSON.parse(JSON.stringify(snap.metadata));
+  if (snap.metadata !== undefined && window.appMetadata) {
+    if (snap.metadata === null) {
+      window.appMetadata = { title:'', artist:'', album:'', language:'en', by:'', author:'', lyricist:'', copyright:'', offset:0, ttmlTitle:'', itunesTiming:'Word', appleTiming:'Word', leadingSilence:0, agents:[{id:'v1',type:'person',name:'Lead'}], songwriters:[], appleSongwriters:[], lyricOffset:0, audioRole:'spatial', translations:[], transliterations:[], enableBackgroundExport:true };
+    } else {
+      window.appMetadata = JSON.parse(JSON.stringify(snap.metadata));
+    }
     if (typeof window.saveAppMetadata === 'function') window.saveAppMetadata();
   }
   
@@ -606,6 +672,9 @@ function renderTimeline() {
 
   container.innerHTML = '';
   trackEls = {};
+  if (waveformObserver && (!lines.length || !audioBuffer || !isWaveformEnabled)) {
+    waveformObserver.disconnect();
+  }
   if(!lines.length){
     container.classList.remove('timeline-expanded');
     if ($('timeline-hbar')) $('timeline-hbar').style.display = 'none';
@@ -624,10 +693,10 @@ function renderTimeline() {
             <span class="tip-chip"><i class="fas fa-file-audio"></i> WAV / FLAC give sample-accurate sync</span>
         </div>
         <div style="margin-top: 28px; font-size: 11px;">
-            <a href="https://github.com/dotslashgabut/lyricseditor" target="_blank" class="github-link">
+            <a href="https://github.com/dotslashgabut/lyricseditor" target="_blank" rel="noopener noreferrer" class="github-link">
                 <i class="fab fa-github" style="font-size: 16px;"></i> github.com/dotslashgabut/lyricseditor
             </a><br>
-            v0.1.6
+            v0.1.7
         </div>
       </div>`;
     statL.textContent=0;statW.textContent=0;
@@ -656,14 +725,18 @@ function renderTimeline() {
     const hasMainWords = line.words && line.words.some(w => !w.isBackground && w.role !== 'x-bg');
     const hasOverlaps = hasBgWords && (checkOverlap(line.words) || hasMainWords);
     const isBgLine = line.isBackground || line.role === 'x-bg' || hasBgWords;
-    tr.className = 'timeline-track' + (isBgLine ? ' bg-line' : '') + (hasOverlaps ? ' has-overlapping-words' : '') + (line.agent ? ` agent-${line.agent}` : '');
+    const safeAgent = line.agent ? String(line.agent).replace(/[^a-zA-Z0-9_-]/g, '') : '';
+    const safeLineId = escapeHtml(line.id);
+    const safeStartMs = Number.isFinite(Number(line.startMs)) ? Number(line.startMs) : 0;
+    const safeEndMs = Number.isFinite(Number(line.endMs)) ? Number(line.endMs) : 0;
+    tr.className = 'timeline-track' + (isBgLine ? ' bg-line' : '') + (hasOverlaps ? ' has-overlapping-words' : '') + (safeAgent ? ` agent-${safeAgent}` : '');
     tr.id = `tc-${line.id}`;
     const isChecked = previouslySelected.has(line.id);
     let badgesHtml = '';
     if (line.agent || line.songPart) {
       badgesHtml += `<div class="track-badges" style="margin-top:3px; display:flex; gap:3px; flex-wrap:wrap; width:100%;">`;
       if (line.agent) {
-        badgesHtml += `<span class="agent-badge badge-${escapeHtml(line.agent)}" style="margin-left:0;" title="Vocal Agent: ${escapeHtml(line.agent)}">${escapeHtml(line.agent)}</span>`;
+        badgesHtml += `<span class="agent-badge badge-${safeAgent}" style="margin-left:0;" title="Vocal Agent: ${escapeHtml(line.agent)}">${escapeHtml(line.agent)}</span>`;
       }
       if (line.songPart) {
         const curPart = String(line.songPart).trim().toLowerCase();
@@ -675,9 +748,9 @@ function renderTimeline() {
     }
     let rightBadgeHtml = '';
     if (isBgLine) {
-      rightBadgeHtml = `<div class="bg-indicator-badge" title="Contains Background Vocals" style="margin-top:3px; font-size:9px; font-weight:700; padding:1px 3px; border-radius:3px; background:rgba(138, 96, 255, 0.15); color:#8a60ff; text-transform:uppercase; border:1px solid rgba(138, 96, 255, 0.35); text-align:center; max-width:fit-content; line-height:1;">BG</div>`;
+      rightBadgeHtml = `<div class="bg-indicator-badge" title="Contains Background Vocals" style="margin-top:3px; font-size:9px; font-weight:700; padding:1px 3px; border-radius:3px; background:rgba(138, 96, 255, 0.15); color:#a78bfa; text-transform:uppercase; border:1px solid rgba(138, 96, 255, 0.35); text-align:center; max-width:fit-content; line-height:1;">BG</div>`;
     }
-    tr.innerHTML=`<div class="track-controls"><input type="checkbox" class="line-checkbox" data-id="${line.id}" ${isChecked ? 'checked' : ''} style="cursor:pointer; margin-right:4px;" title="Select this line (C)"><span style="color:var(--text-muted);font-size:11px;width:14px">${idx+1}</span><button class="track-play-btn" data-start="${line.startMs}" data-end="${line.endMs}"><i class="fas fa-play" style="font-size:9px;margin-left:1px"></i></button><div class="track-info" style="display:flex; flex-direction:column; align-items:flex-start; line-height:1.2;"><div>${fmt(line.startMs/1000)}</div>${badgesHtml}</div></div><div class="track-content" id="trk-${line.id}"><div class="playback-indicator" id="pi-${line.id}"></div></div><div class="track-end-time" style="display:flex; flex-direction:column; align-items:flex-start; line-height:1.2; justify-content:flex-start; min-width:48px;"><div>${fmt(line.endMs/1000)}</div>${rightBadgeHtml}</div><button class="icon-btn track-tag-btn" title="Edit Line Attributes"><i class="fas fa-tag"></i></button><button class="icon-btn track-edit-btn" title="Edit Line Text"><i class="fas fa-edit"></i></button><button class="icon-btn track-delete-btn" title="Delete Line"><i class="fas fa-trash"></i></button>`;
+    tr.innerHTML=`<div class="track-controls"><input type="checkbox" class="line-checkbox" data-id="${safeLineId}" ${isChecked ? 'checked' : ''} style="cursor:pointer; margin-right:4px;" title="Select this line (C)"><span style="color:var(--text-muted);font-size:11px;width:14px">${idx+1}</span><button type="button" class="track-play-btn" aria-label="Play line ${idx+1}" data-start="${safeStartMs}" data-end="${safeEndMs}"><i class="fas fa-play" style="font-size:9px;margin-left:1px"></i></button><div class="track-info" style="display:flex; flex-direction:column; align-items:flex-start; line-height:1.2;"><div>${fmt(safeStartMs/1000)}</div>${badgesHtml}</div></div><div class="track-content" id="trk-${safeLineId}"><div class="playback-indicator" id="pi-${safeLineId}"></div></div><div class="track-end-time" style="display:flex; flex-direction:column; align-items:flex-start; line-height:1.2; justify-content:flex-start; min-width:48px;"><div>${fmt(safeEndMs/1000)}</div>${rightBadgeHtml}</div><button type="button" class="icon-btn track-tag-btn" aria-label="Edit line attributes" title="Edit Line Attributes"><i class="fas fa-tag"></i></button><button type="button" class="icon-btn track-edit-btn" aria-label="Edit line text" title="Edit Line Text"><i class="fas fa-edit"></i></button><button type="button" class="icon-btn track-delete-btn" aria-label="Delete line" title="Delete Line"><i class="fas fa-trash"></i></button>`;
     
     // Observer for lazy-loading waveforms
     const tc = tr.querySelector('.track-content');
@@ -685,7 +758,7 @@ function renderTimeline() {
 
     const ws = (line.words && line.words.length > 0) ? line.words : [{ id: `pl-${line.id}`, text: (line.text || "").trim() || "[Empty]", startMs: line.startMs, endMs: line.endMs, isPl: true }];
     const lineWordElMap = new Map();
-    const wordEls = {};
+    const wordEls = Object.create(null);
     ws.forEach(w => {
       const el = document.createElement('div');
       const isBgWord = w.isBackground || w.role === 'x-bg';
@@ -783,11 +856,22 @@ function renderTimeline() {
 
 function getWordConfidence(w) {
   if (!w) return null;
-  const c = w.confidence !== undefined && w.confidence !== null ? w.confidence : w.score;
-  if (c === undefined || c === null || c === "") return null;
-  const num = typeof c === 'number' ? c : parseFloat(c);
-  if (isNaN(num)) return null;
-  return (num <= 1) ? Math.round(num * 100) : Math.round(num);
+  // Prefer raw 0..1 `score` when present so score=0.01 (confidence=1) displays 1% instead of 100%
+  const hasScore = w.score !== undefined && w.score !== null && w.score !== '' && typeof w.score !== 'boolean';
+  if (hasScore) {
+    const sNum = Number(w.score);
+    if (Number.isFinite(sNum)) {
+      const pct = sNum <= 1 ? Math.round(sNum * 100) : Math.round(sNum);
+      return Math.max(0, Math.min(100, pct));
+    }
+  }
+  const c = w.confidence;
+  if (c === undefined || c === null || c === '' || typeof c === 'boolean') return null;
+  const num = Number(c);
+  if (!Number.isFinite(num)) return null;
+  // Legacy files stored 0..1 fractions in `confidence` (while integer 1..100 is a percent)
+  const pct = (num >= 0 && num < 1) ? Math.round(num * 100) : Math.round(num);
+  return Math.max(0, Math.min(100, pct));
 }
 
 let currentFlaggedWordId = null;
@@ -1000,15 +1084,18 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
       ns:i<siblings.length-1?siblings[i+1].startMs:null, ne:i<siblings.length-1?siblings[i+1].endMs:null};
   }
 
-  // Gesture-scoped listeners: attached on pointerdown, removed on pointerup.
-  // (Previously bound permanently per word → thousands of stale document listeners.)
+  // Gesture-scoped listeners with pointercancel / lostpointercapture / blur cleanup and primary-button guard
   function startGesture(e, m) {
+    if (e.button !== 0 || e.isPrimary === false || mode !== null) return;
     mode=m; sx=e.clientX; hasDragged=false; capture();
     try { el.setPointerCapture(e.pointerId); } catch(err) {}
     const tr=el.closest('.timeline-track'); if(tr)tr.classList.add('is-dragging');
+    activeDragPointers.add(el);
     document.addEventListener('pointermove', onMove);
     document.addEventListener('pointerup', onUp);
-    window.__dragListeners = (window.__dragListeners || 0) + 2;
+    document.addEventListener('pointercancel', onUp);
+    el.addEventListener('lostpointercapture', onUp);
+    window.addEventListener('blur', onUp);
   }
 
   lh.onpointerdown=e=>{e.stopPropagation();startGesture(e,'rl');};
@@ -1041,7 +1128,7 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
 
     const lineIdx = lines.indexOf(line);
     const prevLine = lineIdx > 0 ? lines[lineIdx - 1] : null;
-    const nextLine = lineIdx < lines.length - 1 ? lines[lineIdx + 1] : null;
+    const nextLine = (lineIdx >= 0 && lineIdx < lines.length - 1) ? lines[lineIdx + 1] : null;
 
     // Snapping: Find snap target times from the opposite channel words in the same line
     const oppositeWords = line.words.filter(w => !w.isPl && (!!(w.isBackground || w.role === 'x-bg') !== isBg));
@@ -1056,11 +1143,10 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
     const isNextAdjacent = next && Math.abs(snap.ns - snap.e) <= 1 && sameBgGroup(word, next);
 
     if(mode==='drag'){
-      let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : -((snap.s - snap.pe) - MIN)) : -(snap.s - (prevLine && !allowLineOverlap ? prevLine.endMs : 0));
-      let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : (snap.ns - snap.e) - MIN) : (nextLine && !allowLineOverlap ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
+      let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : Math.min(0, -(snap.s - snap.pe))) : Math.min(0, -(snap.s - (prevLine && !allowLineOverlap ? prevLine.endMs : 0)));
+      let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : Math.max(0, snap.ns - snap.e)) : Math.max(0, nextLine && !allowLineOverlap ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
       dt=Math.max(mxL,Math.min(mxR,dt));
 
-      // Apply snap to drag (checks start or end)
       let tempStart = snap.s + dt;
       let snapped = false;
       for (let target of snapTargets) {
@@ -1079,17 +1165,16 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
           }
         }
       }
-      dt=Math.max(mxL,Math.min(mxR,dt)); // Re-clamp
+      dt=Math.max(mxL,Math.min(mxR,dt));
 
       word.startMs=snap.s+dt; word.endMs=snap.e+dt;
       if(prev && isPrevAdjacent){prev.endMs=snap.pe+dt;}
       if(next && isNextAdjacent){next.startMs=snap.ns+dt;}
     } else if(mode==='rr'){
       let mxL = -((snap.e - snap.s) - MIN);
-      let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : (snap.ns - snap.e) - MIN) : (nextLine && !allowLineOverlap ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
+      let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : Math.max(0, snap.ns - snap.e)) : Math.max(0, nextLine && !allowLineOverlap ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
       dt=Math.max(mxL,Math.min(mxR,dt));
 
-      // Apply snap to resize right
       let tempEnd = snap.e + dt;
       for (let target of snapTargets) {
         if (Math.abs(tempEnd - target) < 30) {
@@ -1097,16 +1182,15 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
           break;
         }
       }
-      dt=Math.max(mxL,Math.min(mxR,dt)); // Re-clamp
+      dt=Math.max(mxL,Math.min(mxR,dt));
 
       word.endMs=snap.e+dt;
       if(next && isNextAdjacent){next.startMs=snap.ns+dt;}
     } else if(mode==='rl'){
-      let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : -((snap.s - snap.pe) - MIN)) : -(snap.s - (prevLine && !allowLineOverlap ? prevLine.endMs : 0));
+      let mxL = prev ? (isPrevAdjacent ? -((snap.pe - snap.ps) - MIN) : Math.min(0, -(snap.s - snap.pe))) : Math.min(0, -(snap.s - (prevLine && !allowLineOverlap ? prevLine.endMs : 0)));
       let mxR = (snap.e - snap.s) - MIN;
       dt=Math.max(mxL,Math.min(mxR,dt));
 
-      // Apply snap to resize left
       let tempStart = snap.s + dt;
       for (let target of snapTargets) {
         if (Math.abs(tempStart - target) < 30) {
@@ -1114,7 +1198,7 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
           break;
         }
       }
-      dt=Math.max(mxL,Math.min(mxR,dt)); // Re-clamp
+      dt=Math.max(mxL,Math.min(mxR,dt));
 
       word.startMs=snap.s+dt;
       if(prev && isPrevAdjacent){prev.endMs=snap.pe+dt;}
@@ -1158,18 +1242,22 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
   function onUp(){
     document.removeEventListener('pointermove', onMove);
     document.removeEventListener('pointerup', onUp);
-    window.__dragListeners = Math.max(0, (window.__dragListeners || 2) - 2);
+    document.removeEventListener('pointercancel', onUp);
+    el.removeEventListener('lostpointercapture', onUp);
+    window.removeEventListener('blur', onUp);
+    activeDragPointers.delete(el);
     if(mode){
+      const endedMode = mode;
+      mode=null;
       el.classList.remove('dragging');
       const tr = el.closest('.timeline-track');
       if (tr) tr.classList.remove('is-dragging');
       if(hasDragged){
         pushHistory();
-      }else{
+      }else if(endedMode){
         seekMs(word.startMs, line.id, word);
         if(!isPlaying)togglePlay();
       }
-      mode=null;
     }
   }
 }
@@ -1221,18 +1309,27 @@ function repeatJumpTarget(t) {
       const l = pickLineAt(t);
       lockedWord = (l && l.words) ? (l.words.find(w => t >= w.startMs && t < w.endMs) || null) : null;
     }
-    return (lockedWord && t >= lockedWord.endMs - 15) ? lockedWord.startMs : null;
+    if (lockedWord) {
+      const dur = lockedWord.endMs - lockedWord.startMs;
+      const la = Math.min(15, Math.max(1, dur * 0.25));
+      if (dur > 5 && t >= lockedWord.endMs - la) return lockedWord.startMs;
+    }
+    return null;
   }
   if (isRepeat) {
     let l = focusLineId != null ? lines.find(x => x.id === focusLineId) : null;
     if (!l) { l = pickLineAt(t); focusLineId = l ? l.id : null; }
-    if (l && t >= l.endMs - 15) return l.startMs;
+    if (l) {
+      const dur = l.endMs - l.startMs;
+      const la = Math.min(15, Math.max(1, dur * 0.25));
+      if (dur > 5 && t >= l.endMs - la) return l.startMs;
+    }
   }
   return null;
 }
 
 let lastT=0;
-function startTick(){lastT=performance.now();rafId=requestAnimationFrame(tick);}
+function startTick(){cancelAnimationFrame(rafId);lastT=performance.now();rafId=requestAnimationFrame(tick);}
 function tick(now){
   if(!isPlaying)return;
   currentTime+=(now-lastT); lastT=now;
@@ -1241,7 +1338,7 @@ function tick(now){
   if (jumpTo !== null) currentTime = jumpTo;
   
   if (duration > 0 && currentTime >= duration) {
-    if (isSongRepeat || isRepeat) {
+    if (isSongRepeat) {
       currentTime = 0;
     } else {
       isPlaying = false;
@@ -1262,8 +1359,11 @@ function stopPlay(){
 
 // lineId / word: pass them when the user picked a specific line or word, so overlapping lines resolve to that one.
 function seekMs(ms, lineId = null, word = null){
-  if(audio.src)audio.currentTime=ms/1000;
-  currentTime=ms;lastT=performance.now();
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return;
+  const clamped = Math.max(0, duration > 0 ? Math.min(duration, n) : n);
+  if(audio.src)audio.currentTime=clamped/1000;
+  currentTime=clamped;lastT=performance.now();
   focusLineId = lineId;  // null = resolve the line from the time
   lockedWord = word;     // null = lock onto whatever word is at the playhead
   resetAutoHScroll(true);
@@ -1342,7 +1442,7 @@ function updateDisplay(allowAutoScroll = true){
     activeRefs &&
     container &&
     !isTimelineHBarDragging &&
-    !(window.__dragListeners > 0) &&
+    activeDragPointers.size === 0 &&
     performance.now() >= manualHScrollUntil
   ) {
     const viewW = container.clientWidth || container.getBoundingClientRect().width;
@@ -1402,24 +1502,18 @@ function updateDisplay(allowAutoScroll = true){
     scrollTimelineTo({ top: pendingScrollTop, left: pendingScrollLeft, behavior: 'smooth' });
   }
 
-  // Update track play buttons only when state actually changed
+  // Update track play buttons via cached trackEls only when state actually changed
   if (activeLineId !== lastRenderedActiveId || isPlaying !== lastRenderedPlaying) {
-    document.querySelectorAll('.track-play-btn').forEach(btn => {
-      const tr = btn.closest('.timeline-track');
-      const lineId = tr ? Number(tr.id.replace('tc-', '')) : null;
-      const icon = btn.querySelector('i');
-      if (!icon) return;
-
-      if (lineId === activeLineId && isPlaying) {
-        icon.className = 'fas fa-stop';
-        icon.style.fontSize = '9px';
-        icon.style.marginLeft = '0';
-      } else {
-        icon.className = 'fas fa-play';
-        icon.style.fontSize = '9px';
-        icon.style.marginLeft = '1px';
-      }
-    });
+    for (const idKey in trackEls) {
+      const refs = trackEls[idKey];
+      const btn = refs && refs.tr ? refs.tr.querySelector('.track-play-btn') : null;
+      const icon = btn ? btn.querySelector('i') : null;
+      if (!icon) continue;
+      const isRowActive = String(idKey) === String(activeLineId) && isPlaying;
+      icon.className = isRowActive ? 'fas fa-stop' : 'fas fa-play';
+      icon.style.fontSize = '9px';
+      icon.style.marginLeft = isRowActive ? '0' : '1px';
+    }
     lastRenderedActiveId = activeLineId;
     lastRenderedPlaying = isPlaying;
   }
@@ -1427,17 +1521,19 @@ function updateDisplay(allowAutoScroll = true){
 
 // Audio Events
 audio.addEventListener('timeupdate',()=>{currentTime=audio.currentTime*1000;updateDisplay();});
-audio.addEventListener('play',()=>{isPlaying=true;playBtn.innerHTML='<i class="fas fa-pause"></i>';startAudioTick();centerActiveLine();});
-audio.addEventListener('pause',()=>{isPlaying=false;playBtn.innerHTML='<i class="fas fa-play"></i>';cancelAnimationFrame(rafId);});
+audio.addEventListener('play',()=>{isPlaying=true;playBtn.innerHTML='<i class="fas fa-pause"></i>';playBtn.setAttribute('aria-label','Pause');startAudioTick();centerActiveLine();});
+audio.addEventListener('pause',()=>{isPlaying=false;playBtn.innerHTML='<i class="fas fa-play"></i>';playBtn.setAttribute('aria-label','Play');cancelAnimationFrame(rafId);});
 audio.addEventListener('loadedmetadata',()=>{duration=(Number.isFinite(audio.duration)&&audio.duration>0)?audio.duration*1000:0;updateDisplay();});
 audio.addEventListener('durationchange',()=>{if(Number.isFinite(audio.duration)&&audio.duration>0){duration=audio.duration*1000;updateDisplay();}});
 audio.addEventListener('ended',()=>{
-    if(isSongRepeat || isRepeat){
+    if(isSongRepeat){
         audio.currentTime=0;
-        audio.play();
+        const p = audio.play();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
     }else{
         isPlaying=false;
         playBtn.innerHTML='<i class="fas fa-play"></i>';
+        playBtn.setAttribute('aria-label','Play');
         updateDisplay();
     }
 });
@@ -1509,9 +1605,9 @@ function toggleRepeatSong() {
     updateRepeatUI();
 }
 function updateRepeatUI() {
-    $('btn-repeat').style.color = isRepeat ? 'var(--accent)' : '';
-    $('btn-repeat-word').style.color = isWordRepeat ? 'var(--accent)' : '';
-    $('btn-repeat-song').style.color = isSongRepeat ? 'var(--accent)' : '';
+    $('btn-repeat').style.color = isRepeat ? 'var(--accent-text)' : '';
+    $('btn-repeat-word').style.color = isWordRepeat ? 'var(--accent-text)' : '';
+    $('btn-repeat-song').style.color = isSongRepeat ? 'var(--accent-text)' : '';
 }
 
 playBtn.onclick=togglePlay;
@@ -1529,12 +1625,14 @@ $('btn-repeat-song').onclick=toggleRepeatSong;
   function seekAt(clientX) {
     if (!duration) return;
     const r = bar.getBoundingClientRect();
+    if (!(r.width > 0)) return;
     const ratio = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
     seekMs(ratio * duration);
   }
   function updateTip(clientX) {
     if (!tip) return;
     const r = bar.getBoundingClientRect();
+    if (!(r.width > 0)) return;
     const ratio = Math.max(0, Math.min(1, (clientX - r.left) / r.width));
     tip.textContent = fmt(ratio * (duration || 0) / 1000);
     const boxR = box.getBoundingClientRect();
@@ -1566,6 +1664,7 @@ $('btn-load-audio').onclick=()=>$('input-audio').click();
 // Direct AIFF-to-WAV converter: parses the AIFF binary format manually
 // and re-encodes as a WAV blob. No browser audio API needed.
 function convertAiffToWav(arrayBuffer) {
+  if (!arrayBuffer || arrayBuffer.byteLength < 12) throw new Error('Not a valid AIFF file (too short)');
   const dv = new DataView(arrayBuffer);
   const textDec = (offset, len) => {
     let s = '';
@@ -1573,48 +1672,58 @@ function convertAiffToWav(arrayBuffer) {
     return s;
   };
 
-  // Validate FORM header
   if (textDec(0, 4) !== 'FORM') throw new Error('Not a valid AIFF file (missing FORM header)');
   const formType = textDec(8, 4);
   if (formType !== 'AIFF' && formType !== 'AIFC') throw new Error('Not a valid AIFF file (expected AIFF or AIFC, got ' + formType + ')');
 
-  let numChannels = 0, numFrames = 0, bitsPerSample = 0, sampleRate = 0;
-  let ssndOffset = -1, ssndSize = 0, ssndDataOffset = 0;
+  let numChannels = 0, numFrames = 0, bitsPerSample = 0, sampleRate = 0, compType = 'NONE';
+  let ssndOffset = -1, ssndDataOffset = 0;
 
-  // Parse chunks
   let pos = 12;
-  while (pos < arrayBuffer.byteLength - 8) {
+  while (pos + 8 <= arrayBuffer.byteLength) {
     const chunkId = textDec(pos, 4);
-    const chunkSize = dv.getUint32(pos + 4, false); // big-endian
+    const chunkSize = dv.getUint32(pos + 4, false);
     const chunkDataStart = pos + 8;
+    if (chunkDataStart + chunkSize > arrayBuffer.byteLength) break;
 
     if (chunkId === 'COMM') {
+      if (chunkSize < 18) throw new Error('Corrupt AIFF COMM chunk');
       numChannels = dv.getInt16(chunkDataStart, false);
       numFrames = dv.getUint32(chunkDataStart + 2, false);
       bitsPerSample = dv.getInt16(chunkDataStart + 6, false);
-      // Sample rate is an 80-bit IEEE 754 extended float
       sampleRate = parseIeee754Extended(dv, chunkDataStart + 8);
+      if (formType === 'AIFC' && chunkSize >= 22) compType = textDec(chunkDataStart + 18, 4);
     } else if (chunkId === 'SSND') {
-      ssndDataOffset = dv.getUint32(chunkDataStart, false); // offset within SSND data
-      // blockSize = dv.getUint32(chunkDataStart + 4, false); // not needed
+      if (chunkSize < 8) throw new Error('Corrupt AIFF SSND chunk');
+      ssndDataOffset = dv.getUint32(chunkDataStart, false);
       ssndOffset = chunkDataStart + 8 + ssndDataOffset;
-      ssndSize = chunkSize - 8 - ssndDataOffset;
     }
 
-    // Advance to next chunk (chunks are word-aligned)
-    pos = chunkDataStart + chunkSize;
-    if (chunkSize % 2 !== 0) pos++;
+    pos = chunkDataStart + chunkSize + (chunkSize & 1);
   }
 
-  if (!numChannels || !sampleRate || ssndOffset < 0) {
-    throw new Error('AIFF file is missing required COMM or SSND chunks');
+  if (formType === 'AIFC' && compType !== 'NONE') {
+    throw new Error('Compressed AIFC format (' + compType + ') is not supported — please convert to WAV or MP3.');
+  }
+  if (numChannels <= 0 || numChannels > 32 || !Number.isFinite(sampleRate) || sampleRate <= 0 || sampleRate > 768000 || ssndOffset < 0) {
+    throw new Error('AIFF file has invalid or missing COMM/SSND metadata');
+  }
+  if (![8, 16, 24, 32].includes(bitsPerSample)) {
+    throw new Error('Unsupported AIFF bit depth: ' + bitsPerSample);
   }
 
-  // Build WAV output (always 16-bit PCM for broad compatibility)
   const outBitsPerSample = 16;
   const bytesPerOutSample = outBitsPerSample / 8;
+  const srcBytesPerSample = bitsPerSample / 8;
   const totalSamples = numFrames * numChannels;
   const wavDataSize = totalSamples * bytesPerOutSample;
+  const MAX_WAV_BYTES = 512 * 1024 * 1024;
+  if (!Number.isSafeInteger(totalSamples) || wavDataSize < 0 || wavDataSize > MAX_WAV_BYTES || wavDataSize > 0xFFFFFFFF - 36) {
+    throw new Error('AIFF decoded size exceeds safe browser memory limits');
+  }
+  if (ssndOffset + totalSamples * srcBytesPerSample > arrayBuffer.byteLength) {
+    throw new Error('AIFF SSND audio data is truncated');
+  }
   const wavBuf = new ArrayBuffer(44 + wavDataSize);
   const wv = new DataView(wavBuf);
 
@@ -1638,7 +1747,6 @@ function convertAiffToWav(arrayBuffer) {
   wv.setUint32(40, wavDataSize, true);
 
   // Convert samples: AIFF is big-endian, WAV is little-endian
-  const srcBytesPerSample = bitsPerSample / 8;
   let writePos = 44;
 
   for (let i = 0; i < totalSamples; i++) {
@@ -1761,6 +1869,7 @@ function handleAudioFile(f, isRestore = false, persistLastAudio = false) {
         revokeAudioObjectUrl();
         const blob = new Blob([arrayBuffer], { type: f.type || 'audio/mpeg' });
         const url = URL.createObjectURL(blob);
+        isRestoringAudio = !!isRestore;
         audio.src = url;
         audio.load();
         updateFileUI();
@@ -1768,14 +1877,18 @@ function handleAudioFile(f, isRestore = false, persistLastAudio = false) {
         // Decode audio for waveform
         decodeAudioForWaveform(arrayBuffer, seq);
       }
+      if (!isRestore) pushHistory();
     };
     reader.onerror = () => {
       if (seq !== audioLoadSeq) return;
       console.error("Error reading audio file");
+      showToast("Failed to read audio file.", 'error', 4500);
+      clearAudioSource({ resetDuration: true });
+      audioFilename = "";
+      audioFullname = "";
+      updateFileUI();
     };
     reader.readAsArrayBuffer(f);
-    
-    if (!isRestore) pushHistory();
   }
 }
 $('input-audio').onchange=e=>{
@@ -1790,10 +1903,8 @@ audio.onerror = () => {
   let msg = "Audio error occurred";
   let details = "";
   if (err) {
-    // If it's a blob URL and fails with code 4 or 2, it's likely expired.
-    // Silently ignore instead of showing a confusing modal.
-    if (audio.src.startsWith('blob:') && (err.code === 4 || err.code === 2)) {
-        console.warn("Audio Blob URL expired or invalid. Ignoring error.");
+    if (isRestoringAudio && audio.src.startsWith('blob:') && (err.code === 4 || err.code === 2)) {
+        console.warn("Restored audio Blob URL expired or invalid. Ignoring error.");
         return;
     }
 
@@ -1974,31 +2085,23 @@ $('import-segments-smart').onclick = () => {
         }
     }
 
-    // Apply filename and format BEFORE smart merge calls pushHistory()
-    if (pendingFile) {
-        lastLyricsFile = pendingFile;
-        saveFileToDB('lastLyrics', pendingFile);
-        lyricsFullname = pendingFile.name;
-        lyricsFilename = pendingFile.name.replace(/\.(applejson|lyricsfile)\.(json|yaml|yml)$/i, '').replace(/\.[^/.]+$/, "");
-        if (!audioFilename || originalFilename === 'lyrics') {
-            originalFilename = lyricsFilename;
-        }
-        updateFileUI();
-    }
-    if (pendingFormat) lastImportFormat = pendingFormat;
-
-    lines = primaryCues;
-    autoFillWords(lines);
-    ensureUniqueWordIds(lines);
     if (!audio.src) {
         duration = getFallbackDurationFromLines();
     }
+    const prevLinesBackup = lines;
+    const prevFull = lyricsFullname, prevFn = lyricsFilename, prevOrig = originalFilename, prevFmt = lastImportFormat;
+    lines = primaryCues;
+    autoFillWords(lines);
+    ensureUniqueWordIds(lines);
     if (smartToolMode === 'merge') {
         applySmartMergeFromCues(refCues, pendingFormat);
     } else if (smartToolMode === 'replace') {
         applySmartReplaceTextFromCues(refCues, pendingFormat);
     } else if (smartToolMode === 'combined') {
         applyCombinedSmartMergeFromCues(refCues, pendingFormat);
+    }
+    if (lines === prevLinesBackup) {
+        lyricsFullname = prevFull; lyricsFilename = prevFn; originalFilename = prevOrig; lastImportFormat = prevFmt;
     }
 
     $('import-segments-modal').style.display = 'none';
@@ -2393,7 +2496,8 @@ function extractLyricsCandidatesFromMP4Box(u8, start = 0, end = u8.length) {
     return '';
   }
 
-  function walk(s, e, parentType) {
+  function walk(s, e, parentType, depth) {
+    if (depth > 16) return;
     let p = s;
     while (p + 8 <= e) {
       let sz = dv.getUint32(p, false);
@@ -2431,18 +2535,21 @@ function extractLyricsCandidatesFromMP4Box(u8, start = 0, end = u8.length) {
             if (cand) candidates.push(cand);
           }
         }
-      } else if (tp === 'moov' || tp === 'udta' || tp === 'ilst') {
-        walk(p + hdr, childEnd, tp);
-      } else if (tp === 'meta') {
-        // FullBox meta has 4-byte version/flags before child boxes
+      } else if (
+        (tp === 'moov' && parentType === '') ||
+        (tp === 'udta' && parentType === 'moov') ||
+        (tp === 'ilst' && (parentType === 'meta' || parentType === 'udta'))
+      ) {
+        walk(p + hdr, childEnd, tp, depth + 1);
+      } else if (tp === 'meta' && (parentType === 'udta' || parentType === 'moov')) {
         const innerStart = (p + hdr + 4 <= childEnd && dv.getUint32(p + hdr, false) === 0) ? (p + hdr + 4) : (p + hdr);
-        walk(innerStart, childEnd, 'meta');
+        walk(innerStart, childEnd, 'meta', depth + 1);
       }
       p += sz;
     }
   }
 
-  walk(start, end, '');
+  walk(start, end, '', 0);
   return candidates;
 }
 
@@ -2467,7 +2574,7 @@ async function extractEmbeddedLyricsFromAudio(file) {
   if (ascii(0, 3) === 'ID3' && headU8.length >= 10) {
     const id3Flags = headU8[5];
     const id3Size = ((headU8[6] & 0x7F) << 21) | ((headU8[7] & 0x7F) << 14) | ((headU8[8] & 0x7F) << 7) | (headU8[9] & 0x7F);
-    const totalId3 = Math.min(fileSize, 10 + id3Size + ((id3Flags & 0x10) ? 10 : 0));
+    const totalId3 = Math.min(fileSize, 32 * 1024 * 1024, 10 + id3Size + ((id3Flags & 0x10) ? 10 : 0));
     const id3Buf = await file.slice(0, totalId3).arrayBuffer();
     candidates.push(...extractLyricsCandidatesFromID3v2(new Uint8Array(id3Buf)));
     postId3Offset = totalId3;
@@ -2845,11 +2952,11 @@ $('tool-remove-empty-lines').onclick=()=>{lines=lines.filter(l=>{const hasRealWo
 // Gap Filling Logic
 function fillGapToStart() {
   if (lines.length === 0) return false;
-  lines.sort((a,b) => a.startMs - b.startMs);
-  if (lines[0].startMs > 10) {
-    const maxId = lines.reduce((max, l) => Math.max(max, l.id || 0), 0);
+  const ordered = lines.slice().sort((a,b) => a.startMs - b.startMs);
+  if (ordered[0].startMs > 10) {
+    lines = ordered;
     lines.unshift({
-      id: maxId + 1,
+      id: nextLineId(lines),
       startMs: 0,
       endMs: lines[0].startMs,
       text: "",
@@ -2862,20 +2969,20 @@ function fillGapToStart() {
 
 function fillGapsBetweenLines() {
   if(lines.length < 1) return false;
-  lines.sort((a,b)=>a.startMs-b.startMs);
+  const ordered = lines.slice().sort((a,b)=>a.startMs-b.startMs);
   let changed = false;
   const newLines = [];
-  let maxId = lines.reduce((max, l) => Math.max(max, l.id || 0), 0);
-  for(let i=0; i<lines.length; i++){
-    newLines.push(lines[i]);
-    if(i < lines.length - 1){
-      const currentEnd = lines[i].endMs;
-      const nextStart = lines[i+1].startMs;
-      if(nextStart - currentEnd > 10){
-        maxId++;
+  let nid = nextLineId(ordered);
+  let maxEndSoFar = ordered[0].startMs;
+  for(let i=0; i<ordered.length; i++){
+    newLines.push(ordered[i]);
+    if (ordered[i].endMs > maxEndSoFar) maxEndSoFar = ordered[i].endMs;
+    if(i < ordered.length - 1){
+      const nextStart = ordered[i+1].startMs;
+      if(nextStart - maxEndSoFar > 10){
         newLines.push({
-          id: maxId,
-          startMs: currentEnd,
+          id: nid++,
+          startMs: maxEndSoFar,
           endMs: nextStart,
           text: "",
           words: []
@@ -2890,13 +2997,13 @@ function fillGapsBetweenLines() {
 
 function fillGapToEnd() {
   if(!duration || duration <= 0) return false;
-  lines.sort((a,b) => a.startMs - b.startMs);
-  const lastLine = lines.length > 0 ? lines[lines.length - 1] : null;
-  const lastEnd = lastLine ? lastLine.endMs : 0;
+  const ordered = lines.slice().sort((a,b) => a.startMs - b.startMs);
+  let lastEnd = 0;
+  for (let i = 0; i < ordered.length; i++) if (ordered[i].endMs > lastEnd) lastEnd = ordered[i].endMs;
   if(duration - lastEnd > 10){
-    const maxId = lines.reduce((max, l) => Math.max(max, l.id || 0), 0);
+    lines = ordered;
     lines.push({
-      id: maxId + 1,
+      id: nextLineId(lines),
       startMs: lastEnd,
       endMs: duration,
       text: "",
@@ -2940,7 +3047,9 @@ $('tool-clear-session').onclick=()=>{
         localStorage.removeItem('lyricseditor_session');
         localStorage.removeItem('lyricseditor_history');
         localStorage.removeItem('lyricseditor_metadata');
-        clearDB().then(() => location.reload());
+        clearDB()
+            .then(() => location.reload())
+            .catch(() => { showToast('Cleared local session, but failed to clear IndexedDB storage.', 'warning', 4000); location.reload(); });
     }
 };
 
@@ -3041,11 +3150,11 @@ function setSmartToolMode(mode) {
 
   if (title) {
     if (validMode === 'merge') {
-      title.innerHTML = '<i class="fas fa-wand-magic-sparkles" style="color:var(--accent); margin-right:6px;"></i>Smart Merge Lines';
+      title.innerHTML = '<i class="fas fa-wand-magic-sparkles" style="color:var(--accent-text); margin-right:6px;"></i>Smart Merge Lines';
     } else if (validMode === 'replace') {
-      title.innerHTML = '<i class="fas fa-language" style="color:var(--accent); margin-right:6px;"></i>Smart Replace Text';
+      title.innerHTML = '<i class="fas fa-language" style="color:var(--accent-text); margin-right:6px;"></i>Smart Replace Text';
     } else {
-      title.innerHTML = '<i class="fas fa-layer-group" style="color:var(--accent); margin-right:6px;"></i>Smart Merge + Replace Text';
+      title.innerHTML = '<i class="fas fa-layer-group" style="color:var(--accent-text); margin-right:6px;"></i>Smart Merge + Replace Text';
     }
   }
 }
@@ -3069,7 +3178,11 @@ function applySmartMerge(refContent, refFormat) {
 
 function alignWordsWithReference(allWords, refWords) {
   function cleanStr(s) {
-      return (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      try {
+          return (s || "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+      } catch (e) {
+          return (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+      }
   }
 
   function levenshtein(a, b) {
@@ -3160,7 +3273,7 @@ function alignWordsWithReference(allWords, refWords) {
   while (allIdx < allWords.length && refIdx < refWords.length) {
       const w = allWords[allIdx];
       const wText = (w.text || "").trim();
-      const isTag = (wText.startsWith('[') && wText.endsWith(']')) || (wText.startsWith('(') && wText.endsWith(')'));
+      const isTag = wText.startsWith('[') && wText.endsWith(']');
       
       if (isTag) {
           // Keep editor tag as a separate block with empty text, keeping its original timing
@@ -3221,7 +3334,7 @@ function alignWordsWithReference(allWords, refWords) {
   while (allIdx < allWords.length) {
       const w = allWords[allIdx];
       const wText = (w.text || "").trim();
-      const isTag = (wText.startsWith('[') && wText.endsWith(']')) || (wText.startsWith('(') && wText.endsWith(')'));
+      const isTag = wText.startsWith('[') && wText.endsWith(']');
       aligned.push({
           startMs: w.startMs,
           endMs: w.endMs,
@@ -3447,7 +3560,7 @@ function applyCombinedSmartMergeFromCues(refCues, refFormat) {
     }
 
     let refText = refCue.text.trim();
-    if (refText.match(/^\[.*?\]$/) || refText.match(/^\(.*?\)$/)) {
+    if (/^\[[^\[\]]*\]$/.test(refText)) {
         refText = "";
     }
     
@@ -3484,7 +3597,7 @@ function applyCombinedSmartMergeFromCues(refCues, refFormat) {
       if (refWordsCount > 0) {
           for (let k = idx + 1; k < refCues.length; k++) {
               let nextRefText = refCues[k].text.trim();
-              if (nextRefText.match(/^\[.*?\]$/) || nextRefText.match(/^\(.*?\)$/)) continue;
+              if (/^\[[^\[\]]*\]$/.test(nextRefText)) continue;
               
               const nextRefWords = nextRefText.split(/\s+/).filter(w => w);
               if (nextRefWords.length > 0) {
@@ -3698,7 +3811,7 @@ function applySmartMergeFromCues(refCues, refFormat) {
     }
 
     let refText = refCue.text.trim();
-    if (refText.match(/^\[.*?\]$/) || refText.match(/^\(.*?\)$/)) {
+    if (/^\[[^\[\]]*\]$/.test(refText)) {
         refText = "";
     }
     
@@ -3740,7 +3853,7 @@ function applySmartMergeFromCues(refCues, refFormat) {
       if (refWordsCount > 0) {
           for (let k = idx + 1; k < refCues.length; k++) {
               let nextRefText = refCues[k].text.trim();
-              if (nextRefText.match(/^\[.*?\]$/) || nextRefText.match(/^\(.*?\)$/)) continue;
+              if (/^\[[^\[\]]*\]$/.test(nextRefText)) continue;
               
               const nextRefWords = nextRefText.split(/\s+/).filter(w => w);
               if (nextRefWords.length > 0) {
@@ -3894,22 +4007,27 @@ function applySmartMergeFromCues(refCues, refFormat) {
 
 $('tool-remove-overlaps').onclick=()=>{
     const minD = 20;
+    lines.sort((a, b) => a.startMs - b.startMs);
     for (let i = 0; i < lines.length - 1; i++) {
         if (lines[i].endMs > lines[i + 1].startMs) {
-            // Fix line overlap
             lines[i].endMs = Math.max(lines[i].startMs, lines[i + 1].startMs);
-            // Fix word overlaps within that line
+            const hasBg = lines[i].words && lines[i].words.some(w => w.isBackground || w.role === 'x-bg');
             if (lines[i].words && lines[i].words.length > 0) {
-                lines[i].words.sort((a, b) => a.startMs - b.startMs);
+                if (!hasBg) lines[i].words.sort((a, b) => a.startMs - b.startMs);
                 lines[i].words.forEach(w => {
                     if (w.startMs > lines[i].endMs) w.startMs = Math.max(lines[i].startMs, lines[i].endMs - minD);
                     if (w.endMs > lines[i].endMs) w.endMs = Math.max(w.startMs, lines[i].endMs);
                 });
-                for (let j = 0; j < lines[i].words.length - 1; j++) {
-                    if (lines[i].words[j].endMs > lines[i].words[j + 1].startMs) {
-                        lines[i].words[j + 1].startMs = lines[i].words[j].endMs;
-                        if (lines[i].words[j + 1].endMs < lines[i].words[j + 1].startMs + minD) {
-                            lines[i].words[j + 1].endMs = lines[i].words[j + 1].startMs + minD;
+                if (!hasBg) {
+                    for (let j = 0; j < lines[i].words.length - 1; j++) {
+                        if (lines[i].words[j].endMs > lines[i].words[j + 1].startMs) {
+                            lines[i].words[j + 1].startMs = lines[i].words[j].endMs;
+                            if (lines[i].words[j + 1].endMs < lines[i].words[j + 1].startMs + minD) {
+                                lines[i].words[j + 1].endMs = Math.min(lines[i].endMs, lines[i].words[j + 1].startMs + minD);
+                            }
+                            if (lines[i].words[j + 1].endMs < lines[i].words[j + 1].startMs) {
+                                lines[i].words[j + 1].endMs = lines[i].words[j + 1].startMs;
+                            }
                         }
                     }
                 }
@@ -4049,6 +4167,7 @@ $('tool-remove-overlaps-bg').onclick = () => {
 };
 
 $('tool-sequentialize-cascade').onclick = () => {
+    lines.sort((a, b) => a.startMs - b.startMs);
     let changed = false;
     for (let i = 0; i < lines.length - 1; i++) {
         if (lines[i].endMs > lines[i + 1].startMs) {
@@ -4152,14 +4271,12 @@ document.querySelectorAll('input[name="split-method"]').forEach(r => {
 });
 
 $('split-apply').onclick=()=>{
-  const method = document.querySelector('input[name="split-method"]:checked').value;
-  const splitWordIdx = parseInt($('split-word-index').value);
+  const checkedMethod = document.querySelector('input[name="split-method"]:checked');
+  const method = checkedMethod ? checkedMethod.value : 'gap';
+  const rawIdx = parseInt($('split-word-index').value, 10);
+  const splitWordIdx = Number.isFinite(rawIdx) ? rawIdx : 1;
   const newLines=[];
-  let maxId = lines.reduce((m, l) => {
-    const idNum = Number(l.id);
-    return isNaN(idNum) ? m : Math.max(m, idNum);
-  }, 0);
-  maxId = Math.floor(maxId);
+  let maxId = nextLineId(lines) - 1;
   const checks = linesToSplit.map(l=>l.id);
   
   lines.forEach(l=>{
@@ -4168,7 +4285,9 @@ $('split-apply').onclick=()=>{
       if (method === 'word' && linesToSplit.length === 1) splitIdx = splitWordIdx;
       else {
           if(l.words&&l.words.length>1){
-              let maxGap=-Infinity;for(let i=0;i<l.words.length-1;i++){let gap=l.words[i+1].startMs-l.words[i].endMs;if(gap>maxGap){maxGap=gap;splitIdx=i+1;}}
+              const sortedW = l.words.slice().sort((a,b) => a.startMs - b.startMs);
+              let maxGap=-Infinity;for(let i=0;i<sortedW.length-1;i++){let gap=sortedW[i+1].startMs-sortedW[i].endMs;if(gap>maxGap){maxGap=gap;splitIdx=i+1;}}
+              l.words = sortedW;
           }else{
               const ws=(l.text||'').trim().split(/\s+/).filter(Boolean);if(ws.length>1)splitIdx=Math.floor(ws.length/2);
           }
@@ -4244,7 +4363,7 @@ const applyFormat=(type)=>{
 $('format-title-case').onclick=()=>applyFormat('title');$('format-sentence-case').onclick=()=>applyFormat('sentence');$('format-uppercase').onclick=()=>applyFormat('upper');$('format-lowercase').onclick=()=>applyFormat('lower');
 
 $('tool-remove-punct').onclick=()=>{
-  const punctRe=/[.,\/#!$%\^&\*;:{}=\-_`~()â™ª]/g;
+  const punctRe=/[.,\/#!$%\^&\*;:{}=\-_`~()\u266A]/g;
   lines.forEach(l=>{
     if(l.words&&l.words.length>0){
       l.words.forEach(w=>w.text=(w.text||'').replace(punctRe,""));
@@ -4258,14 +4377,45 @@ $('tool-remove-punct').onclick=()=>{
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
 };
 $('tool-clear-words').onclick=()=>{lines.forEach(l=>l.words=[]);pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
-$('tool-distribute-words').onclick=()=>{const checks=document.querySelectorAll('.line-checkbox:checked');const sIds=Array.from(checks).map(c=>parseInt(c.dataset.id));const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;tgts.forEach(l=>{if(l.words&&l.words.length){const p=(l.endMs-l.startMs)/l.words.length;l.words.forEach((w,i)=>{w.startMs=Math.round(l.startMs+p*i);w.endMs=Math.round(l.startMs+p*(i+1));});}});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
+$('tool-distribute-words').onclick=()=>{
+  const tgts=getToolTargetLines();
+  const distChan=(ws,s,e)=>{
+    if(!ws.length)return;
+    const p=(e-s)/ws.length;
+    ws.forEach((w,i)=>{w.startMs=Math.round(s+p*i);w.endMs=Math.round(s+p*(i+1));});
+  };
+  tgts.forEach(l=>{
+    if(!l.words||!l.words.length)return;
+    const mainWs=l.words.filter(w=>!isBgWordObj(w)).sort((a,b)=>a.startMs-b.startMs);
+    const bgWs=l.words.filter(isBgWordObj).sort((a,b)=>a.startMs-b.startMs);
+    if(mainWs.length&&bgWs.length){
+      distChan(mainWs,Math.min(...mainWs.map(w=>w.startMs)),Math.max(...mainWs.map(w=>w.endMs)));
+      const {startBg,endBg}=partitionBgWords(bgWs,mainWs);
+      const groups=(startBg.length&&endBg.length)?[startBg,endBg]:[bgWs];
+      groups.forEach(g=>distChan(g,Math.min(...g.map(w=>w.startMs)),Math.max(...g.map(w=>w.endMs))));
+    }else{
+      distChan(l.words,l.startMs,l.endMs);
+    }
+  });
+  pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
+};
 $('tool-merge-words-in-lines').onclick=()=>{
-  const checks=document.querySelectorAll('.line-checkbox:checked');
-  const sIds=Array.from(checks).map(c=>Number(c.dataset.id));
-  const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;
+  const tgts=getToolTargetLines();
   const allocWordId=wordIdAllocator();
   tgts.forEach(l=>{
-    if(l.words && l.words.length > 0){
+    if(!l.words || l.words.length === 0) return;
+    const mainWs=l.words.filter(w=>!isBgWordObj(w));
+    const bgWs=l.words.filter(isBgWordObj);
+    if(mainWs.length && bgWs.length){
+      const merged=[];
+      const mStart=Math.min(...mainWs.map(w=>w.startMs)), mEnd=Math.max(...mainWs.map(w=>w.endMs));
+      const mText=mainWs.map(w=>(w.text||'').trim()).filter(t=>t&&t!=='\\').join(' ');
+      if(mText) merged.push({id:allocWordId(),text:mText,startMs:mStart,endMs:mEnd,isBackground:false,role:null,agent:l.agent||null});
+      const bStart=Math.min(...bgWs.map(w=>w.startMs)), bEnd=Math.max(...bgWs.map(w=>w.endMs));
+      const bText=stripOuterParentheses(bgWs.map(w=>(w.text||'').trim().replace(/^\(+|\)+$/g,'')).filter(Boolean).join(' '));
+      if(bText) merged.push({id:allocWordId(),text:bText,startMs:bStart,endMs:bEnd,isBackground:true,role:'x-bg',agent:bgWs[0].agent||l.agent||null});
+      if(merged.length){ l.words=merged; l.text=formatLineDisplayText(l.words,false); }
+    }else{
       const startMs = Math.min(...l.words.map(w => w.startMs));
       const endMs = Math.max(...l.words.map(w => w.endMs));
       const isBg = isLinePureBackground(l);
@@ -4289,29 +4439,42 @@ $('tool-merge-words-in-lines').onclick=()=>{
 };
 
 $('tool-join-words').onclick=()=>{
-  const checks=document.querySelectorAll('.line-checkbox:checked');
-  const sIds=Array.from(checks).map(c=>Number(c.dataset.id));
-  const tgts=sIds.length?lines.filter(l=>sIds.includes(l.id)):lines;
+  const tgts=getToolTargetLines();
   const allocWordId=wordIdAllocator();
   tgts.forEach(l=>{
     if(l.words && l.words.length > 0){
-      const startMs = Math.min(...l.words.map(w => w.startMs));
-      const endMs = Math.max(...l.words.map(w => w.endMs));
-      const isBg = isLinePureBackground(l);
-      const rawJoined = l.words.map(w => (w.text || '').trim()).filter(t => t && t !== '\\').join('');
-      const joinedText = isBg ? rawJoined.replace(/^\(+/, '').replace(/\)+$/, '') : rawJoined;
-      l.isBackground = isBg;
-      l.role = isBg ? 'x-bg' : null;
-      l.words = [{
-        id: allocWordId(),
-        text: joinedText,
-        startMs,
-        endMs,
-        isBackground: isBg,
-        role: isBg ? 'x-bg' : null,
-        agent: l.agent || null
-      }];
-      l.text = formatLineDisplayText(l.words, isBg);
+      const mainWs=l.words.filter(w=>!isBgWordObj(w));
+      const bgWs=l.words.filter(isBgWordObj);
+      if(mainWs.length && bgWs.length){
+        const joined=[];
+        const mStart=Math.min(...mainWs.map(w=>w.startMs)), mEnd=Math.max(...mainWs.map(w=>w.endMs));
+        const mText=mainWs.map(w=>(w.text||'').trim()).filter(t=>t&&t!=='\\').join('');
+        if(mText) joined.push({id:allocWordId(),text:mText,startMs:mStart,endMs:mEnd,isBackground:false,role:null,agent:l.agent||null});
+        const bStart=Math.min(...bgWs.map(w=>w.startMs)), bEnd=Math.max(...bgWs.map(w=>w.endMs));
+        const bText=bgWs.map(w=>(w.text||'').trim().replace(/^\(+|\)+$/g,'')).filter(Boolean).join('');
+        if(bText) joined.push({id:allocWordId(),text:bText,startMs:bStart,endMs:bEnd,isBackground:true,role:'x-bg',agent:bgWs[0].agent||l.agent||null});
+        if(joined.length){ l.words=joined; l.text=formatLineDisplayText(l.words,false); }
+      }else{
+        const startMs = Math.min(...l.words.map(w => w.startMs));
+        const endMs = Math.max(...l.words.map(w => w.endMs));
+        const isBg = isLinePureBackground(l);
+        const rawJoined = l.words.map(w => {
+          const t = (w.text || '').trim();
+          return isBg ? t.replace(/^\(+|\)+$/g, '') : t;
+        }).filter(t => t && t !== '\\').join('');
+        l.isBackground = isBg;
+        l.role = isBg ? 'x-bg' : null;
+        l.words = [{
+          id: allocWordId(),
+          text: rawJoined,
+          startMs,
+          endMs,
+          isBackground: isBg,
+          role: isBg ? 'x-bg' : null,
+          agent: l.agent || null
+        }];
+        l.text = formatLineDisplayText(l.words, isBg);
+      }
     } else {
       l.text = (l.text || '').replace(/\s+/g, '');
     }
@@ -4331,24 +4494,7 @@ function wordIdAllocator() {
 }
 const isBgWordObj = w => !!(w && (w.isBackground || w.role === 'x-bg'));
 const isBlankWordObj = w => { const t = (w.text || '').trim(); return !t || t === '\\' || t === '[Empty]'; };
-function letterWeight(text) {
-  const t = String(text == null ? '' : text).trim();
-  let n;
-  try { n = (t.match(/[\p{L}\p{N}]/gu) || []).length; } catch (e) { n = t.replace(/[\s\W_]/g, '').length; }
-  return Math.max(1, n); // punctuation-only words still get a slice
-}
-// Lay `words` (in order) back to back over [start, end]; each gets a share proportional to its letters
-function timeWordsByLetters(words, start, end) {
-  const total = words.reduce((a, w) => a + letterWeight(w.text), 0);
-  const span = end - start;
-  let acc = 0;
-  words.forEach((w, i) => {
-    const s = start + span * acc / total;
-    acc += letterWeight(w.text);
-    w.startMs = Math.round(s);
-    w.endMs = i === words.length - 1 ? Math.round(end) : Math.round(start + span * acc / total);
-  });
-}
+// Note: letterWeight & timeWordsByLetters are defined canonically in parser.js (loaded before script.js).
 // Re-time the word blocks of one line by letters. Background words keep their own range; blank (ghost) blocks stay where they are.
 function distributeLineByLetters(line) {
   const ws = line.words;
@@ -4459,9 +4605,12 @@ $('tool-fill-gaps').onclick=()=>{
     const bgWs=c.words.filter(isBgWordObj).sort((a,b)=>a.startMs-b.startMs);
     const fillChan=(ch,startBound,endBound)=>{
       if(!ch.length)return;
-      if(startBound!==null)ch[0].startMs=startBound;
-      for(let i=0;i<ch.length-1;i++)ch[i].endMs=ch[i+1].startMs;
-      if(endBound!==null)ch[ch.length-1].endMs=endBound;
+      if(startBound!==null)ch[0].startMs=Math.min(startBound,endBound!==null?endBound:startBound);
+      for(let i=0;i<ch.length-1;i++){
+        ch[i+1].startMs=Math.max(ch[i].startMs,ch[i+1].startMs);
+        ch[i].endMs=ch[i+1].startMs;
+      }
+      if(endBound!==null)ch[ch.length-1].endMs=Math.max(ch[ch.length-1].startMs,endBound);
     };
     if(mainWs.length&&bgWs.length){
       fillChan(mainWs,c.startMs,c.endMs);
@@ -4478,7 +4627,8 @@ $('tool-fill-gaps').onclick=()=>{
 
 function convertEmptyLinesToGhostWords() {
   if (lines.length === 0) return;
-  lines.sort((a, b) => a.startMs - b.startMs);
+  const origOrder = lines;
+  lines = lines.slice().sort((a, b) => a.startMs - b.startMs);
 
   function isLineBlankEmpty(l) {
     const hasRealWords = l.words && l.words.some(w => {
@@ -4565,6 +4715,7 @@ function convertEmptyLinesToGhostWords() {
     renderTimeline();
     showToast(`Converted ${convertedCount} empty line(s) to ghost word-blocks.`, 'success');
   } else {
+    lines = origOrder;
     showToast("No convertible empty lines found.", 'info');
   }
 }
@@ -4633,15 +4784,17 @@ function formatGhostDurationLabel(minDurationMs) {
 
 function convertGhostWordsToEmptyLines(minDurationMs = 0) {
   if (lines.length === 0) return;
-  lines.sort((a, b) => a.startMs - b.startMs);
+  const ordered = lines.slice().sort((a, b) => a.startMs - b.startMs);
 
   const checks = document.querySelectorAll('.line-checkbox:checked');
-  const sIds = Array.from(checks).map(c => Number(c.dataset.id));
-  const hasSelection = sIds.length > 0;
+  const sIds = new Set(Array.from(checks).map(c => Number(c.dataset.id)));
+  const hasSelection = sIds.size > 0;
 
   let convertedCount = 0;
   const newLines = [];
-  let maxId = lines.reduce((m, l) => Math.max(m, Number(l.id) || 0), 0);
+  let maxId = ordered.reduce((m, l) => Math.max(m, Number(l.id) || 0), 0);
+  const linesRefBackup = lines;
+  lines = ordered;
 
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
@@ -4696,6 +4849,7 @@ function convertGhostWordsToEmptyLines(minDurationMs = 0) {
     renderTimeline();
     showToast(`Converted ${convertedCount} ghost word-block(s)${durLabel} to empty lines.`, 'success');
   } else {
+    lines = linesRefBackup;
     showToast(`No ghost word-blocks${durLabel} found to convert.`, 'info');
   }
 }
@@ -4999,7 +5153,7 @@ function convertBgVocalsToMainLines() {
   }
 
   if (convertedCount > 0) {
-    if (extractedLinesAdded > 0 && !hasSelection) {
+    if (extractedLinesAdded > 0) {
       newLines.sort((a, b) => a.startMs - b.startMs);
     }
     lines = newLines;
@@ -5181,13 +5335,14 @@ $('tool-remove-word-overlaps').onclick=()=>{
 function mergeEmptyWordsInLine(l) {
   if(!l.words || !l.words.length) return;
   
-  // 1. Initial cleanup: remove truly invalid blocks (zero duration or zero timestamps)
+  // 1. Sort and remove truly invalid blank blocks (zero duration or zero timestamps)
+  l.words.sort((a, b) => a.startMs - b.startMs);
   l.words = l.words.filter(w => {
       const t = (w.text || "").trim();
-      if (t && t !== "\\" && t !== "\"") return true; // Keep real words
+      if (t && t !== "\\" && t !== "[Empty]") return true; // Keep real words
       if (w.endMs <= w.startMs) return false;
       if (w.startMs === 0 && w.endMs === 0) return false;
-      return true; // Keep valid blank durations for merging
+      return true;
   });
 
   if(l.words.length < 2) {
@@ -5249,67 +5404,68 @@ $('tool-compact-ws').onclick=()=>{
 
 // Hot Fix (one-click combo)
 function performHotFix() {
-  waveformCache.clear();
-  
+  if (!lines.length) return;
+
   function hasLineBg(l) {
     return !!(l.isBackground || l.role === 'x-bg' || (l.words && l.words.some(w => w.isBackground || w.role === 'x-bg')));
   }
+
+  const beforeSig = JSON.stringify(lines);
+  lines.sort((a, b) => a.startMs - b.startMs);
 
   // 1. Text & Basic cleanup
   lines.forEach(l => {
     l.text = (l.text || "").replace(/\s+/g,' ').trim();
     if(l.words) {
       l.words.forEach(w => w.text = (w.text || "").trim());
-      // 2. Advanced Word-level merging (only for lines without background vocals)
       if (!hasLineBg(l)) {
         mergeEmptyWordsInLine(l);
       }
     }
   });
   
-  // 3. Resolve Line-Level Overlaps & Word Jumps
+  // 2. Resolve Line-Level Overlaps & Word Jumps (only shrink non-BG words inside line bounds)
   const minD = 20;
   for (let i = 0; i < lines.length - 1; i++) {
     if (lines[i].endMs > lines[i + 1].startMs) {
       lines[i].endMs = Math.max(lines[i].startMs, lines[i + 1].startMs);
-      // Sync words to line boundary
-      if (lines[i].words && lines[i].words.length > 0) {
-        if (!hasLineBg(lines[i])) {
-          lines[i].words.sort((a, b) => a.startMs - b.startMs);
-        }
+      if (lines[i].words && lines[i].words.length > 0 && !hasLineBg(lines[i])) {
+        lines[i].words.sort((a, b) => a.startMs - b.startMs);
         lines[i].words.forEach(w => {
           if (w.startMs > lines[i].endMs) w.startMs = Math.max(lines[i].startMs, lines[i].endMs - minD);
           if (w.endMs > lines[i].endMs) w.endMs = Math.max(w.startMs, lines[i].endMs);
         });
-        // Intra-line overlap fixing: ONLY for lines WITHOUT background vocals
-        if (!hasLineBg(lines[i])) {
-          for (let j = 0; j < lines[i].words.length - 1; j++) {
-            if (lines[i].words[j].endMs > lines[i].words[j + 1].startMs) {
-                lines[i].words[j + 1].startMs = lines[i].words[j].endMs;
-                if (lines[i].words[j + 1].endMs < lines[i].words[j + 1].startMs + minD) {
-                    lines[i].words[j + 1].endMs = lines[i].words[j + 1].startMs + minD;
-                }
-            }
+        for (let j = 0; j < lines[i].words.length - 1; j++) {
+          if (lines[i].words[j].endMs > lines[i].words[j + 1].startMs) {
+            lines[i].words[j + 1].startMs = lines[i].words[j].endMs;
+            lines[i].words[j + 1].endMs = Math.max(
+              lines[i].words[j + 1].startMs,
+              Math.min(lines[i].endMs, Math.max(lines[i].words[j + 1].endMs, lines[i].words[j + 1].startMs + minD))
+            );
           }
         }
       }
     }
   }
 
-  // 4. Final Gap Fill (Ensure full word coverage within lines - ONLY for lines without background vocals)
+  // 3. Final monotonic gap fill within lines (ONLY for lines without background vocals)
   lines.forEach(l => {
     if (!hasLineBg(l) && l.words && l.words.length > 0) {
       l.words.sort((a, b) => a.startMs - b.startMs);
-      l.words[0].startMs = l.startMs;
+      l.words[0].startMs = Math.min(l.startMs, l.endMs);
       for (let i = 0; i < l.words.length - 1; i++) {
+        l.words[i + 1].startMs = Math.max(l.words[i].startMs, Math.min(l.endMs, l.words[i + 1].startMs));
         l.words[i].endMs = l.words[i + 1].startMs;
       }
-      l.words[l.words.length - 1].endMs = l.endMs;
+      l.words[l.words.length - 1].endMs = Math.max(l.words[l.words.length - 1].startMs, l.endMs);
     }
   });
   
-  pushHistory();
-  renderTimeline();
+  if (JSON.stringify(lines) !== beforeSig) {
+    waveformCache.clear();
+    pushHistory();
+    renderTimeline();
+  }
 }
 
 $('btn-hotfix').onclick = performHotFix;
@@ -5322,11 +5478,23 @@ $('shift-plus-100').onclick=()=>$('shift-amount').value=parseInt($('shift-amount
 $('shift-plus-500').onclick=()=>$('shift-amount').value=parseInt($('shift-amount').value||0)+500;
 $('shift-cancel').onclick=()=>$('shift-modal').style.display='none';
 $('shift-apply').onclick=()=>{
-const ms=parseInt($('shift-amount').value)||0;
+  const ms=parseInt($('shift-amount').value, 10)||0;
   const checks = document.querySelectorAll('.line-checkbox:checked');
-  const selectedIds = Array.from(checks).map(c => Number(c.dataset.id));
-  const targetLines = selectedIds.length ? lines.filter(l => selectedIds.includes(l.id)) : lines;
-  targetLines.forEach(l=>{l.startMs=Math.max(0,l.startMs+ms);l.endMs=Math.max(0,l.endMs+ms);if(l.words)l.words.forEach(w=>{w.startMs=Math.max(0,w.startMs+ms);w.endMs=Math.max(0,w.endMs+ms);});});
+  const selectedIds = new Set(Array.from(checks).map(c => Number(c.dataset.id)));
+  const targetLines = selectedIds.size ? lines.filter(l => selectedIds.has(l.id)) : lines;
+  if (ms < 0) {
+    targetLines.forEach(l => {
+      const minStart = l.words && l.words.length ? Math.min(l.startMs, ...l.words.map(w => w.startMs)) : l.startMs;
+      const eff = Math.max(ms, -Math.max(0, minStart));
+      l.startMs += eff; l.endMs += eff;
+      if (l.words) l.words.forEach(w => { w.startMs += eff; w.endMs += eff; });
+    });
+  } else {
+    targetLines.forEach(l => {
+      l.startMs += ms; l.endMs += ms;
+      if (l.words) l.words.forEach(w => { w.startMs += ms; w.endMs += ms; });
+    });
+  }
   pushHistory();renderTimeline();$('shift-modal').style.display='none';
 };
 
@@ -5594,19 +5762,22 @@ function replaceTextSpanInWordBlocks(line, startIdx, endIdx, replacement, allocW
   const joined = segs.map(s => s.cleanText).join(' ');
   const lineText = line.text || '';
 
-  // Map match range from line.text into joined (accounting for outer parens on pure BG lines)
+  // Map match range from line.text into joined (accounting for outer parens offset on pure BG lines)
   let adjStart = startIdx;
   let adjEnd = endIdx;
   if (joined !== lineText) {
-    const matchedSub = lineText.slice(startIdx, endIdx);
-    const strippedSub = isPureBg ? stripOuterParentheses(matchedSub) : matchedSub;
-    const caseSensitive = !!($('fr-case-sensitive') && $('fr-case-sensitive').checked);
-    const haystack = caseSensitive ? joined : joined.toLowerCase();
-    const needle = caseSensitive ? strippedSub : strippedSub.toLowerCase();
-    const foundAt = needle ? haystack.indexOf(needle) : -1;
-    if (foundAt === -1) return false;
-    adjStart = foundAt;
-    adjEnd = foundAt + strippedSub.length;
+    let leadShift = 0;
+    if (isPureBg && lineText.startsWith('(')) {
+      const innerStart = lineText.indexOf(joined);
+      if (innerStart !== -1) leadShift = innerStart;
+      else {
+        const mLead = /^\(+/.exec(lineText);
+        if (mLead) leadShift = mLead[0].length;
+      }
+    }
+    adjStart = Math.max(0, startIdx - leadShift);
+    adjEnd = Math.min(joined.length, Math.max(adjStart, endIdx - leadShift));
+    if (adjEnd <= adjStart) return false;
   }
 
   const touched = segs.filter(s => s.end > adjStart && s.start < adjEnd);
@@ -5827,22 +5998,26 @@ $('fr-apply').onclick = () => {
       } else {
         re.lastIndex = 0;
         let safety = 0;
+        let searchFrom = 0;
         let m;
-        let matchedAny = false;
         while (safety++ < 200) {
-          re.lastIndex = 0;
-          m = re.exec(l.text || '');
+          re.lastIndex = searchFrom;
+          const curText = l.text || '';
+          m = re.exec(curText);
           if (!m) break;
-          matchedAny = true;
+          if (m[0] === r && caseSensitive) {
+            searchFrom = m.index + Math.max(1, m[0].length);
+            continue;
+          }
           if (!replaceTextSpanInWordBlocks(l, m.index, m.index + m[0].length, r, allocWordId)) {
             skippedMultiWord++;
-            break;
+            searchFrom = m.index + Math.max(1, m[0].length);
+            continue;
           }
           replacedCount++;
-          // Prevent infinite loop when replacement still contains the search text
-          if (caseSensitive ? r.includes(f) : r.toLowerCase().includes(f.toLowerCase())) break;
+          searchFrom = m.index + Math.max(1, r.length);
+          if (searchFrom >= (l.text || '').length) break;
         }
-        if (!matchedAny) re.lastIndex = 0;
       }
       re.lastIndex = 0;
     } else {
@@ -5904,26 +6079,18 @@ function updateEditHighlighters() {
 
 let editSyncInterval = null;
 function startEditSync() {
-  if (editSyncInterval) clearInterval(editSyncInterval);
-  editSyncInterval = setInterval(() => {
-    const inputs = [
-      { input: $('edit-bg-start-input'), backdrop: $('edit-bg-start-backdrop') },
-      { input: $('edit-text-input'), backdrop: $('edit-text-backdrop') },
-      { input: $('edit-bg-end-input'), backdrop: $('edit-bg-end-backdrop') }
-    ];
-
-    inputs.forEach(({ input, backdrop }) => {
-      if (input && backdrop) {
-        if (backdrop.scrollTop !== input.scrollTop) backdrop.scrollTop = input.scrollTop;
-        if (backdrop.scrollLeft !== input.scrollLeft) backdrop.scrollLeft = input.scrollLeft;
-      }
-    });
-
-    if ($('edit-text-modal').style.display === 'none') {
-      clearInterval(editSyncInterval);
-      editSyncInterval = null;
+  // Scroll events already sync backdrops smoothly without 32ms polling
+  if (editSyncInterval) { clearInterval(editSyncInterval); editSyncInterval = null; }
+  [
+    { input: $('edit-bg-start-input'), backdrop: $('edit-bg-start-backdrop') },
+    { input: $('edit-text-input'), backdrop: $('edit-text-backdrop') },
+    { input: $('edit-bg-end-input'), backdrop: $('edit-bg-end-backdrop') }
+  ].forEach(({ input, backdrop }) => {
+    if (input && backdrop) {
+      backdrop.scrollTop = input.scrollTop;
+      backdrop.scrollLeft = input.scrollLeft;
     }
-  }, 32);
+  });
 }
 
 // Track active input in modal & attach input listeners
@@ -5947,12 +6114,13 @@ editModalInputIds.forEach(id => {
     }
   });
   el.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && e.key.toLowerCase() === 'z') {
+    const mod = e.ctrlKey || e.metaKey;
+    const k = (e.key || '').toLowerCase();
+    if (mod && k === 'z' && !e.shiftKey) {
       e.preventDefault();
       e.stopPropagation();
       modalUndo();
-    }
-    if (e.ctrlKey && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+    } else if (mod && (k === 'y' || (e.shiftKey && k === 'z'))) {
       e.preventDefault();
       e.stopPropagation();
       modalRedo();
@@ -6042,51 +6210,71 @@ if ($('btn-remove-bg-end')) {
 (function() {
     const dropCursor = $('edit-drop-cursor');
     let drag = null;
+    let mirrorEl = null;
 
-    function getActiveInput() {
-        return lastActiveEditInput || $('edit-text-input');
+    function ensureMirror(input) {
+        const cs = getComputedStyle(input);
+        if (!mirrorEl) {
+            mirrorEl = document.createElement('div');
+            mirrorEl.style.position = 'fixed';
+            mirrorEl.style.left = '-9999px';
+            mirrorEl.style.top = '0';
+            mirrorEl.style.visibility = 'hidden';
+            mirrorEl.style.height = 'auto';
+            mirrorEl.style.padding = '0';
+            mirrorEl.style.border = 'none';
+            mirrorEl.style.pointerEvents = 'none';
+            document.body.appendChild(mirrorEl);
+        }
+        ['fontFamily','fontSize','fontWeight','fontStyle','lineHeight','letterSpacing',
+         'wordSpacing','whiteSpace','wordWrap','overflowWrap','boxSizing'].forEach(p => mirrorEl.style[p] = cs[p]);
+        const padL = parseFloat(cs.paddingLeft) || 0, padR = parseFloat(cs.paddingRight) || 0;
+        mirrorEl.style.width = Math.max(10, input.clientWidth - padL - padR) + 'px';
+        return { cs, padL, padT: parseFloat(cs.paddingTop) || 0, bdrL: parseFloat(cs.borderLeftWidth) || 0, bdrT: parseFloat(cs.borderTopWidth) || 0 };
     }
 
     function charPosAt(input, cx, cy) {
         const text = input.value;
         if (!text) return { idx: 0, x: 0, y: 0 };
-        const cs = getComputedStyle(input);
+        const { padL, padT, bdrL, bdrT } = ensureMirror(input);
         const rect = input.getBoundingClientRect();
-        const padL = parseFloat(cs.paddingLeft), padT = parseFloat(cs.paddingTop);
-        const bdrL = parseFloat(cs.borderLeftWidth), bdrT = parseFloat(cs.borderTopWidth);
         const relX = cx - rect.left - padL - bdrL + input.scrollLeft;
         const relY = cy - rect.top - padT - bdrT + input.scrollTop;
 
-        const m = document.createElement('div');
-        ['fontFamily','fontSize','fontWeight','fontStyle','lineHeight','letterSpacing',
-         'wordSpacing','whiteSpace','wordWrap','overflowWrap','boxSizing'].forEach(p => m.style[p] = cs[p]);
-        m.style.width = (input.clientWidth - padL - parseFloat(cs.paddingRight)) + 'px';
-        m.style.position = 'fixed'; m.style.left = '-9999px'; m.style.top = '0';
-        m.style.visibility = 'hidden'; m.style.height = 'auto';
-        m.style.padding = '0'; m.style.border = 'none';
-        document.body.appendChild(m);
+        // Reuse single mirror element with Range API (O(log N) instead of O(N^2) DOM churn)
+        const tn = document.createTextNode(text + '\u200b');
+        mirrorEl.textContent = '';
+        mirrorEl.appendChild(tn);
+        const mr = mirrorEl.getBoundingClientRect();
+        const range = document.createRange();
 
+        const measureAt = (idx) => {
+            const safe = Math.max(0, Math.min(text.length, idx));
+            range.setStart(tn, safe);
+            range.setEnd(tn, safe + 1);
+            const r = range.getBoundingClientRect();
+            return { x: r.left - mr.left, y: r.top - mr.top };
+        };
+
+        let lo = 0, hi = text.length;
         let best = 0, bestD = Infinity, bestX = 0, bestY = 0;
-        for (let i = 0; i <= text.length; i++) {
-            m.textContent = '';
-            const sp = document.createElement('span');
-            sp.textContent = text.substring(0, i);
-            const mk = document.createElement('span');
-            mk.textContent = '\u200b';
-            m.appendChild(sp); m.appendChild(mk);
-            m.appendChild(document.createTextNode(text.substring(i)));
-            const mr = m.getBoundingClientRect(), mkr = mk.getBoundingClientRect();
-            const charX = mkr.left - mr.left, charY = mkr.top - mr.top;
-            const dx = charX - relX, dy = charY - relY;
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const pos = measureAt(mid);
+            const dy = pos.y - relY;
+            const dx = pos.x - relX;
             const d = Math.abs(dy) * 10000 + Math.abs(dx);
-            if (d < bestD) { bestD = d; best = i; bestX = charX; bestY = charY; }
+            if (d < bestD) { bestD = d; best = mid; bestX = pos.x; bestY = pos.y; }
+            if (dy < -8 || (Math.abs(dy) <= 8 && dx < 0)) lo = mid + 1;
+            else hi = mid - 1;
         }
-        document.body.removeChild(m);
         return { idx: best, x: padL + bdrL + bestX - input.scrollLeft, y: padT + bdrT + bestY - input.scrollTop };
     }
 
-    function showDropCursor(x, y) {
+    function showDropCursor(x, y, targetInput) {
         if (!dropCursor) return;
+        const parent = targetInput && targetInput.parentElement;
+        if (parent && dropCursor.parentElement !== parent) parent.appendChild(dropCursor);
         dropCursor.style.display = 'block';
         dropCursor.style.left = x + 'px';
         dropCursor.style.top = y + 'px';
@@ -6184,7 +6372,7 @@ $('btn-insert-blank').onclick = () => {
 $('btn-remove-blank').onclick = () => {
     const input = getTargetEditInput();
     if (!input) return;
-    input.value = input.value.replace(/\s?[\\]\s?/g, '').replace(/\s+/g, ' ').trim();
+    input.value = input.value.replace(/\s*\\\s*/g, ' ').replace(/\s+/g, ' ').trim();
     updateEditHighlighters();
     pushModalHistory();
     input.focus();
@@ -6231,145 +6419,8 @@ $('sw-dec').onclick = () => {
     }
 };
 
-function isEntirelyParenthesized(str) {
-  if (!str) return false;
-  const s = String(str).trim();
-  if (s.length < 2 || s[0] !== '(' || s[s.length - 1] !== ')') return false;
-  let depth = 0;
-  for (let i = 0; i < s.length; i++) {
-    if (s[i] === '(') depth++;
-    else if (s[i] === ')') {
-      depth--;
-      if (depth === 0 && i < s.length - 1) return false;
-      if (depth < 0) return false;
-    }
-  }
-  return depth === 0;
-}
-
-function stripOuterParentheses(str) {
-  if (!str) return '';
-  let s = String(str).trim();
-  while (isEntirelyParenthesized(s)) {
-    s = s.slice(1, -1).trim();
-  }
-  return s;
-}
-
-function ensureParentheses(text) {
-  if (!text) return '';
-  let t = text.trim();
-  if (!t) return '';
-  if (!t.startsWith('(')) t = '(' + t;
-  if (!t.endsWith(')')) t = t + ')';
-  return t;
-}
-
-function formatLineDisplayText(words, isLineBg) {
-  if (!words || words.length === 0) return '';
-  const validWords = words.filter(w => (w.text !== undefined && w.text !== null && w.text !== "" && w.text !== "\\"));
-  if (validWords.length === 0) return '';
-
-  const hasMainWords = validWords.some(w => !w.isBackground && w.role !== 'x-bg');
-  const hasDistinctBgSections = !hasMainWords &&
-    validWords.some(w => (w.isBackground || w.role === 'x-bg') && w.bgPos === 'start') &&
-    validWords.some(w => (w.isBackground || w.role === 'x-bg') && w.bgPos === 'end');
-
-  const allBg = !hasMainWords && !hasDistinctBgSections && (isLineBg || (validWords.length > 0 && validWords.every(w => w.isBackground || w.role === 'x-bg')));
-  if (allBg) {
-    const raw = validWords.map(w => w.text.trim().replace(/^\(+/, '').replace(/\)+$/, '')).filter(Boolean).join(' ');
-    return ensureParentheses(raw);
-  }
-
-  const allMain = !isLineBg && validWords.every(w => !w.isBackground && w.role !== 'x-bg');
-  if (allMain) {
-    return validWords.map(w => w.text.trim()).filter(Boolean).join(' ');
-  }
-
-  // Mixed line (or separate start/end BG sections): group into contiguous runs
-  const runs = [];
-  let currentRun = null;
-
-  for (let i = 0; i < validWords.length; i++) {
-    const w = validWords[i];
-    const isBg = !!(w.isBackground || w.role === 'x-bg');
-    const groupKey = isBg ? (w.bgPos || 'bg') : 'main';
-    if (!currentRun || currentRun.groupKey !== groupKey) {
-      currentRun = { isBg: isBg, groupKey: groupKey, words: [] };
-      runs.push(currentRun);
-    }
-    currentRun.words.push(w);
-  }
-
-  const runTexts = runs.map(run => {
-    if (run.isBg) {
-      const text = run.words.map(w => w.text.trim().replace(/^\(+/, '').replace(/\)+$/, '')).filter(Boolean).join(' ');
-      return ensureParentheses(text);
-    } else {
-      return run.words.map(w => w.text.trim()).filter(Boolean).join(' ');
-    }
-  });
-
-  return runTexts.join(' ').replace(/\s+/g, ' ').trim();
-}
-
-function partitionBgWords(bgWords, mainWords) {
-  if (!bgWords || bgWords.length === 0) return { startBg: [], endBg: [] };
-
-  const explicitStart = [];
-  const explicitEnd = [];
-  const untagged = [];
-  bgWords.forEach(w => {
-    if (w.bgPos === 'start') explicitStart.push(w);
-    else if (w.bgPos === 'end') explicitEnd.push(w);
-    else untagged.push(w);
-  });
-
-  if (untagged.length === 0) {
-    return { startBg: explicitStart, endBg: explicitEnd };
-  }
-
-  if (!mainWords || mainWords.length === 0) {
-    return { startBg: [...explicitStart, ...untagged], endBg: explicitEnd };
-  }
-
-  const firstMain = mainWords[0];
-  const lastMain = mainWords[mainWords.length - 1];
-  const effectiveMainEnd = (lastMain.endMs && lastMain.endMs > lastMain.startMs) ? lastMain.endMs : lastMain.startMs + 1000;
-  const mainMid = (firstMain.startMs + effectiveMainEnd) / 2;
-
-  // Check if all untagged bgWords have tokenIdx
-  const hasTokenIndices = untagged.every(w => w.tokenIdx !== undefined) && firstMain.tokenIdx !== undefined && lastMain.tokenIdx !== undefined;
-
-  if (hasTokenIndices) {
-    const startBg = [...explicitStart];
-    const endBg = [...explicitEnd];
-    untagged.forEach(w => {
-      if (w.tokenIdx < firstMain.tokenIdx) startBg.push(w);
-      else if (w.tokenIdx > lastMain.tokenIdx) endBg.push(w);
-      else {
-        const wMid = (w.startMs + (w.endMs && w.endMs > w.startMs ? w.endMs : w.startMs + 500)) / 2;
-        if (wMid <= mainMid) startBg.push(w);
-        else endBg.push(w);
-      }
-    });
-    return { startBg, endBg };
-  }
-
-  const startBg = [...explicitStart];
-  const endBg = [...explicitEnd];
-
-  untagged.forEach(w => {
-    const wMid = (w.startMs + (w.endMs && w.endMs > w.startMs ? w.endMs : w.startMs + 500)) / 2;
-    if (w.startMs < firstMain.startMs || (wMid <= mainMid && w.startMs <= lastMain.startMs)) {
-      startBg.push(w);
-    } else {
-      endBg.push(w);
-    }
-  });
-
-  return { startBg, endBg };
-}
+// Note: isEntirelyParenthesized, stripOuterParentheses, ensureParentheses,
+// formatLineDisplayText, and partitionBgWords are defined canonically in parser.js.
 
 function isLinePureBackground(line) {
   if (!line) return false;
@@ -6594,7 +6645,7 @@ function setLineTiming(line, newStart, newEnd) {
   ws.forEach(w => { if (w.endMs - w.startMs < LINE_MIN_MS) w.endMs = w.startMs + LINE_MIN_MS; });
   const ex = extent();
   if (newStart != null) line.startMs = ex.s;
-  if (newEnd != null) line.endMs = ex.e;
+  if (newEnd != null || ex.e > line.endMs) line.endMs = ex.e;
 }
 
 function applyChannelTimeRange(words, targetS, targetE, forceRemap) {
@@ -6973,7 +7024,7 @@ $('et-apply').onclick = () => {
 
   const allocWordId = wordIdAllocator();
   const wasLineBg = isLinePureBackground(editingLine);
-  const hasDedicatedBgSection = (showStart && startVal.length > 0) || (showEnd && endVal.length > 0) || showStart || showEnd;
+  const hasDedicatedBgSection = (showStart && startVal.length > 0) || (showEnd && endVal.length > 0);
   const mainIsPureBg = wasLineBg && !hasDedicatedBgSection && isEntirelyParenthesized(mainVal);
   const effectiveMainVal = (wasLineBg && hasDedicatedBgSection && isEntirelyParenthesized(mainVal))
     ? stripOuterParentheses(mainVal)
@@ -7567,7 +7618,7 @@ if ($('btn-toggle-view')) {
 $('btn-toggle-waveform').onclick = () => {
     isWaveformEnabled = !isWaveformEnabled;
     const btn = $('btn-toggle-waveform');
-    btn.style.color = isWaveformEnabled ? 'var(--accent)' : 'var(--text-muted)';
+    btn.style.color = isWaveformEnabled ? 'var(--accent-text)' : 'var(--text-muted)';
     waveformCache.clear(); // Clear cache to force redraw or hide
     renderTimeline();
     saveSession();
@@ -7594,7 +7645,7 @@ syncOverlapToggle();
 
 $('btn-toggle-highlight').onclick = () => {
     isWordHighlightEnabled = !isWordHighlightEnabled;
-    $('btn-toggle-highlight').style.color = isWordHighlightEnabled ? 'var(--accent)' : 'var(--text-muted)';
+    $('btn-toggle-highlight').style.color = isWordHighlightEnabled ? 'var(--accent-text)' : 'var(--text-muted)';
     savePrefs({ wordHighlight: isWordHighlightEnabled });
     updateDisplay();
 };
@@ -8019,7 +8070,13 @@ window.addEventListener('keydown', e => {
     return;
   }
 
-  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT') return;
+  if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.tagName === 'SELECT' || e.target.isContentEditable) return;
+
+  // Do not fire editor shortcuts behind open modals or Full Lyrics Preview
+  const lpOv = $('lp-overlay');
+  if (lpOv && !lpOv.hidden) return;
+  const anyModalOpen = Array.from(document.querySelectorAll('.modal-overlay')).some(m => m.style.display && m.style.display !== 'none');
+  if (anyModalOpen) return;
 
   // Handle Alt key combinations (e.g. Alt+N / Alt+P for flagged low-confidence words)
   if (e.altKey && !isMod) {
@@ -8055,8 +8112,8 @@ window.addEventListener('keydown', e => {
     return;
   }
 
-  // 2. Single-key shortcuts (No Mod keys pressed)
-  if (!e.shiftKey) {
+  // 2. Single-key shortcuts (No Mod/Alt keys pressed)
+  if (!e.shiftKey && !e.altKey) {
     // Playback
     if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
     if (e.key === 'x' || e.key === 'X') { e.preventDefault(); stopPlay(); }
@@ -8114,7 +8171,7 @@ window.addEventListener('keydown', e => {
     if (e.key === 'PageUp') { e.preventDefault(); jumpLines(-5); }
     if (e.key === 'PageDown') { e.preventDefault(); jumpLines(5); }
     if (e.key === 'ArrowLeft') { e.preventDefault(); seekMs(Math.max(0, currentTime - 2000)); }
-    if (e.key === 'ArrowRight') { e.preventDefault(); seekMs(Math.min(duration, currentTime + 2000)); }
+    if (e.key === 'ArrowRight') { e.preventDefault(); seekMs(duration > 0 ? Math.min(duration, currentTime + 2000) : currentTime + 2000); }
     
     // Nudge Time (Single key [ / ])
     if (e.key === '[' || e.key === '{') { e.preventDefault(); nudgeTime(-100); }
@@ -8143,8 +8200,8 @@ function nudgeTime(ms) {
     // Check if there are any selected lines
     const selectedIds = new Set();
     document.querySelectorAll('.line-checkbox:checked').forEach(cb => {
-        const id = Number(cb.closest('.timeline-track').id.replace('tc-', ''));
-        selectedIds.add(id);
+        const tr = cb.closest('.timeline-track');
+        if (tr) selectedIds.add(Number(cb.dataset.id || tr.id.replace('tc-', '')));
     });
 
     const targetLines = selectedIds.size > 0
@@ -8152,14 +8209,17 @@ function nudgeTime(ms) {
         : lines;
 
     targetLines.forEach(l => {
-        l.startMs = Math.max(0, l.startMs + ms);
-        l.endMs = Math.max(0, l.endMs + ms);
+        const minStart = l.words && l.words.length ? Math.min(l.startMs, ...l.words.map(w => w.startMs)) : l.startMs;
+        const eff = ms < 0 ? Math.max(ms, -Math.max(0, minStart)) : ms;
+        l.startMs += eff;
+        l.endMs += eff;
         if (l.words) l.words.forEach(w => {
-            w.startMs = Math.max(0, w.startMs + ms);
-            w.endMs = Math.max(0, w.endMs + ms);
+            w.startMs += eff;
+            w.endMs += eff;
         });
     });
 
+    linesVersion++;
     renderTimeline();
     // Coalesce rapid consecutive nudges into a single undo step
     cancelNudgeHistory();
@@ -8191,7 +8251,7 @@ function applySearchFilter() {
   if (countEl) {
     countEl.style.display = q ? 'block' : 'none';
     countEl.textContent = q ? `${matches}/${lines.length}` : '';
-    countEl.style.color = matches === 0 && q ? '#ff4d4f' : 'var(--accent)';
+    countEl.style.color = matches === 0 && q ? '#ff4d4f' : 'var(--accent-text)';
   }
 }
 
@@ -8280,7 +8340,9 @@ $('btn-reset-session-header').onclick = () => {
         localStorage.removeItem('lyricseditor_session');
         localStorage.removeItem('lyricseditor_history');
         localStorage.removeItem('lyricseditor_metadata');
-        clearDB().then(() => location.reload());
+        clearDB()
+            .then(() => location.reload())
+            .catch(() => { showToast('Cleared local session, but failed to clear IndexedDB storage.', 'warning', 4000); location.reload(); });
     }
 };
 
@@ -8327,7 +8389,14 @@ $('jump-line-input').onkeydown = (e) => {
 // Click on any modal backdrop closes it (consistent across all modals)
 document.addEventListener('mousedown', (e) => {
     if (e.target.classList && e.target.classList.contains('modal-overlay')) {
+        const id = e.target.id;
         e.target.style.display = 'none';
+        if (id === 'find-replace-modal' && typeof clearFindHighlights === 'function') clearFindHighlights();
+        if (id === 'edit-text-modal') {
+            editingLine = null;
+            if (editSyncInterval) { clearInterval(editSyncInterval); editSyncInterval = null; }
+        }
+        if (id === 'line-attr-modal' && typeof attrEditingLine !== 'undefined') attrEditingLine = null;
     }
 });
 
@@ -8473,39 +8542,42 @@ document.addEventListener('drop', e => {
     
     // Sync initial waveform button state
     const wfBtn = $('btn-toggle-waveform');
-    if (wfBtn) wfBtn.style.color = isWaveformEnabled ? 'var(--accent)' : 'var(--text-muted)';
+    if (wfBtn) wfBtn.style.color = isWaveformEnabled ? 'var(--accent-text)' : 'var(--text-muted)';
 
     // Load file references from DB to keep the Reload button functional
     getFileFromDB('lastLyrics').then(file => {
         if (file) {
             lastLyricsFile = file;
-            updateFileUI(); // Show reload icon if lyrics are missing in UI
+            updateFileUI();
         }
-    });
+    }).catch(e => console.warn('Failed to restore lastLyrics handle', e));
 
     const initAudioSeq = audioLoadSeq;
     (async () => {
-        let restoreFile = null;
-        if (audioFullname && audioKey) {
-            restoreFile = await getFileFromDB(HISTORY_AUDIO_PREFIX + audioKey);
-        }
-        const lastFile = await getFileFromDB('lastAudio');
-        if (lastFile) lastAudioFile = lastFile;
-        if (!restoreFile && audioFullname && lastFile) {
-            const lastKey = getAudioKeyForFile(lastFile);
-            if ((!audioKey && lastFile.name === audioFullname) || (audioKey && lastKey === audioKey)) {
-                restoreFile = lastFile;
+        try {
+            let restoreFile = null;
+            if (audioFullname && audioKey) {
+                restoreFile = await getFileFromDB(HISTORY_AUDIO_PREFIX + audioKey);
             }
-        }
-        if (audioLoadSeq !== initAudioSeq) return;
-        if (audioFullname && restoreFile) {
-            // Delay heavy audio loading to ensure initial UI is responsive
-            setTimeout(() => {
-                if (audioLoadSeq !== initAudioSeq) return;
-                handleAudioFile(restoreFile, true, false);
-            }, 100);
-        } else {
-            updateFileUI(); // Show reload icon (or keep missing-audio UI clear)
+            const lastFile = await getFileFromDB('lastAudio');
+            if (lastFile) lastAudioFile = lastFile;
+            if (!restoreFile && audioFullname && lastFile) {
+                const lastKey = getAudioKeyForFile(lastFile);
+                if ((!audioKey && lastFile.name === audioFullname) || (audioKey && lastKey === audioKey)) {
+                    restoreFile = lastFile;
+                }
+            }
+            if (audioLoadSeq !== initAudioSeq) return;
+            if (audioFullname && restoreFile) {
+                setTimeout(() => {
+                    if (audioLoadSeq !== initAudioSeq) return;
+                    handleAudioFile(restoreFile, true, false);
+                }, 100);
+            } else {
+                updateFileUI();
+            }
+        } catch(e) {
+            console.warn('Audio restore failed during init', e);
         }
     })();
 })();
@@ -8541,11 +8613,12 @@ function resolveTimingOverlaps(newLines) {
           curr.endMs = mid;
           next.startMs = mid;
         } else {
-          curr.endMs = next.startMs;
+          curr.endMs = Math.max(curr.startMs, next.startMs);
         }
       }
+      // Only expand up to next.startMs so min-duration clamping never re-creates an overlap
       if (curr.endMs - curr.startMs < 50) {
-        curr.endMs = curr.startMs + 50;
+        curr.endMs = Math.max(curr.endMs, Math.min(curr.startMs + 50, next.startMs));
       }
     }
     const lastW = channelWords[channelWords.length - 1];
@@ -8675,11 +8748,14 @@ function drawWaveformForLine(container, line) {
     
     const ctx = canvas.getContext('2d');
     const data = audioBuffer.getChannelData(0);
-    const startIdx = Math.floor((line.startMs / 1000) * audioBuffer.sampleRate);
-    const endIdx = Math.floor((line.endMs / 1000) * audioBuffer.sampleRate);
+    const startIdx = Math.max(0, Math.floor((line.startMs / 1000) * audioBuffer.sampleRate));
+    const endIdx = Math.min(data.length, Math.floor((line.endMs / 1000) * audioBuffer.sampleRate));
     const sampleDuration = endIdx - startIdx;
     
-    if (sampleDuration <= 0) return;
+    if (sampleDuration <= 0) {
+        container.style.backgroundImage = 'none';
+        return false;
+    }
     
     const amp = height / 2;
     
@@ -8693,13 +8769,13 @@ function drawWaveformForLine(container, line) {
     }
 
     // Modern Waveform Style
-    ctx.fillStyle = 'rgba(255, 107, 0, 0.45)'; // Much clearer opacity
+    ctx.fillStyle = 'rgba(255, 107, 0, 0.45)';
     
     const step = sampleDuration / width;
-    for (let i = 0; i < width; i++) {
+    for (let i = 0; i < width; i += 2) {
         let min = 1.0, max = -1.0;
         const bucketStart = startIdx + Math.floor(i * step);
-        const bucketEnd = startIdx + Math.floor((i + 1) * step);
+        const bucketEnd = startIdx + Math.floor((i + 2) * step);
         
         for (let j = bucketStart; j < bucketEnd; j++) {
             if (j >= data.length) break;
@@ -8708,18 +8784,11 @@ function drawWaveformForLine(container, line) {
             if (datum > max) max = datum;
         }
         
-        // Normalization and Symmetric Drawing
         const peak = Math.max(Math.abs(min), Math.abs(max));
         const normPeak = peak / localMax;
-        
-        // Draw bars with 2px width for better visibility
         const h = Math.max(2, normPeak * height);
-        const y = (height - h) / 2; // Perfectly centered
-        
-        // Draw slightly wider bars for clarity
-        if (i % 2 === 0) {
-            ctx.fillRect(i, y, 2, h);
-        }
+        const y = (height - h) / 2;
+        ctx.fillRect(i, y, 2, h);
     }
     
     // Add a subtle center line
@@ -8727,6 +8796,10 @@ function drawWaveformForLine(container, line) {
     ctx.fillRect(0, amp, width, 1);
     
     const dataUrl = canvas.toDataURL();
+    if (waveformCache.size >= 250) {
+        const oldestKey = waveformCache.keys().next().value;
+        waveformCache.delete(oldestKey);
+    }
     waveformCache.set(cacheKey, dataUrl);
     container.style.backgroundImage = `url(${dataUrl})`;
     container.style.backgroundSize = '100% 100%';
@@ -8750,7 +8823,7 @@ window.getLastAudioFile = () => getActiveAudioFile();
 window.getLastLyricsFile = () => getActiveLyricsFile();
 
 // Live state bridge for the Full Lyrics Preview (lyrics-preview.js) — read-only snapshot, no copies of the lyrics
-window.getLyricsPreviewContext = () => ({ lines, currentTime, duration, isPlaying, audio, audioBuffer, audioFilename, lyricsFilename, lastAudioFile: getActiveAudioFile() });
+window.getLyricsPreviewContext = () => ({ lines, linesVersion, currentTime, duration, isPlaying, audio, audioBuffer, audioFilename, lyricsFilename, lastAudioFile: getActiveAudioFile() });
 
 // Line Attributes Modal Controller
 let attrEditingLine = null;
@@ -8810,6 +8883,7 @@ function openLineAttrModal(line) {
   selectAgent.value = line.agent || '';
   
   $('line-attr-bg').checked = !!(line.isBackground || line.role === 'x-bg');
+  if ($('line-attr-apply-subsequent')) $('line-attr-apply-subsequent').checked = false;
   
   $('line-attr-modal').style.display = 'flex';
 }
