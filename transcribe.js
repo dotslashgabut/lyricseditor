@@ -2326,7 +2326,7 @@
             groups.forEach((grp) => {
                 const startMs = Math.min(...grp.map((w) => Number(w.startMs) || 0));
                 const endMs = Math.max(startMs + 20, ...grp.map((w) => Number(w.endMs) || Number(w.startMs) || 0));
-                const textTokens = isMaxWords ? grp.filter((w) => !isBlankGhostToken(w)) : grp;
+                const textTokens = grp.filter((w) => !isBlankGhostToken(w));
                 const newLine = {
                     id: 0,
                     startMs,

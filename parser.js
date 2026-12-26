@@ -948,7 +948,7 @@ function isLyricsJSONContent(str) {
       if (p.length === 0) return false;
       const first = p[0];
       return !!(first && typeof first === 'object' &&
-        ('startMs' in first || 'start' in first || 'text' in first || 'words' in first));
+        ('startMs' in first || 'start' in first || 'time' in first || 'startTime' in first || 'text' in first || 'words' in first));
     }
     if (p && typeof p === 'object') {
       if (Array.isArray(p.events) || Array.isArray(p.cues)) return true;
@@ -1162,18 +1162,68 @@ function parseJSON_(content) {
     if (isTranscriptionJSON(p)) {
       return parseTranscriptionJSON(p);
     }
+    const toMsFromSec = (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.max(0, Math.round(n * 1000)) : 0;
+    };
     const arr = Array.isArray(p) ? p : (p.cues||[]);
     return arr.map((c,i) => {
-      let words = c.words ? c.words.map((w, idx) => ({
-        id: w.id || idx + 1,
-        text: w.text || '',
-        startMs: Math.round(w.startMs !== undefined ? w.startMs : (w.start || 0)),
-        endMs: Math.round(w.endMs !== undefined ? w.endMs : (w.end || 0)),
-        confidence: w.confidence !== undefined ? w.confidence : (w.score !== undefined ? w.score : undefined),
-        isBackground: !!(w.isBackground || w.role === 'x-bg'),
-        role: w.role || (w.isBackground ? 'x-bg' : null),
-        agent: w.agent || null
-      })) : null;
+      const hasLineStart = (c.start !== undefined && c.start !== null) ||
+        (c.startMs !== undefined && c.startMs !== null) ||
+        (c.time !== undefined && c.time !== null) ||
+        (c.startTime !== undefined && c.startTime !== null);
+      const hasLineEnd = (c.end !== undefined && c.end !== null) ||
+        (c.endMs !== undefined && c.endMs !== null) ||
+        (c.endTime !== undefined && c.endTime !== null);
+
+      let lineStartMs = (c.start !== undefined && c.start !== null) ? Math.round(Number(c.start) || 0)
+        : (c.startMs !== undefined && c.startMs !== null) ? Math.round(Number(c.startMs) || 0)
+        : (c.time !== undefined && c.time !== null) ? toMsFromSec(c.time)
+        : (c.startTime !== undefined && c.startTime !== null) ? toMsFromSec(c.startTime)
+        : 0;
+      let lineEndMs = (c.end !== undefined && c.end !== null) ? Math.round(Number(c.end) || 0)
+        : (c.endMs !== undefined && c.endMs !== null) ? Math.round(Number(c.endMs) || 0)
+        : (c.endTime !== undefined && c.endTime !== null) ? toMsFromSec(c.endTime)
+        : 0;
+
+      let words = Array.isArray(c.words) ? c.words.map((w, idx) => {
+        const wStartMs = (w.startMs !== undefined && w.startMs !== null) ? Math.round(Number(w.startMs) || 0)
+          : (w.start !== undefined && w.start !== null) ? Math.round(Number(w.start) || 0)
+          : (w.startTime !== undefined && w.startTime !== null) ? toMsFromSec(w.startTime)
+          : (w.time !== undefined && w.time !== null) ? toMsFromSec(w.time)
+          : 0;
+        const hasWordEnd = (w.endMs !== undefined && w.endMs !== null) ||
+          (w.end !== undefined && w.end !== null) ||
+          (w.endTime !== undefined && w.endTime !== null);
+        const wEndMs = (w.endMs !== undefined && w.endMs !== null) ? Math.round(Number(w.endMs) || 0)
+          : (w.end !== undefined && w.end !== null) ? Math.round(Number(w.end) || 0)
+          : (w.endTime !== undefined && w.endTime !== null) ? toMsFromSec(w.endTime)
+          : 0;
+        return {
+          id: w.id || idx + 1,
+          text: w.text || '',
+          startMs: wStartMs,
+          endMs: wEndMs,
+          _missingEnd: !hasWordEnd,
+          confidence: w.confidence !== undefined ? w.confidence : (w.score !== undefined ? w.score : undefined),
+          isBackground: !!(w.isBackground || w.role === 'x-bg'),
+          role: w.role || (w.isBackground ? 'x-bg' : null),
+          agent: w.agent || null
+        };
+      }) : null;
+
+      if (words && words.length > 0) {
+        for (let wi = 0; wi < words.length; wi++) {
+          if (words[wi]._missingEnd) {
+            words[wi].endMs = (wi < words.length - 1)
+              ? words[wi + 1].startMs
+              : (hasLineEnd ? lineEndMs : words[wi].startMs);
+          }
+          delete words[wi]._missingEnd;
+        }
+        if (!hasLineStart) lineStartMs = Math.min(...words.map(w => w.startMs));
+        if (!hasLineEnd) lineEndMs = Math.max(lineStartMs, ...words.map(w => w.endMs));
+      }
 
       const isCueBg = !!(c.isBackground || c.role === 'x-bg');
 
@@ -1205,8 +1255,8 @@ function parseJSON_(content) {
 
       return { 
         id: i+1, 
-        startMs: Math.round(c.start !== undefined ? c.start : (c.startMs || 0)), 
-        endMs: Math.round(c.end !== undefined ? c.end : (c.endMs || 0)), 
+        startMs: lineStartMs, 
+        endMs: lineEndMs, 
         text: text, 
         words: words && words.length ? words : null,
         isBackground: isCueBg,
@@ -1579,7 +1629,7 @@ function decodeHTMLEntities(text) {
 }
 
 function fillGapsWithGhostWords(cues) {
-  let nextGhostId = 20000;
+  let nextGhostId = cues.reduce((m, c) => (c.words || []).reduce((mm, w) => Math.max(mm, Number(w.id) || 0), m), 0) + 1;
   cues.forEach(c => {
     if (!c.words || c.words.length === 0) return;
 
@@ -1686,6 +1736,33 @@ function parseContent(content, format) {
 
   // Automatically fill any gaps between timestamps with ghost word-blocks so words stay connected
   fillGapsWithGhostWords(cues);
+
+  // Ensure word IDs are globally unique across all parsed cues (some format parsers reset IDs per cue)
+  const seenWordIds = new Set();
+  const dupWords = [];
+  let maxWordId = 0;
+  cues.forEach(c => {
+    if (!c.words) return;
+    c.words.forEach(w => {
+      const numId = Number(w.id);
+      if (Number.isFinite(numId) && numId > maxWordId) maxWordId = numId;
+      const key = String(w.id);
+      if (w.id === undefined || w.id === null || w.id === '' || seenWordIds.has(key)) {
+        dupWords.push(w);
+      } else {
+        seenWordIds.add(key);
+      }
+    });
+  });
+  if (dupWords.length > 0) {
+    let nextWid = Math.floor(maxWordId) + 1;
+    dupWords.forEach(w => {
+      while (seenWordIds.has(String(nextWid))) nextWid++;
+      w.id = nextWid;
+      seenWordIds.add(String(nextWid));
+      nextWid++;
+    });
+  }
 
   // Safety pass: ensure the very last cue has a duration if missing
   if (cues.length > 0) {
@@ -2294,19 +2371,21 @@ function timeWordsByLetters(words, start, end) {
 }
 
 function autoFillWords(cues) {
+  let nextWid = cues.reduce((m, c) => (c.words || []).reduce((mm, w) => Math.max(mm, Number(w.id) || 0), m), 0) + 1;
   cues.forEach(c => {
     if (!c.words || !c.words.length) {
       const isCueBg = !!(c.isBackground || c.role === 'x-bg');
-      const rawText = isCueBg ? stripOuterParentheses(c.text || '') : (c.text || '').trim();
+      const trimmed = (c.text || '').trim();
+      const rawText = (!trimmed || trimmed === '[Empty]') ? '' : (isCueBg ? stripOuterParentheses(trimmed) : trimmed);
       const ws = rawText.split(/\s+/).filter(w => w);
       if (ws.length === 0) {
         // Line is empty - create one blank word covering the whole duration
         // This preserves the timing of empty lines during Smart Merge
-        c.words = [{ id: 1, text: "", startMs: c.startMs, endMs: c.endMs }];
+        c.words = [{ id: nextWid++, text: "", startMs: c.startMs, endMs: c.endMs }];
       } else {
         const targetEnd = Math.max(c.startMs + 100, c.endMs);
-        c.words = ws.map((w, i) => ({
-          id: i + 1,
+        c.words = ws.map(w => ({
+          id: nextWid++,
           text: isCueBg ? (w.replace(/^\(+/, '').replace(/\)+$/, '') || w) : w,
           startMs: c.startMs,
           endMs: targetEnd,

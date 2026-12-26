@@ -2220,13 +2220,12 @@ body.show-drop-overlay .drop-overlay {
     }
     #btn-split-header,
     #btn-merge-header,
-    #btn-smart-merge-header,
-    #btn-smart-replace-header {
+    #btn-smart-tools-header {
         width: 32px;
         padding: 0;
         justify-content: center;
     }
-    .toolbar .btn.tool-btn:not(#btn-split-header):not(#btn-merge-header):not(#btn-smart-merge-header):not(#btn-smart-replace-header) {
+    .toolbar .btn.tool-btn:not(#btn-split-header):not(#btn-merge-header):not(#btn-smart-tools-header) {
         padding: 6px 10px;
         gap: 6px;
     }
@@ -2408,4 +2407,213 @@ body.show-drop-overlay .drop-overlay {
 .quick-split-btn i {
     pointer-events: none;
     line-height: 1;
+}
+
+/* ── Find & Replace floating panel ── */
+.modal-overlay.fr-overlay {
+    align-items: flex-start;
+    justify-content: flex-end;
+    padding: 72px 24px 24px;
+    background: transparent;
+    pointer-events: none;
+}
+
+.modal-box.fr-modal-box {
+    width: min(390px, calc(100vw - 32px));
+    min-width: 0;
+    padding: 16px 18px;
+    pointer-events: auto;
+    box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+}
+
+.fr-modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+}
+
+.fr-modal-head h3 {
+    margin: 0;
+    font-size: 15px;
+}
+
+.fr-body {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.fr-input-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.fr-body input[type="text"] {
+    flex: 1;
+    min-width: 0;
+    padding: 8px 12px;
+    background: var(--bg-dark);
+    color: var(--text-main);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    outline: none;
+}
+
+.fr-body input[type="text"]:focus {
+    border-color: var(--accent);
+}
+
+.fr-nav-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.fr-nav-btn:disabled,
+#fr-replace-one:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+.fr-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+}
+
+.fr-status {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.fr-status.fr-status-empty {
+    color: #ff7875;
+}
+
+.fr-case-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    flex-shrink: 0;
+    user-select: none;
+}
+
+.fr-actions {
+    display: flex;
+    gap: 8px;
+    justify-content: flex-end;
+}
+
+.word-block.fr-match {
+    outline: 1px solid rgba(255, 169, 64, 0.75);
+    box-shadow: 0 0 8px rgba(255, 169, 64, 0.35);
+}
+
+.word-block.fr-current {
+    outline: 2px solid #f59e0b !important;
+    box-shadow: 0 0 14px rgba(245, 158, 11, 0.9) !important;
+    z-index: 20;
+}
+
+.timeline-track.fr-line-match {
+    border-color: rgba(255, 169, 64, 0.65);
+}
+
+.timeline-track.fr-line-current {
+    border-color: #f59e0b !important;
+    box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.55), 0 0 14px rgba(245, 158, 11, 0.3);
+}
+
+/* ── Smart Reference Tools tabbed modal ── */
+.modal-box.smart-tools-modal-box {
+    max-width: 490px;
+    width: min(490px, calc(100vw - 24px));
+    min-width: 0;
+}
+
+.smart-tool-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+    padding: 4px;
+    margin-bottom: 16px;
+    background: var(--bg-dark);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.smart-tool-tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 10px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    white-space: nowrap;
+}
+
+.smart-tool-tab:hover {
+    color: var(--text-main);
+    background: rgba(255, 255, 255, 0.05);
+}
+
+.smart-tool-tab.active {
+    background: rgba(255, 107, 0, 0.16);
+    color: var(--accent);
+    border-color: rgba(255, 107, 0, 0.45);
+}
+
+.smart-tool-panels {
+    display: grid;
+    margin-bottom: 20px;
+}
+
+.smart-tool-panel {
+    grid-area: 1 / 1;
+    line-height: 1.6;
+    font-size: 14px;
+    color: var(--text-muted);
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.smart-tool-panel.active {
+    visibility: visible;
+    pointer-events: auto;
+}
+
+.smart-tool-panel p {
+    margin-top: 0;
+}
+
+.smart-tool-panel ul {
+    padding-left: 20px;
+    margin-top: 10px;
+    margin-bottom: 0;
+}
+
+@media (max-width: 480px) {
+    .smart-tool-tabs {
+        grid-template-columns: 1fr;
+    }
 }

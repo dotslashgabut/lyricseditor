@@ -120,8 +120,7 @@
             <!-- Split & Merge Selected Lines (Direct Access) -->
             <button class="btn tool-btn desktop-only" id="btn-split-header" title="Split selected lines"><i class="fas fa-cut"></i></button>
             <button class="btn tool-btn desktop-only" id="btn-merge-header" title="Merge selected lines"><i class="fas fa-object-group"></i></button>
-            <button class="btn tool-btn desktop-only" id="btn-smart-merge-header" title="Smart Merge Lines (via reference file)"><i class="fas fa-wand-magic-sparkles"></i></button>
-            <button class="btn tool-btn desktop-only" id="btn-smart-replace-header" title="Smart Replace Text (via reference file)"><i class="fas fa-language"></i></button>
+            <button class="btn tool-btn desktop-only" id="btn-smart-tools-header" title="Smart Merge / Smart Replace / Combined (via reference file)" aria-label="Smart Reference Tools"><i class="fas fa-wand-magic-sparkles"></i></button>
 
             <!-- Overlap mode (toggle): lets lines overlap their neighbours while editing -->
             <button class="btn tool-btn" id="btn-allow-overlap" aria-pressed="false" aria-label="Overlap mode" title="Overlap mode: OFF. Lines stay within the previous/next line. Click to allow overlapping lines."><i class="fas fa-clone"></i> <span>Overlap</span></button>
@@ -367,16 +366,31 @@
     </div>
 
     <!-- Find & Replace Modal -->
-    <div class="modal-overlay" id="find-replace-modal" style="display:none">
-        <div class="modal-box">
-            <h3>Find & Replace</h3>
-            <div style="display:flex; flex-direction:column; gap:12px; margin:16px 0;">
-                <input type="text" id="find-text" placeholder="Find..." style="padding:8px 12px; background:var(--bg-dark); color:var(--text-main); border:1px solid var(--border); border-radius:4px;" aria-label="Find text">
-                <input type="text" id="replace-text" placeholder="Replace with..." style="padding:8px 12px; background:var(--bg-dark); color:var(--text-main); border:1px solid var(--border); border-radius:4px;" aria-label="Replace with text">
+    <div class="modal-overlay fr-overlay" id="find-replace-modal" style="display:none">
+        <div class="modal-box fr-modal-box" role="dialog" aria-label="Find and Replace">
+            <div class="fr-modal-head">
+                <h3><i class="fas fa-search" style="color:var(--accent); margin-right:6px;"></i>Find &amp; Replace</h3>
+                <button type="button" class="icon-btn" id="fr-close-top" title="Close (Esc)" aria-label="Close Find and Replace"><i class="fas fa-times"></i></button>
             </div>
-            <div style="display:flex; gap:8px; justify-content:flex-end;">
-                <button class="btn" id="fr-cancel">Cancel</button>
-                <button class="btn btn-primary" id="fr-apply">Replace All</button>
+            <div class="fr-body">
+                <div class="fr-input-row">
+                    <input type="text" id="find-text" placeholder="Find..." aria-label="Find text">
+                    <button type="button" class="btn fr-nav-btn" id="fr-prev" title="Find Previous (Shift+Enter)" aria-label="Find previous match"><i class="fas fa-chevron-up"></i></button>
+                    <button type="button" class="btn fr-nav-btn" id="fr-next" title="Find Next (Enter)" aria-label="Find next match"><i class="fas fa-chevron-down"></i></button>
+                </div>
+                <div class="fr-meta-row">
+                    <span id="fr-status" class="fr-status">Type to find</span>
+                    <label class="fr-case-label" for="fr-case-sensitive">
+                        <input type="checkbox" id="fr-case-sensitive">
+                        <span>Match case</span>
+                    </label>
+                </div>
+                <input type="text" id="replace-text" placeholder="Replace with..." aria-label="Replace with text">
+            </div>
+            <div class="fr-actions">
+                <button type="button" class="btn" id="fr-cancel">Close</button>
+                <button type="button" class="btn" id="fr-replace-one" title="Replace current match">Replace</button>
+                <button type="button" class="btn btn-primary" id="fr-apply">Replace All</button>
             </div>
         </div>
     </div>
@@ -616,24 +630,56 @@
         </div>
     </div>
 
-    <!-- Smart Merge Modal -->
+    <!-- Smart Merge / Replace / Combined Modal -->
     <div class="modal-overlay" id="smart-merge-modal" style="display:none">
-        <div class="modal-box" style="max-width: 450px;">
-            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
-                <h3 style="margin:0;"><i class="fas fa-magic"></i> Smart Merge Lines</h3>
-                <button class="icon-btn" id="smart-merge-close-top"><i class="fas fa-times"></i></button>
+        <div class="modal-box smart-tools-modal-box" role="dialog" aria-modal="true" aria-labelledby="smart-tools-title">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+                <h3 id="smart-tools-title" style="margin:0;"><i class="fas fa-wand-magic-sparkles" style="color:var(--accent); margin-right:6px;"></i>Smart Merge Lines</h3>
+                <button type="button" class="icon-btn" id="smart-merge-close-top" aria-label="Close"><i class="fas fa-times"></i></button>
             </div>
-            <div style="margin-bottom:20px; line-height:1.6; font-size:14px; color:var(--text-muted);">
-                <p>Smart Merge will re-organize your current line breaks to match a <b>reference lyric file</b> (LRC, TXT, etc.).</p>
-                <ul style="padding-left: 20px; margin-top: 10px;">
-                    <li>Keep your current word-level timestamps</li>
-                    <li>Automatic text alignment and grouping</li>
-                    <li>Ideal for fixing bad line splitting from AI models</li>
-                </ul>
+            <div class="smart-tool-tabs" role="tablist" aria-label="Smart tool mode">
+                <button type="button" class="smart-tool-tab active" data-mode="merge" role="tab" aria-selected="true">
+                    <i class="fas fa-wand-magic-sparkles"></i>
+                    <span>Smart Merge</span>
+                </button>
+                <button type="button" class="smart-tool-tab" data-mode="replace" role="tab" aria-selected="false">
+                    <i class="fas fa-language"></i>
+                    <span>Smart Replace</span>
+                </button>
+                <button type="button" class="smart-tool-tab" data-mode="combined" role="tab" aria-selected="false">
+                    <i class="fas fa-layer-group"></i>
+                    <span>Merge + Replace</span>
+                </button>
+            </div>
+            <div class="smart-tool-panels">
+                <div class="smart-tool-panel active" data-mode="merge" role="tabpanel" aria-hidden="false">
+                    <p>Smart Merge will re-organize your current line breaks to match a <b>reference lyric file</b> (LRC, TXT, etc.).</p>
+                    <ul>
+                        <li>Keep your current word-level timestamps</li>
+                        <li>Automatic text alignment and grouping</li>
+                        <li>Ideal for fixing bad line splitting from AI models</li>
+                    </ul>
+                </div>
+                <div class="smart-tool-panel" data-mode="replace" role="tabpanel" aria-hidden="true">
+                    <p>Smart Replace Text will refine word text and join word-blocks to match a <b>reference lyric file</b> (LRC, TXT, etc.).</p>
+                    <ul>
+                        <li>Keep your current line structure (no line splits or merges)</li>
+                        <li>Fuzzy word alignment to map text onto existing timestamps</li>
+                        <li>Refine typos and join fragmented word-blocks seamlessly</li>
+                    </ul>
+                </div>
+                <div class="smart-tool-panel" data-mode="combined" role="tabpanel" aria-hidden="true">
+                    <p>Combined tool that aligns your <b>line structure</b> AND <b>replaces/refines word text</b> using a <b>reference lyric file</b> (LRC, TXT, etc.).</p>
+                    <ul>
+                        <li>Re-group lines to match reference line structure</li>
+                        <li>Align and replace word text onto existing word timestamps</li>
+                        <li>Merge/split fragmented word-blocks to match reference lyrics</li>
+                    </ul>
+                </div>
             </div>
             <div style="display:flex; gap:8px; justify-content:flex-end;">
-                <button class="btn" id="smart-merge-cancel">Cancel</button>
-                <button class="btn btn-primary" id="smart-merge-select-file">
+                <button type="button" class="btn" id="smart-merge-cancel">Cancel</button>
+                <button type="button" class="btn btn-primary" id="smart-merge-select-file">
                     <i class="fas fa-file-import"></i> Select Reference File
                 </button>
             </div>
@@ -1119,6 +1165,7 @@
             <div class="lp-controls" id="lp-controls">
                 <button type="button" class="lp-btn" id="lp-prev" title="Previous line (&uarr;)" aria-label="Previous line"><i class="fas fa-step-backward"></i></button>
                 <button type="button" class="lp-btn lp-btn-main" id="lp-play" title="Play / Pause (Space)" aria-label="Play or pause"><i class="fas fa-play"></i></button>
+                <button type="button" class="lp-btn" id="lp-stop" title="Stop (X)" aria-label="Stop"><i class="fas fa-stop"></i></button>
                 <button type="button" class="lp-btn" id="lp-next" title="Next line (&darr;)" aria-label="Next line"><i class="fas fa-step-forward"></i></button>
                 <span class="lp-time" id="lp-time">0:00 / 0:00</span>
             </div>
@@ -1181,7 +1228,7 @@
 
                 <div class="lp-field">
                     <button type="button" class="lp-mini" id="lp-reset"><i class="fas fa-undo"></i> Reset to defaults</button>
-                    <div class="lp-hint">Shortcuts: Space play/pause &middot; &larr;/&rarr; seek 5s &middot; &uarr;/&darr; prev/next line &middot; Home/End first/last line &middot; PgUp/PgDn &plusmn;5 lines &middot; S settings &middot; V / Esc close</div>
+                    <div class="lp-hint">Shortcuts: Space play/pause &middot; X stop &middot; &larr;/&rarr; seek 5s &middot; &uarr;/&darr; prev/next line &middot; Home/End first/last line &middot; PgUp/PgDn &plusmn;5 lines &middot; S settings &middot; V / Esc close</div>
                 </div>
             </aside>
         </div>

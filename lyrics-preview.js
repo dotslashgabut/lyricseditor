@@ -1746,6 +1746,8 @@
     $('lp-fs-btn').addEventListener('click', toggleNativeFs);
     $('lp-settings-btn').addEventListener('click', () => { $('lp-settings').classList.toggle('open'); showUI(); });
     $('lp-play').addEventListener('click', () => { if (typeof window.togglePlay === 'function') window.togglePlay(); showUI(); });
+    const lpStopBtn = $('lp-stop');
+    if (lpStopBtn) lpStopBtn.addEventListener('click', () => { if (typeof window.stopPlay === 'function') window.stopPlay(); invalidate(); showUI(); });
     $('lp-prev').addEventListener('click', () => { if (typeof window.jumpLines === 'function') window.jumpLines(-1); invalidate(); showUI(); });
     $('lp-next').addEventListener('click', () => { if (typeof window.jumpLines === 'function') window.jumpLines(1); invalidate(); showUI(); });
     wireSettings();
@@ -1794,6 +1796,7 @@
       const k = e.key.toLowerCase();
       const b = ctxBridge();
       if (e.key === ' ' || k === 'k') { e.preventDefault(); if (typeof window.togglePlay === 'function') window.togglePlay(); }
+      else if (k === 'x') { e.preventDefault(); if (typeof window.stopPlay === 'function') window.stopPlay(); invalidate(); }
       else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
         if (b && typeof window.seekMs === 'function') window.seekMs(clamp(trackMs(b) + (e.key === 'ArrowLeft' ? -5000 : 5000), 0, b.duration || 0));

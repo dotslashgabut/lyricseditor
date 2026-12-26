@@ -112,6 +112,7 @@ allowLineOverlap = !!loadPrefs().allowLineOverlap;
 // Modal helpers
 function closeAllModals() {
   document.querySelectorAll('.modal-overlay').forEach(m => m.style.display = 'none');
+  if (typeof clearFindHighlights === 'function') clearFindHighlights();
 }
 
 function fmt(s) {
@@ -266,12 +267,43 @@ function saveSession() {
     } catch(e) { console.error("Auto-save failed", e); }
 }
 
+function ensureUniqueWordIds(targetLines) {
+  if (!Array.isArray(targetLines) || !targetLines.length) return false;
+  const seen = new Set();
+  const dupes = [];
+  let maxId = 0;
+  for (const l of targetLines) {
+    if (!l || !Array.isArray(l.words)) continue;
+    for (const w of l.words) {
+      if (!w) continue;
+      const numId = Number(w.id);
+      if (Number.isFinite(numId) && numId > maxId) maxId = numId;
+      const key = String(w.id);
+      if (w.id === undefined || w.id === null || w.id === '' || seen.has(key)) {
+        dupes.push(w);
+      } else {
+        seen.add(key);
+      }
+    }
+  }
+  if (!dupes.length) return false;
+  let nextId = Math.floor(maxId) + 1;
+  for (const w of dupes) {
+    while (seen.has(String(nextId))) nextId++;
+    w.id = nextId;
+    seen.add(String(nextId));
+    nextId++;
+  }
+  return true;
+}
+
 function loadSession() {
     const data = localStorage.getItem('lyricseditor_session');
     if (!data) return false;
     try {
         const snap = JSON.parse(data);
         lines = snap.lines || [];
+        ensureUniqueWordIds(lines);
         audioFilename = snap.audioFN || '';
         lyricsFilename = snap.lyricsFN || '';
         audioFullname = snap.audioFull || '';
@@ -652,6 +684,8 @@ function renderTimeline() {
     tc.dataset.lineId = line.id;
 
     const ws = (line.words && line.words.length > 0) ? line.words : [{ id: `pl-${line.id}`, text: (line.text || "").trim() || "[Empty]", startMs: line.startMs, endMs: line.endMs, isPl: true }];
+    const lineWordElMap = new Map();
+    const wordEls = {};
     ws.forEach(w => {
       const el = document.createElement('div');
       const isBgWord = w.isBackground || w.role === 'x-bg';
@@ -674,9 +708,12 @@ function renderTimeline() {
 
       el.innerHTML=`<div class="resize-handle left"></div><div class="word-text">${escapeHtml(w.text || "")}</div>${confBadgeHtml}<div class="word-duration">${((w.endMs-w.startMs)/1000).toFixed(3)}s</div><div class="resize-handle right"></div>`;
       tc.appendChild(el);
+      lineWordElMap.set(w, el);
+      if (!w.isPl) wordEls[w.id] = el;
       posWord(el, w, line);
-      bindDrag(el, w, line, tc, w.isPl);
+      bindDrag(el, w, line, tc, w.isPl, lineWordElMap);
     });
+    tr._wordEls = wordEls;
     
     container.appendChild(tr);
     
@@ -701,12 +738,8 @@ function renderTimeline() {
   lines.forEach(line => {
     const tr = $(`tc-${line.id}`);
     if (!tr) return;
-    const wordEls = {};
-    (line.words || []).forEach(w => {
-      const we = $(`w-${w.id}`);
-      if (we) wordEls[w.id] = we;
-    });
-    trackEls[line.id] = { tr, tc: $(`trk-${line.id}`), pi: $(`pi-${line.id}`), wordEls };
+    trackEls[line.id] = { tr, tc: $(`trk-${line.id}`), pi: $(`pi-${line.id}`), wordEls: tr._wordEls || {} };
+    delete tr._wordEls;
   });
 
   // Lazy load waveforms
@@ -895,6 +928,9 @@ function insertBlankLine(idx) {
     if (lines.length > 0) {
       end = lines[0].startMs;
       start = Math.max(0, end - 2000);
+      if (end <= start) {
+        return showToast("No space before the first line. Use Shift Time or adjust timestamps to create a gap first.", 'warning');
+      }
     }
   } else if (idx >= lines.length) {
     start = lines[lines.length-1].endMs;
@@ -922,6 +958,7 @@ function insertBlankLine(idx) {
 }
 
 function posWord(el, w, line) {
+  if (!el) return;
   const ld = Math.max(1, line.endMs - line.startMs);
   const leftPercent = Math.max(0, (w.startMs - line.startMs) / ld * 100);
   const widthPercent = Math.max(1, Math.min(100 - leftPercent, (w.endMs - w.startMs) / ld * 100));
@@ -934,7 +971,7 @@ function posWord(el, w, line) {
 }
 
 // Drag Logic
-function bindDrag(el, word, line, tc, isPl = false) {
+function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
   const lh=el.querySelector('.resize-handle.left'), rh=el.querySelector('.resize-handle.right');
   let mode=null, sx=0, snap={}, hasDragged=false;
   const MIN=20; // 20ms min
@@ -946,7 +983,10 @@ function bindDrag(el, word, line, tc, isPl = false) {
       .filter(w => !w.isPl && (!!(w.isBackground || w.role === 'x-bg') === isBg))
       .sort((a, b) => a.startMs - b.startMs);
   }
-  function getIdx(siblings){return siblings.findIndex(w=>w.id===word.id);}
+  function getIdx(siblings){
+    const idx = siblings.indexOf(word);
+    return idx !== -1 ? idx : siblings.findIndex(w=>w.id===word.id);
+  }
   function capture(){
     if (isPl) {
       snap = { i: -1, s: line.startMs, e: line.endMs, lineStartMs: line.startMs, lineEndMs: line.endMs };
@@ -1085,7 +1125,7 @@ function bindDrag(el, word, line, tc, isPl = false) {
       const allEnds = line.words.map(w => w.endMs);
       if (allStarts.length > 0) line.startMs = Math.min(...allStarts);
       if (allEnds.length > 0) line.endMs = Math.max(...allEnds);
-      line.words.forEach(w => posWord(document.getElementById(`w-${w.id}`), w, line));
+      line.words.forEach(w => posWord((wordElMap && wordElMap.get(w)) || document.getElementById(`w-${w.id}`), w, line));
     } else {
       line.startMs = word.startMs;
       line.endMs = word.endMs;
@@ -1949,6 +1989,7 @@ $('import-segments-smart').onclick = () => {
 
     lines = primaryCues;
     autoFillWords(lines);
+    ensureUniqueWordIds(lines);
     if (!audio.src) {
         duration = getFallbackDurationFromLines();
     }
@@ -2798,9 +2839,9 @@ $('export-menu').onclick=e=>{
 
 // Tools
 $('tool-shift-time').onclick=()=>{$('tools-menu').classList.remove('open');$('shift-modal').style.display='flex';$('shift-amount').value=0;$('shift-amount').focus();};
-$('tool-find-replace').onclick=()=>{$('tools-menu').classList.remove('open');$('find-replace-modal').style.display='flex';$('find-text').focus();};
+$('tool-find-replace').onclick=()=>{$('tools-menu').classList.remove('open');openFindReplaceModal();};
 $('tool-sort-rows').onclick=()=>{lines.sort((a,b)=>a.startMs-b.startMs);pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
-$('tool-remove-empty-lines').onclick=()=>{lines=lines.filter(l=>(l.words&&l.words.length>0)||l.text.trim());pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
+$('tool-remove-empty-lines').onclick=()=>{lines=lines.filter(l=>{const hasRealWords=l.words&&l.words.some(w=>{const t=(w.text||'').trim();return t!==''&&t!=='\\'&&t!=='[Empty]';});const lt=(l.text||'').trim();return hasRealWords||(lt!==''&&lt!=='[Empty]');});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
 // Gap Filling Logic
 function fillGapToStart() {
   if (lines.length === 0) return false;
@@ -2909,8 +2950,8 @@ function mergeLinesByIds(ids) {
   if (selected.length < 2) return false;
 
   const first = selected[0];
-  first.endMs = Math.max(...selected.map(l => l.endMs));
-  first.text = selected.map(l => (l.text || "").trim()).filter(t => t).join(' ');
+  const mergedEndMs = Math.max(...selected.map(l => l.endMs));
+  const mergedText = selected.map(l => (l.text || "").trim()).filter(t => t && t !== '[Empty]').join(' ');
 
   const allocWordId = wordIdAllocator();
   const allWords = [];
@@ -2947,6 +2988,8 @@ function mergeLinesByIds(ids) {
       });
     }
   });
+  first.endMs = mergedEndMs;
+  first.text = mergedText;
   first.words = allWords;
   const hasMainW = first.words.some(w => !w.isBackground && w.role !== 'x-bg');
   const hasBgW = first.words.some(w => w.isBackground || w.role === 'x-bg');
@@ -2977,39 +3020,40 @@ function mergeSelectedLines() {
   }
 }
 
-function openSmartMergeModal(mode) {
-  smartToolMode = mode;
+function setSmartToolMode(mode) {
+  const validMode = (mode === 'replace' || mode === 'combined') ? mode : 'merge';
+  smartToolMode = validMode;
   const modal = $('smart-merge-modal');
-  const title = modal.querySelector('h3');
-  const desc = modal.querySelector('p');
-  const list = modal.querySelector('ul');
-  
-  if (mode === 'merge') {
-      title.innerHTML = '<i class="fas fa-wand-magic-sparkles"></i> Smart Merge Lines';
-      desc.innerHTML = 'Smart Merge will re-organize your current line breaks to match a <b>reference lyric file</b> (LRC, TXT, etc.).';
-      list.innerHTML = `
-          <li>Keep your current word-level timestamps</li>
-          <li>Automatic text alignment and grouping</li>
-          <li>Ideal for fixing bad line splitting from AI models</li>
-      `;
-  } else if (mode === 'replace') {
-      title.innerHTML = '<i class="fas fa-language"></i> Smart Replace Text';
-      desc.innerHTML = 'Smart Replace Text will refine word text and join word-blocks to match a <b>reference lyric file</b> (LRC, TXT, etc.).';
-      list.innerHTML = `
-          <li>Keep your current line structure (no line splits or merges)</li>
-          <li>Fuzzy word alignment to map text onto existing timestamps</li>
-          <li>Refine typos and join fragmented word-blocks seamlessly</li>
-      `;
-  } else if (mode === 'combined') {
-      title.innerHTML = '<i class="fas fa-wand-magic-sparkles"></i> Smart Merge + Replace Text';
-      desc.innerHTML = 'This combined tool will re-organize line breaks AND refine/join word-blocks using a <b>reference lyric file</b>.';
-      list.innerHTML = `
-          <li>Re-group lines to match reference phrasing</li>
-          <li>Refine all word block text and merge/join word blocks</li>
-          <li>Perfect for fully aligning low-quality timings to high-quality reference lyrics</li>
-      `;
+  if (!modal) return;
+  const title = $('smart-tools-title') || modal.querySelector('h3');
+
+  modal.querySelectorAll('.smart-tool-tab').forEach(tab => {
+    const isActive = tab.dataset.mode === validMode;
+    tab.classList.toggle('active', isActive);
+    tab.setAttribute('aria-selected', String(isActive));
+  });
+
+  modal.querySelectorAll('.smart-tool-panel').forEach(panel => {
+    const isActive = panel.dataset.mode === validMode;
+    panel.classList.toggle('active', isActive);
+    panel.setAttribute('aria-hidden', String(!isActive));
+  });
+
+  if (title) {
+    if (validMode === 'merge') {
+      title.innerHTML = '<i class="fas fa-wand-magic-sparkles" style="color:var(--accent); margin-right:6px;"></i>Smart Merge Lines';
+    } else if (validMode === 'replace') {
+      title.innerHTML = '<i class="fas fa-language" style="color:var(--accent); margin-right:6px;"></i>Smart Replace Text';
+    } else {
+      title.innerHTML = '<i class="fas fa-layer-group" style="color:var(--accent); margin-right:6px;"></i>Smart Merge + Replace Text';
+    }
   }
-  modal.style.display = 'flex';
+}
+
+function openSmartMergeModal(mode) {
+  setSmartToolMode(mode || smartToolMode);
+  const modal = $('smart-merge-modal');
+  if (modal) modal.style.display = 'flex';
 }
 
 function applySmartMerge(refContent, refFormat) {
@@ -3538,11 +3582,11 @@ function applyCombinedSmartMergeFromCues(refCues, refFormat) {
       }
 
       newLines.push({
-        id: idx + 1,
+        id: nextLineId++,
         startMs: start,
         endMs: Math.max(start, end),
         text: lineWords.map(w => w.text).join(' '),
-        words: lineWords.length > 0 ? lineWords.map((w, widx) => ({ ...w, id: (idx + 1) * 1000 + widx + 1 })) : null,
+        words: lineWords.length > 0 ? lineWords.map(w => ({ ...w, id: nextWordId++ })) : null,
         ...(refCue.songPart ? { songPart: refCue.songPart } : {}),
         ...(refCue.isBackground ? { isBackground: true, role: 'x-bg' } : {}),
         ...(refCue.agent ? { agent: refCue.agent } : {})
@@ -3798,11 +3842,11 @@ function applySmartMergeFromCues(refCues, refFormat) {
       }
 
       newLines.push({
-        id: idx + 1,
+        id: nextLineId++,
         startMs: start,
         endMs: Math.max(start, end),
         text: lineWords.map(w => w.text).join(' '),
-        words: lineWords.length > 0 ? lineWords.map((w, widx) => ({ ...w, id: (idx + 1) * 1000 + widx + 1 })) : null,
+        words: lineWords.length > 0 ? lineWords.map(w => ({ ...w, id: nextWordId++ })) : null,
         ...(refCue.songPart ? { songPart: refCue.songPart } : {}),
         ...(refCue.isBackground ? { isBackground: true, role: 'x-bg' } : {}),
         ...(refCue.agent ? { agent: refCue.agent } : {})
@@ -3853,12 +3897,13 @@ $('tool-remove-overlaps').onclick=()=>{
     for (let i = 0; i < lines.length - 1; i++) {
         if (lines[i].endMs > lines[i + 1].startMs) {
             // Fix line overlap
-            lines[i].endMs = lines[i + 1].startMs;
+            lines[i].endMs = Math.max(lines[i].startMs, lines[i + 1].startMs);
             // Fix word overlaps within that line
             if (lines[i].words && lines[i].words.length > 0) {
+                lines[i].words.sort((a, b) => a.startMs - b.startMs);
                 lines[i].words.forEach(w => {
                     if (w.startMs > lines[i].endMs) w.startMs = Math.max(lines[i].startMs, lines[i].endMs - minD);
-                    if (w.endMs > lines[i].endMs) w.endMs = lines[i].endMs;
+                    if (w.endMs > lines[i].endMs) w.endMs = Math.max(w.startMs, lines[i].endMs);
                 });
                 for (let j = 0; j < lines[i].words.length - 1; j++) {
                     if (lines[i].words[j].endMs > lines[i].words[j + 1].startMs) {
@@ -4031,11 +4076,13 @@ $('tool-sequentialize-cascade').onclick = () => {
 $('tool-merge-lines').onclick = () => { mergeSelectedLines(); $('tools-menu').classList.remove('open'); };
 $('btn-merge-header').onclick = mergeSelectedLines;
 
-$('btn-smart-merge-header').onclick = () => openSmartMergeModal('merge');
-$('btn-smart-replace-header').onclick = () => openSmartMergeModal('replace');
+if ($('btn-smart-tools-header')) $('btn-smart-tools-header').onclick = () => openSmartMergeModal(smartToolMode);
 $('tool-smart-merge').onclick = () => { $('tools-menu').classList.remove('open'); openSmartMergeModal('merge'); };
 $('tool-smart-replace').onclick = () => { $('tools-menu').classList.remove('open'); openSmartMergeModal('replace'); };
 $('tool-smart-combined').onclick = () => { $('tools-menu').classList.remove('open'); openSmartMergeModal('combined'); };
+document.querySelectorAll('#smart-merge-modal .smart-tool-tab').forEach(tab => {
+  tab.onclick = () => setSmartToolMode(tab.dataset.mode);
+});
 
 $('smart-merge-cancel').onclick = () => $('smart-merge-modal').style.display = 'none';
 $('smart-merge-close-top').onclick = () => $('smart-merge-modal').style.display = 'none';
@@ -4064,7 +4111,7 @@ function openSplitModal() {
   
   if (linesToSplit.length === 1) {
     const l = linesToSplit[0];
-    const maxW = (l.words && l.words.length > 0) ? l.words.length - 1 : (l.text.trim().split(/\s+/).length - 1);
+    const maxW = (l.words && l.words.length > 0) ? l.words.length - 1 : ((l.text || '').trim().split(/\s+/).filter(Boolean).length - 1);
     if(maxW < 1) return showToast("Line only has 1 word — cannot split.", 'warning');
     $('split-word-container').style.opacity = '1';
     $('split-method-word').disabled = false;
@@ -4092,7 +4139,7 @@ function updateSplitPreview() {
     if (linesToSplit.length !== 1) return;
     const idx = parseInt($('split-word-index').value);
     const l = linesToSplit[0];
-    const ws = (l.words && l.words.length > 0) ? l.words.map(w=>w.text) : l.text.trim().split(/\s+/);
+    const ws = (l.words && l.words.length > 0) ? l.words.map(w=>w.text) : (l.text || '').trim().split(/\s+/).filter(Boolean);
     if(idx > 0 && idx < ws.length) $('split-word-preview').textContent = `... ${ws[idx-1]} | ${ws[idx]} ...`;
     else $('split-word-preview').textContent = "";
 }
@@ -4121,21 +4168,25 @@ $('split-apply').onclick=()=>{
       if (method === 'word' && linesToSplit.length === 1) splitIdx = splitWordIdx;
       else {
           if(l.words&&l.words.length>1){
-              let maxGap=-1;for(let i=0;i<l.words.length-1;i++){let gap=l.words[i+1].startMs-l.words[i].endMs;if(gap>maxGap){maxGap=gap;splitIdx=i+1;}}
+              let maxGap=-Infinity;for(let i=0;i<l.words.length-1;i++){let gap=l.words[i+1].startMs-l.words[i].endMs;if(gap>maxGap){maxGap=gap;splitIdx=i+1;}}
           }else{
-              const ws=l.text.trim().split(/\s+/);if(ws.length>1)splitIdx=Math.floor(ws.length/2);
+              const ws=(l.text||'').trim().split(/\s+/).filter(Boolean);if(ws.length>1)splitIdx=Math.floor(ws.length/2);
           }
       }
-      if(splitIdx>0 && splitIdx < ((l.words && l.words.length > 0) ? l.words.length : l.text.trim().split(/\s+/).length)){
+      const totalTokens = (l.words && l.words.length > 0) ? l.words.length : (l.text || '').trim().split(/\s+/).filter(Boolean).length;
+      if(splitIdx>0 && splitIdx < totalTokens){
           let words1=(l.words && l.words.length > 0)?l.words.slice(0,splitIdx):[];
           let words2=(l.words && l.words.length > 0)?l.words.slice(splitIdx):[];
-          let text1=(l.words && l.words.length > 0)?words1.map(w=>w.text).join(' '):l.text.trim().split(/\s+/).slice(0,splitIdx).join(' ');
-          let text2=(l.words && l.words.length > 0)?words2.map(w=>w.text).join(' '):l.text.trim().split(/\s+/).slice(splitIdx).join(' ');
-          let end1=words1.length?words1[words1.length-1].endMs:l.startMs+(l.endMs-l.startMs)/2;
-          let start2=words2.length?words2[0].startMs:end1;
-          newLines.push({id:l.id,startMs:l.startMs,endMs:end1,text:text1,words:words1});
+          const plainParts = (l.text||'').trim().split(/\s+/).filter(Boolean);
+          const isBg1 = words1.length ? isLinePureBackground({ isBackground: l.isBackground, role: l.role, words: words1 }) : !!(l.isBackground || l.role === 'x-bg');
+          const isBg2 = words2.length ? isLinePureBackground({ isBackground: l.isBackground, role: l.role, words: words2 }) : !!(l.isBackground || l.role === 'x-bg');
+          let text1=words1.length?formatLineDisplayText(words1,isBg1):plainParts.slice(0,splitIdx).join(' ');
+          let text2=words2.length?formatLineDisplayText(words2,isBg2):plainParts.slice(splitIdx).join(' ');
+          let end1=words1.length?Math.max(...words1.map(w=>w.endMs)):l.startMs+(l.endMs-l.startMs)/2;
+          let start2=words2.length?Math.min(...words2.map(w=>w.startMs)):end1;
+          newLines.push({...l,id:l.id,startMs:l.startMs,endMs:Math.max(l.startMs,end1),text:text1,words:words1,isBackground:isBg1,role:isBg1?'x-bg':null});
           maxId++;
-          newLines.push({id:maxId,startMs:start2,endMs:l.endMs,text:text2,words:words2});
+          newLines.push({...l,id:maxId,startMs:start2,endMs:Math.max(start2,l.endMs),text:text2,words:words2,isBackground:isBg2,role:isBg2?'x-bg':null});
       }else newLines.push(l);
     }else newLines.push(l);
   });
@@ -4144,7 +4195,7 @@ $('split-apply').onclick=()=>{
   $('split-line-modal').style.display='none';
 };
 
-$('tool-sync-line-words').onclick=()=>{lines.forEach(l=>{if(l.words&&l.words.length){l.startMs=l.words[0].startMs;l.endMs=l.words[l.words.length-1].endMs;}});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
+$('tool-sync-line-words').onclick=()=>{lines.forEach(l=>{if(l.words&&l.words.length){l.startMs=Math.min(...l.words.map(w=>w.startMs));l.endMs=Math.max(l.startMs,...l.words.map(w=>w.endMs));}});pushHistory();renderTimeline();$('tools-menu').classList.remove('open');};
 
 $('tool-format-text').onclick=()=>{$('tools-menu').classList.remove('open');$('format-text-modal').style.display='flex';};
 $('format-cancel').onclick=()=>$('format-text-modal').style.display='none';
@@ -4330,10 +4381,13 @@ function distributeLineByLetters(line) {
 // Returns how many word blocks were added.
 function splitWordsInLine(line, newId) {
   if (!line.words || !line.words.length) {
-    const toks = (line.text || '').trim().split(/\s+/).filter(Boolean);
-    if (!toks.length || !(line.endMs > line.startMs)) return 0;
+    const rawText = (line.text || '').trim();
+    if (!rawText || rawText === '[Empty]' || !(line.endMs > line.startMs)) return 0;
     const isBg = !!(line.isBackground || line.role === 'x-bg');
-    line.words = toks.map(t => ({ id: newId(), text: t, startMs: 0, endMs: 0, ...(isBg ? { isBackground: true, role: 'x-bg' } : {}) }));
+    const srcText = isBg ? stripOuterParentheses(rawText) : rawText;
+    const toks = srcText.split(/\s+/).filter(Boolean);
+    if (!toks.length) return 0;
+    line.words = toks.map(t => ({ id: newId(), text: t, startMs: 0, endMs: 0, ...(isBg ? { isBackground: true, role: 'x-bg' } : {}), ...(line.agent ? { agent: line.agent } : {}) }));
     timeWordsByLetters(line.words, line.startMs, line.endMs);
     return toks.length;
   }
@@ -4341,7 +4395,7 @@ function splitWordsInLine(line, newId) {
   let added = 0;
   line.words.forEach(w => {
     const text = (w.text || '').trim();
-    const toks = text === '\\' ? [] : text.split(/\s+/).filter(Boolean);
+    const toks = (!text || text === '\\' || text === '[Empty]') ? [] : text.split(/\s+/).filter(Boolean);
     if (toks.length < 2) { out.push(w); return; }
     const parts = toks.map((t, i) => ({ ...w, id: i === 0 ? w.id : newId(), text: t })); // keeps agent / x-bg flags
     timeWordsByLetters(parts, w.startMs, w.endMs);
@@ -4399,7 +4453,26 @@ $('tool-distribute-words-letters').onclick = () => {
 // END word blocks by letter count
 
 $('tool-fill-gaps').onclick=()=>{
-  lines.forEach(c=>{if(c.words&&c.words.length){c.words[0].startMs=c.startMs;for(let i=0;i<c.words.length-1;i++)c.words[i].endMs=c.words[i+1].startMs;c.words[c.words.length-1].endMs=c.endMs;}});
+  lines.forEach(c=>{
+    if(!c.words||!c.words.length)return;
+    const mainWs=c.words.filter(w=>!isBgWordObj(w)).sort((a,b)=>a.startMs-b.startMs);
+    const bgWs=c.words.filter(isBgWordObj).sort((a,b)=>a.startMs-b.startMs);
+    const fillChan=(ch,startBound,endBound)=>{
+      if(!ch.length)return;
+      if(startBound!==null)ch[0].startMs=startBound;
+      for(let i=0;i<ch.length-1;i++)ch[i].endMs=ch[i+1].startMs;
+      if(endBound!==null)ch[ch.length-1].endMs=endBound;
+    };
+    if(mainWs.length&&bgWs.length){
+      fillChan(mainWs,c.startMs,c.endMs);
+      const {startBg,endBg}=partitionBgWords(bgWs,mainWs);
+      const bgGroups=(startBg.length&&endBg.length)?[startBg,endBg]:[bgWs];
+      bgGroups.forEach(g=>fillChan(g,null,null));
+    }else{
+      c.words.sort((a,b)=>a.startMs-b.startMs);
+      fillChan(c.words,c.startMs,c.endMs);
+    }
+  });
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
 };
 
@@ -4424,7 +4497,7 @@ function convertEmptyLinesToGhostWords() {
   let convertedCount = 0;
   const newLines = [];
   let prevLyricLine = null;
-  let maxId = lines.reduce((m, l) => Math.max(m, Number(l.id) || 0), 0);
+  const allocWordId = wordIdAllocator();
 
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
@@ -4439,23 +4512,25 @@ function convertEmptyLinesToGhostWords() {
         const ghostEnd = Math.max(l.endMs, ghostStart + 100);
 
         if (!prevLyricLine.words || prevLyricLine.words.length === 0) {
+          const prevIsBg = !!(prevLyricLine.isBackground || prevLyricLine.role === 'x-bg');
+          const prevRaw = (prevLyricLine.text || "").trim();
           prevLyricLine.words = [{
-            id: ++maxId,
-            text: prevLyricLine.text || "",
+            id: allocWordId(),
+            text: prevIsBg ? stripOuterParentheses(prevRaw) : prevRaw,
             startMs: prevLyricLine.startMs,
             endMs: prevLyricLine.endMs,
-            isBackground: !!(prevLyricLine.isBackground || prevLyricLine.role === 'x-bg'),
+            isBackground: prevIsBg,
             role: prevLyricLine.role || null,
             agent: prevLyricLine.agent || null
           }];
         }
 
-        const lastWord = prevLyricLine.words[prevLyricLine.words.length - 1];
-        if (ghostStart > lastWord.endMs + 10) {
+        const lastWordEnd = prevLyricLine.words.reduce((m, w) => Math.max(m, w.endMs), prevLyricLine.startMs);
+        if (ghostStart > lastWordEnd + 10) {
           prevLyricLine.words.push({
-            id: ++maxId,
+            id: allocWordId(),
             text: "",
-            startMs: lastWord.endMs,
+            startMs: lastWordEnd,
             endMs: ghostStart,
             isBackground: !!(prevLyricLine.isBackground || prevLyricLine.role === 'x-bg'),
             role: prevLyricLine.role || null,
@@ -4464,7 +4539,7 @@ function convertEmptyLinesToGhostWords() {
         }
 
         prevLyricLine.words.push({
-          id: ++maxId,
+          id: allocWordId(),
           text: "",
           startMs: ghostStart,
           endMs: ghostEnd,
@@ -4505,10 +4580,11 @@ function partitionGhostLineSegments(l, minDurationMs = 0) {
   if (!l.words.some(isWordBlankGhost)) return null;
 
   // Partition words into consecutive segments of 'real' and 'ghost' words
+  const orderedWords = l.words.slice().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
   const rawSegments = [];
   let curSegment = null;
 
-  l.words.forEach(w => {
+  orderedWords.forEach(w => {
     const segType = isWordBlankGhost(w) ? 'ghost' : 'real';
     if (!curSegment || curSegment.type !== segType) {
       curSegment = { type: segType, words: [w] };
@@ -4525,7 +4601,9 @@ function partitionGhostLineSegments(l, minDurationMs = 0) {
   let emptyLineCount = 0;
 
   rawSegments.forEach(seg => {
-    const segDur = seg.words[seg.words.length - 1].endMs - seg.words[0].startMs;
+    const segStart = Math.min(...seg.words.map(w => w.startMs));
+    const segEnd = Math.max(...seg.words.map(w => w.endMs));
+    const segDur = segEnd - segStart;
     const shouldExtract = seg.type === 'ghost' && (minDurationMs <= 0 || segDur >= minDurationMs);
     const outType = shouldExtract ? 'extract' : 'keep';
     if (shouldExtract) {
@@ -4582,9 +4660,9 @@ function convertGhostWordsToEmptyLines(minDurationMs = 0) {
 
     const { segments, isWordBlankGhost } = parsed;
     segments.forEach(seg => {
+      const segStart = Math.min(...seg.words.map(w => w.startMs));
+      const segEnd = Math.max(...seg.words.map(w => w.endMs));
       if (seg.type === 'extract') {
-        const segStart = seg.words[0].startMs;
-        const segEnd = seg.words[seg.words.length - 1].endMs;
         newLines.push({
           id: ++maxId,
           startMs: segStart,
@@ -4594,23 +4672,16 @@ function convertGhostWordsToEmptyLines(minDurationMs = 0) {
         });
         convertedCount += seg.words.length;
       } else {
-        const segStart = seg.words[0].startMs;
-        const segEnd = seg.words[seg.words.length - 1].endMs;
-        const segText = seg.words
-          .filter(w => !isWordBlankGhost(w))
-          .map(w => w.text)
-          .filter(Boolean)
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
+        const segIsBg = isLinePureBackground({ isBackground: l.isBackground, role: l.role, words: seg.words });
+        const segText = formatLineDisplayText(seg.words, segIsBg);
         newLines.push({
           id: ++maxId,
           startMs: segStart,
           endMs: segEnd,
           text: segText,
           words: seg.words,
-          isBackground: l.isBackground,
-          role: l.role || null,
+          isBackground: segIsBg,
+          role: segIsBg ? 'x-bg' : null,
           agent: l.agent || null,
           songPart: l.songPart || null
         });
@@ -5073,27 +5144,35 @@ $('tool-remove-word-overlaps').onclick=()=>{
   lines.forEach(l=>{
     if(l.words && l.words.length > 0){
       const minD = 20;
-      // First pass: ensure all words have min duration
-      l.words.forEach(w => {
-        if(w.endMs < w.startMs + minD) w.endMs = w.startMs + minD;
-      });
-      // Second pass: resolve overlaps sequentially
-      for(let i=0; i<l.words.length-1; i++){
-        if(l.words[i].endMs > l.words[i+1].startMs){
-          l.words[i+1].startMs = l.words[i].endMs;
-          if(l.words[i+1].endMs < l.words[i+1].startMs + minD){
-            l.words[i+1].endMs = l.words[i+1].startMs + minD;
+      const fixChan = (ws) => {
+        if (!ws.length) return;
+        ws.sort((a, b) => a.startMs - b.startMs);
+        // First pass: ensure all words have min duration
+        ws.forEach(w => {
+          if(w.endMs < w.startMs + minD) w.endMs = w.startMs + minD;
+        });
+        // Second pass: resolve overlaps sequentially
+        for(let i=0; i<ws.length-1; i++){
+          if(ws[i].endMs > ws[i+1].startMs){
+            ws[i+1].startMs = ws[i].endMs;
+            if(ws[i+1].endMs < ws[i+1].startMs + minD){
+              ws[i+1].endMs = ws[i+1].startMs + minD;
+            }
           }
         }
-      }
-      // Final check: clamp to line end if possible, but respect min duration
-      if(l.words[l.words.length-1].endMs > l.endMs) {
-          // Try to fit the words back into the line if they were pushed out
-          if (l.words[0].startMs >= l.startMs) {
-              // Only pull back if it doesn't break min duration
-              // But for simplicity, we just let it exceed if it must, or clamp if it can.
-              l.words[l.words.length-1].endMs = Math.max(l.words[l.words.length-1].startMs + minD, l.endMs);
-          }
+        // Final check: clamp to line end if possible, but respect min duration
+        if(ws[ws.length-1].endMs > l.endMs && ws[0].startMs >= l.startMs) {
+          ws[ws.length-1].endMs = Math.max(ws[ws.length-1].startMs + minD, l.endMs);
+        }
+      };
+      const mainWs = l.words.filter(w => !isBgWordObj(w));
+      const bgWs = l.words.filter(isBgWordObj);
+      if (mainWs.length && bgWs.length) {
+        fixChan(mainWs);
+        fixChan(bgWs);
+      } else {
+        l.words.sort((a, b) => a.startMs - b.startMs);
+        fixChan(l.words);
       }
     }
   });
@@ -5164,7 +5243,7 @@ $('tool-remove-empty').onclick=()=>{
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
 };
 $('tool-compact-ws').onclick=()=>{
-  lines.forEach(l=>{l.text=l.text.replace(/\s+/g,' ').trim();if(l.words)l.words.forEach(w=>w.text=w.text.trim());});
+  lines.forEach(l=>{l.text=(l.text||'').replace(/\s+/g,' ').trim();if(l.words)l.words.forEach(w=>w.text=(w.text||'').trim());});
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
 };
 
@@ -5192,12 +5271,15 @@ function performHotFix() {
   const minD = 20;
   for (let i = 0; i < lines.length - 1; i++) {
     if (lines[i].endMs > lines[i + 1].startMs) {
-      lines[i].endMs = lines[i + 1].startMs;
+      lines[i].endMs = Math.max(lines[i].startMs, lines[i + 1].startMs);
       // Sync words to line boundary
       if (lines[i].words && lines[i].words.length > 0) {
+        if (!hasLineBg(lines[i])) {
+          lines[i].words.sort((a, b) => a.startMs - b.startMs);
+        }
         lines[i].words.forEach(w => {
           if (w.startMs > lines[i].endMs) w.startMs = Math.max(lines[i].startMs, lines[i].endMs - minD);
-          if (w.endMs > lines[i].endMs) w.endMs = lines[i].endMs;
+          if (w.endMs > lines[i].endMs) w.endMs = Math.max(w.startMs, lines[i].endMs);
         });
         // Intra-line overlap fixing: ONLY for lines WITHOUT background vocals
         if (!hasLineBg(lines[i])) {
@@ -5217,6 +5299,7 @@ function performHotFix() {
   // 4. Final Gap Fill (Ensure full word coverage within lines - ONLY for lines without background vocals)
   lines.forEach(l => {
     if (!hasLineBg(l) && l.words && l.words.length > 0) {
+      l.words.sort((a, b) => a.startMs - b.startMs);
       l.words[0].startMs = l.startMs;
       for (let i = 0; i < l.words.length - 1; i++) {
         l.words[i].endMs = l.words[i + 1].startMs;
@@ -5313,22 +5396,475 @@ function toggleCheckActiveLine() {
 }
 
 // Find & Replace Modal
-$('fr-cancel').onclick=()=>$('find-replace-modal').style.display='none';
-$('fr-apply').onclick=()=>{
-  const f=$('find-text').value, r=$('replace-text').value;
-  if(!f)return;
+let frMatches = [];
+let frCurrentIdx = -1;
+
+function frEscapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function getFrTargetLines() {
   const checks = document.querySelectorAll('.line-checkbox:checked');
   const selectedIds = Array.from(checks).map(c => Number(c.dataset.id));
-  const targetLines = selectedIds.length ? lines.filter(l => selectedIds.includes(l.id)) : lines;
-  targetLines.forEach(l=>{
-    if(l.words && l.words.length > 0){
-      l.words.forEach(w=>{w.text=(w.text||'').split(f).join(r);});
-      l.text=formatLineDisplayText(l.words,isLinePureBackground(l));
-    }else{
-      l.text=(l.text||'').split(f).join(r);
+  return {
+    targetLines: selectedIds.length ? lines.filter(l => selectedIds.includes(l.id)) : lines,
+    hasSelection: selectedIds.length > 0
+  };
+}
+
+function clearFindHighlights() {
+  document.querySelectorAll('.word-block.fr-match, .word-block.fr-current').forEach(el => {
+    el.classList.remove('fr-match', 'fr-current');
+  });
+  document.querySelectorAll('.timeline-track.fr-line-match, .timeline-track.fr-line-current').forEach(el => {
+    el.classList.remove('fr-line-match', 'fr-line-current');
+  });
+}
+
+function collectFindMatches(query, caseSensitive, targetLines) {
+  const found = [];
+  if (!query) return found;
+  const flags = caseSensitive ? 'g' : 'gi';
+  const re = new RegExp(frEscapeRegExp(query), flags);
+
+  for (const l of targetLines) {
+    let lineMatchedInWords = false;
+    if (l.words && l.words.length > 0) {
+      for (const w of l.words) {
+        const text = w.text || '';
+        if (!text) continue;
+        re.lastIndex = 0;
+        let m;
+        while ((m = re.exec(text)) !== null) {
+          found.push({ lineId: l.id, wordId: w.id, startIdx: m.index, endIdx: m.index + m[0].length, isWord: true });
+          lineMatchedInWords = true;
+          if (m[0].length === 0) break;
+        }
+      }
+    }
+    if (!lineMatchedInWords) {
+      const text = l.text || '';
+      if (!text) continue;
+      re.lastIndex = 0;
+      let m;
+      while ((m = re.exec(text)) !== null) {
+        found.push({ lineId: l.id, wordId: null, startIdx: m.index, endIdx: m.index + m[0].length, isWord: false });
+        if (m[0].length === 0) break;
+      }
+    }
+  }
+  return found;
+}
+
+function updateFindHighlights(shouldScroll = false) {
+  clearFindHighlights();
+  const query = $('find-text') ? $('find-text').value : '';
+  const statusEl = $('fr-status');
+  const prevBtn = $('fr-prev');
+  const nextBtn = $('fr-next');
+  const repOneBtn = $('fr-replace-one');
+  const { hasSelection } = getFrTargetLines();
+
+  if (!query) {
+    if (statusEl) {
+      statusEl.textContent = hasSelection ? 'Type to find (selected lines)' : 'Type to find';
+      statusEl.classList.remove('fr-status-empty');
+    }
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    if (repOneBtn) repOneBtn.disabled = true;
+    return;
+  }
+
+  const scopeSuffix = hasSelection ? ' (selected)' : '';
+  if (frMatches.length === 0) {
+    if (statusEl) {
+      statusEl.textContent = `No matches${scopeSuffix}`;
+      statusEl.classList.add('fr-status-empty');
+    }
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
+    if (repOneBtn) repOneBtn.disabled = true;
+    return;
+  }
+
+  if (statusEl) {
+    statusEl.textContent = `${frCurrentIdx + 1} of ${frMatches.length}${scopeSuffix}`;
+    statusEl.classList.remove('fr-status-empty');
+  }
+  if (prevBtn) prevBtn.disabled = false;
+  if (nextBtn) nextBtn.disabled = false;
+  if (repOneBtn) repOneBtn.disabled = false;
+
+  frMatches.forEach((m, idx) => {
+    const refs = trackEls[m.lineId];
+    const tr = (refs && refs.tr) || $(`tc-${m.lineId}`);
+    const we = m.isWord ? ((refs && refs.wordEls && refs.wordEls[m.wordId]) || $(`w-${m.wordId}`)) : null;
+    if (we) {
+      we.classList.add('fr-match');
+      if (idx === frCurrentIdx) we.classList.add('fr-current');
+    } else if (tr) {
+      tr.classList.add('fr-line-match');
+      if (idx === frCurrentIdx) tr.classList.add('fr-line-current');
     }
   });
-  pushHistory();renderTimeline();$('find-replace-modal').style.display='none';
+
+  if (shouldScroll && frCurrentIdx >= 0 && frCurrentIdx < frMatches.length) {
+    const cur = frMatches[frCurrentIdx];
+    const line = lines.find(l => l.id === cur.lineId);
+    const refs = trackEls[cur.lineId];
+    const tr = (refs && refs.tr) || $(`tc-${cur.lineId}`);
+    const we = cur.isWord ? ((refs && refs.wordEls && refs.wordEls[cur.wordId]) || $(`w-${cur.wordId}`)) : null;
+    if (tr) {
+      scrollTimelineTo({
+        top: getVerticalScrollTarget(tr, 'center'),
+        left: (we && line) ? getHorizontalScrollTarget(we, refs || null, line) : null,
+        behavior: 'smooth'
+      });
+    }
+    if (we) {
+      we.classList.add('pulse-focus');
+      setTimeout(() => we.classList.remove('pulse-focus'), 900);
+    }
+  }
+}
+
+function refreshFindMatches(resetIdx = true, shouldScroll = false) {
+  const query = $('find-text') ? $('find-text').value : '';
+  const caseSensitive = !!($('fr-case-sensitive') && $('fr-case-sensitive').checked);
+  const { targetLines } = getFrTargetLines();
+  frMatches = collectFindMatches(query, caseSensitive, targetLines);
+  if (frMatches.length === 0) {
+    frCurrentIdx = -1;
+  } else if (resetIdx || frCurrentIdx < 0 || frCurrentIdx >= frMatches.length) {
+    frCurrentIdx = 0;
+  }
+  updateFindHighlights(shouldScroll);
+}
+
+function stepFindMatch(dir) {
+  const query = $('find-text') ? $('find-text').value : '';
+  if (!query) {
+    if ($('find-text')) $('find-text').focus();
+    return;
+  }
+  if (frMatches.length === 0) {
+    refreshFindMatches(true, true);
+    return;
+  }
+  frCurrentIdx = (frCurrentIdx + dir + frMatches.length) % frMatches.length;
+  updateFindHighlights(true);
+}
+
+function openFindReplaceModal() {
+  const modal = $('find-replace-modal');
+  if (!modal) return;
+  modal.style.display = 'flex';
+  refreshFindMatches(true, false);
+  const input = $('find-text');
+  if (input) {
+    input.focus();
+    input.select();
+  }
+}
+
+function closeFindReplaceModal() {
+  const modal = $('find-replace-modal');
+  if (modal) modal.style.display = 'none';
+  clearFindHighlights();
+}
+
+function replaceTextSpanInWordBlocks(line, startIdx, endIdx, replacement, allocWordId) {
+  if (!line || !Array.isArray(line.words) || line.words.length === 0) return false;
+  const isPureBg = isLinePureBackground(line);
+  // Build character offsets matching the non-blank words in timeline order
+  const indexed = line.words
+    .map((w, arrIdx) => ({ w, arrIdx, text: (w.text || '').trim() }))
+    .filter(item => item.text && item.text !== '\\' && item.text !== '[Empty]');
+  if (!indexed.length) return false;
+
+  const segs = [];
+  let cursor = 0;
+  for (let i = 0; i < indexed.length; i++) {
+    if (i > 0) cursor += 1; // single space separator
+    const t = isPureBg ? indexed[i].text.replace(/^\(+/, '').replace(/\)+$/, '') : indexed[i].text;
+    segs.push({ ...indexed[i], cleanText: t, start: cursor, end: cursor + t.length });
+    cursor += t.length;
+  }
+  const joined = segs.map(s => s.cleanText).join(' ');
+  const lineText = line.text || '';
+
+  // Map match range from line.text into joined (accounting for outer parens on pure BG lines)
+  let adjStart = startIdx;
+  let adjEnd = endIdx;
+  if (joined !== lineText) {
+    const matchedSub = lineText.slice(startIdx, endIdx);
+    const strippedSub = isPureBg ? stripOuterParentheses(matchedSub) : matchedSub;
+    const caseSensitive = !!($('fr-case-sensitive') && $('fr-case-sensitive').checked);
+    const haystack = caseSensitive ? joined : joined.toLowerCase();
+    const needle = caseSensitive ? strippedSub : strippedSub.toLowerCase();
+    const foundAt = needle ? haystack.indexOf(needle) : -1;
+    if (foundAt === -1) return false;
+    adjStart = foundAt;
+    adjEnd = foundAt + strippedSub.length;
+  }
+
+  const touched = segs.filter(s => s.end > adjStart && s.start < adjEnd);
+  if (!touched.length) return false;
+
+  const firstSeg = touched[0];
+  const lastSeg = touched[touched.length - 1];
+  const chanKey = w => (w.isBackground || w.role === 'x-bg') ? `bg:${w.bgPos || ''}` : 'main';
+  const baseChan = chanKey(firstSeg.w);
+  if (!touched.every(s => chanKey(s.w) === baseChan)) return false;
+
+  const minArrIdx = Math.min(...touched.map(s => s.arrIdx));
+  const maxArrIdx = Math.max(...touched.map(s => s.arrIdx));
+  const spanSlice = line.words.slice(minArrIdx, maxArrIdx + 1);
+  // Don't merge across unrelated channels sitting between minArrIdx and maxArrIdx
+  if (!spanSlice.every(w => isBlankWordObj(w) || chanKey(w) === baseChan)) return false;
+
+  const prefix = firstSeg.cleanText.slice(0, Math.max(0, adjStart - firstSeg.start));
+  const suffix = lastSeg.cleanText.slice(Math.max(0, adjEnd - lastSeg.start));
+  const cleanRepl = isPureBg ? stripOuterParentheses(replacement) : replacement;
+  const combined = prefix + cleanRepl + suffix;
+  const newToks = combined.trim().split(/\s+/).filter(Boolean);
+
+  const template = firstSeg.w;
+  const isBg = !!(template.isBackground || template.role === 'x-bg');
+  const spanStart = Math.min(...spanSlice.map(w => w.startMs));
+  const spanEnd = Math.max(spanStart, ...spanSlice.map(w => w.endMs));
+
+  let replacementWords;
+  if (newToks.length === 0) {
+    replacementWords = [{
+      ...template,
+      id: template.id,
+      text: '',
+      startMs: spanStart,
+      endMs: spanEnd,
+      isBackground: isBg,
+      role: isBg ? 'x-bg' : null
+    }];
+  } else if (newToks.length === touched.length) {
+    replacementWords = touched.map((seg, i) => ({
+      ...seg.w,
+      text: newToks[i],
+      isBackground: isBg,
+      role: isBg ? 'x-bg' : null
+    }));
+  } else {
+    replacementWords = newToks.map((tok, i) => {
+      const reused = i < touched.length ? touched[i].w : null;
+      const wObj = {
+        ...(reused || template),
+        id: reused ? reused.id : allocWordId(),
+        text: tok,
+        startMs: spanStart,
+        endMs: spanEnd,
+        isBackground: isBg,
+        role: isBg ? 'x-bg' : null,
+        agent: reused ? reused.agent : (template.agent || line.agent || null)
+      };
+      if (!reused) delete wObj.confidence;
+      if (!reused) delete wObj.score;
+      return wObj;
+    });
+    if (spanEnd > spanStart) {
+      timeWordsByLetters(replacementWords, spanStart, spanEnd);
+    }
+  }
+
+  line.words.splice(minArrIdx, maxArrIdx - minArrIdx + 1, ...replacementWords);
+  line.text = formatLineDisplayText(line.words, isLinePureBackground(line));
+  return true;
+}
+
+function buildReplacedWordBlocks(word, nextText, lineAgent, allocWordId) {
+  const isBg = !!(word.isBackground || word.role === 'x-bg');
+  const raw = isBg ? stripOuterParentheses(nextText) : nextText;
+  const toks = raw.trim().split(/\s+/).filter(Boolean)
+    .map(t => isBg ? (t.replace(/^\(+/, '').replace(/\)+$/, '') || t) : t);
+  if (toks.length === 0) {
+    return [{ ...word, text: '' }];
+  }
+  if (toks.length === 1) {
+    return [{ ...word, text: toks[0] }];
+  }
+  const s = word.startMs;
+  const e = Math.max(s, word.endMs);
+  const parts = toks.map((tok, i) => {
+    const obj = {
+      ...word,
+      id: i === 0 ? word.id : allocWordId(),
+      text: tok,
+      startMs: s,
+      endMs: e,
+      isBackground: isBg,
+      role: isBg ? 'x-bg' : null,
+      agent: word.agent || lineAgent || null
+    };
+    if (i > 0) {
+      delete obj.confidence;
+      delete obj.score;
+    }
+    return obj;
+  });
+  if (e > s) timeWordsByLetters(parts, s, e);
+  return parts;
+}
+
+function replaceCurrentMatch() {
+  const query = $('find-text') ? $('find-text').value : '';
+  const r = $('replace-text') ? $('replace-text').value : '';
+  if (!query) return;
+  if (frMatches.length === 0 || frCurrentIdx < 0) {
+    refreshFindMatches(true, true);
+    return;
+  }
+
+  const prevLen = frMatches.length;
+  const prevIdx = frCurrentIdx;
+  const match = frMatches[prevIdx];
+  const line = lines.find(l => l.id === match.lineId);
+  if (!line) {
+    refreshFindMatches(false, true);
+    return;
+  }
+
+  if (match.isWord) {
+    const wIdx = (line.words || []).findIndex(item => item.id === match.wordId);
+    if (wIdx === -1) {
+      refreshFindMatches(false, true);
+      return;
+    }
+    const w = line.words[wIdx];
+    const text = w.text || '';
+    const nextText = text.slice(0, match.startIdx) + r + text.slice(match.endIdx);
+    const replacementBlocks = buildReplacedWordBlocks(w, nextText, line.agent, wordIdAllocator());
+    line.words.splice(wIdx, 1, ...replacementBlocks);
+    line.text = formatLineDisplayText(line.words, isLinePureBackground(line));
+  } else if (!line.words || line.words.length === 0) {
+    const text = line.text || '';
+    line.text = text.slice(0, match.startIdx) + r + text.slice(match.endIdx);
+  } else if (!replaceTextSpanInWordBlocks(line, match.startIdx, match.endIdx, r, wordIdAllocator())) {
+    showToast('Match crosses main/background vocal blocks — edit this line directly to replace it.', 'info', 3000);
+    stepFindMatch(1);
+    return;
+  }
+
+  pushHistory();
+  renderTimeline();
+
+  const caseSensitive = !!($('fr-case-sensitive') && $('fr-case-sensitive').checked);
+  const { targetLines } = getFrTargetLines();
+  frMatches = collectFindMatches(query, caseSensitive, targetLines);
+  if (frMatches.length === 0) {
+    frCurrentIdx = -1;
+  } else {
+    frCurrentIdx = frMatches.length >= prevLen
+      ? (prevIdx + 1) % frMatches.length
+      : prevIdx % frMatches.length;
+  }
+  updateFindHighlights(true);
+}
+
+$('fr-cancel').onclick = closeFindReplaceModal;
+if ($('fr-close-top')) $('fr-close-top').onclick = closeFindReplaceModal;
+if ($('fr-prev')) $('fr-prev').onclick = () => stepFindMatch(-1);
+if ($('fr-next')) $('fr-next').onclick = () => stepFindMatch(1);
+if ($('fr-replace-one')) $('fr-replace-one').onclick = replaceCurrentMatch;
+if ($('find-text')) {
+  $('find-text').addEventListener('input', () => refreshFindMatches(true, true));
+  $('find-text').addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      stepFindMatch(e.shiftKey ? -1 : 1);
+    }
+  });
+}
+if ($('replace-text')) {
+  $('replace-text').addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      replaceCurrentMatch();
+    }
+  });
+}
+if ($('fr-case-sensitive')) {
+  $('fr-case-sensitive').addEventListener('change', () => refreshFindMatches(true, true));
+}
+$('fr-apply').onclick = () => {
+  const f = $('find-text').value;
+  const r = $('replace-text').value;
+  if (!f) return;
+  const caseSensitive = !!($('fr-case-sensitive') && $('fr-case-sensitive').checked);
+  const re = new RegExp(frEscapeRegExp(f), caseSensitive ? 'g' : 'gi');
+  const { targetLines } = getFrTargetLines();
+  const allocWordId = wordIdAllocator();
+  let replacedCount = 0;
+  let skippedMultiWord = 0;
+
+  targetLines.forEach(l => {
+    if (l.words && l.words.length > 0) {
+      let lineReplaced = 0;
+      const nextWords = [];
+      l.words.forEach(w => {
+        const text = w.text || '';
+        let wReplaced = 0;
+        const nextText = text.replace(re, () => { wReplaced++; return r; });
+        if (wReplaced > 0) {
+          lineReplaced += wReplaced;
+          nextWords.push(...buildReplacedWordBlocks(w, nextText, l.agent, allocWordId));
+        } else {
+          nextWords.push(w);
+        }
+      });
+      if (lineReplaced > 0) {
+        l.words = nextWords;
+        replacedCount += lineReplaced;
+        l.text = formatLineDisplayText(l.words, isLinePureBackground(l));
+      } else {
+        re.lastIndex = 0;
+        let safety = 0;
+        let m;
+        let matchedAny = false;
+        while (safety++ < 200) {
+          re.lastIndex = 0;
+          m = re.exec(l.text || '');
+          if (!m) break;
+          matchedAny = true;
+          if (!replaceTextSpanInWordBlocks(l, m.index, m.index + m[0].length, r, allocWordId)) {
+            skippedMultiWord++;
+            break;
+          }
+          replacedCount++;
+          // Prevent infinite loop when replacement still contains the search text
+          if (caseSensitive ? r.includes(f) : r.toLowerCase().includes(f.toLowerCase())) break;
+        }
+        if (!matchedAny) re.lastIndex = 0;
+      }
+      re.lastIndex = 0;
+    } else {
+      const text = l.text || '';
+      l.text = text.replace(re, () => { replacedCount++; return r; });
+    }
+  });
+
+  if (replacedCount > 0) {
+    pushHistory();
+    renderTimeline();
+    const skipHint = skippedMultiWord > 0 ? ` (${skippedMultiWord} multi-word line${skippedMultiWord > 1 ? 's' : ''} skipped)` : '';
+    showToast(`Replaced ${replacedCount} match${replacedCount > 1 ? 'es' : ''}${skipHint}.`, 'success');
+    if (skippedMultiWord > 0) refreshFindMatches(true, false);
+    else closeFindReplaceModal();
+  } else if (skippedMultiWord > 0) {
+    showToast(`${skippedMultiWord} match${skippedMultiWord > 1 ? 'es span' : ' spans'} multiple word blocks — edit those lines directly to replace.`, 'info', 3600);
+    refreshFindMatches(true, true);
+  } else {
+    showToast('No matches found to replace.', 'info');
+    refreshFindMatches(true, false);
+  }
 };
 
 // Edit Text Modal
@@ -6592,8 +7128,9 @@ $('et-apply').onclick = () => {
     return (txt || "").replace(/[\(\)]/g, '').toLowerCase().trim();
   }
 
-  function alignChannel(tokens, channelOldWords, isBgChannel) {
+  function alignChannel(tokens, rawChannelOldWords, isBgChannel) {
     if (tokens.length === 0) return [];
+    let channelOldWords = rawChannelOldWords.slice().sort((a, b) => a.startMs - b.startMs);
     if (channelOldWords.length === 0) {
       const created = tokens.map(tObj => ({
         id: allocWordId(),
@@ -6630,12 +7167,12 @@ $('et-apply').onclick = () => {
         tokens.forEach((tObj, i) => {
           const text = (tObj.text === '\\') ? "" : tObj.text;
           const matchIdx = channelOldWords.findIndex((ow, idx) =>
-            !usedOld.has(idx) && ow.text.toLowerCase() === text.toLowerCase()
+            !usedOld.has(idx) && (ow.text || '').toLowerCase() === text.toLowerCase()
           );
           if (matchIdx !== -1) {
             matched[i] = {
               text: text,
-              duration: channelOldWords[matchIdx].endMs - channelOldWords[matchIdx].startMs,
+              duration: Math.max(0, channelOldWords[matchIdx].endMs - channelOldWords[matchIdx].startMs),
               id: channelOldWords[matchIdx].id,
               agent: channelOldWords[matchIdx].agent,
               confidence: channelOldWords[matchIdx].confidence !== undefined ? channelOldWords[matchIdx].confidence : channelOldWords[matchIdx].score,
@@ -6653,7 +7190,7 @@ $('et-apply').onclick = () => {
             if (remIdx < remainingOld.length) {
               matched[i] = {
                 text: text,
-                duration: remainingOld[remIdx].endMs - remainingOld[remIdx].startMs,
+                duration: Math.max(0, remainingOld[remIdx].endMs - remainingOld[remIdx].startMs),
                 id: remainingOld[remIdx].id,
                 agent: remainingOld[remIdx].agent,
                 confidence: remainingOld[remIdx].confidence !== undefined ? remainingOld[remIdx].confidence : remainingOld[remIdx].score,
@@ -6680,7 +7217,7 @@ $('et-apply').onclick = () => {
 
         // Place matched words sequentially within this channel's span, preserving original gaps
         const channelStart = channelOldWords[0].startMs;
-        const channelEnd = channelOldWords[channelOldWords.length - 1].endMs;
+        const channelEnd = Math.max(channelStart, ...channelOldWords.map(w => w.endMs));
         const totalSpan = channelEnd - channelStart;
         const totalDur = matched.reduce((sum, m) => sum + m.duration, 0);
         const totalGaps = gaps.reduce((sum, g) => sum + g, 0);
@@ -6714,34 +7251,51 @@ $('et-apply').onclick = () => {
     // If keepStructure is true but lengths differ
     if (keepStructure) {
       const resultWords = [];
-      tokens.forEach((tObj, i) => {
-        const text = (tObj.text === '\\') ? "" : tObj.text;
-        if (i < channelOldWords.length) {
-          resultWords.push({ 
-            ...channelOldWords[i], 
-            text: text,
+      const chanEnd = Math.max(editingLine.endMs, ...channelOldWords.map(w => w.endMs));
+      if (tokens.length > channelOldWords.length) {
+        const keepCount = Math.max(0, channelOldWords.length - 1);
+        for (let i = 0; i < keepCount; i++) {
+          resultWords.push({
+            ...channelOldWords[i],
+            text: (tokens[i].text === '\\') ? "" : tokens[i].text,
             isBackground: isBgChannel,
             role: isBgChannel ? 'x-bg' : null,
-            tokenIdx: tObj.tokenIdx
-          });
-        } else {
-          const last = resultWords[resultWords.length - 1];
-          const start = last ? last.endMs : (channelOldWords.length ? channelOldWords[channelOldWords.length-1].endMs : editingLine.startMs);
-          resultWords.push({ 
-            id: allocWordId(), 
-            text: text, 
-            startMs: start, 
-            endMs: Math.max(start + 100, editingLine.endMs),
-            isBackground: isBgChannel,
-            role: isBgChannel ? 'x-bg' : null,
-            agent: editingLine.agent,
-            tokenIdx: tObj.tokenIdx
+            tokenIdx: tokens[i].tokenIdx
           });
         }
+        const lastOld = channelOldWords[channelOldWords.length - 1];
+        const extraStart = lastOld ? lastOld.startMs : editingLine.startMs;
+        const extraEnd = Math.max(extraStart, chanEnd);
+        const extras = tokens.slice(keepCount).map((tObj, j) => ({
+          id: j === 0 && lastOld ? lastOld.id : allocWordId(),
+          text: (tObj.text === '\\') ? "" : tObj.text,
+          startMs: extraStart,
+          endMs: extraEnd,
+          isBackground: isBgChannel,
+          role: isBgChannel ? 'x-bg' : null,
+          agent: (j === 0 && lastOld) ? lastOld.agent : editingLine.agent,
+          ...(j === 0 && lastOld && lastOld.confidence !== undefined ? { confidence: lastOld.confidence } : {}),
+          tokenIdx: tObj.tokenIdx
+        }));
+        if (extras.length > 0 && extraEnd > extraStart) {
+          timeWordsByLetters(extras, extraStart, extraEnd);
+        }
+        resultWords.push(...extras);
+        return resultWords;
+      }
+      tokens.forEach((tObj, i) => {
+        const text = (tObj.text === '\\') ? "" : tObj.text;
+        resultWords.push({
+          ...channelOldWords[i],
+          text: text,
+          isBackground: isBgChannel,
+          role: isBgChannel ? 'x-bg' : null,
+          tokenIdx: tObj.tokenIdx
+        });
       });
       for (let i = tokens.length; i < channelOldWords.length; i++) {
-        resultWords.push({ 
-          ...channelOldWords[i], 
+        resultWords.push({
+          ...channelOldWords[i],
           text: "",
           isBackground: isBgChannel,
           role: isBgChannel ? 'x-bg' : null,
@@ -6750,6 +7304,28 @@ $('et-apply').onclick = () => {
       }
       return resultWords;
     }
+
+    // Expand multi-word old blocks proportionally before LCS so unchanged words inside
+    // a multi-word block keep their timing anchor when replacing fewer or more words
+    const expandedOld = [];
+    channelOldWords.forEach(w => {
+      const rawTxt = (w.text || '').trim();
+      const parts = (!rawTxt || rawTxt === '\\' || rawTxt === '[Empty]') ? [] : rawTxt.split(/\s+/).filter(Boolean);
+      if (parts.length < 2) {
+        expandedOld.push({ ...w });
+        return;
+      }
+      const sub = parts.map((p, i) => ({
+        ...w,
+        id: i === 0 ? w.id : allocWordId(),
+        text: p,
+        startMs: w.startMs,
+        endMs: w.endMs
+      }));
+      if (w.endMs > w.startMs) timeWordsByLetters(sub, w.startMs, w.endMs);
+      expandedOld.push(...sub);
+    });
+    channelOldWords = expandedOld;
 
     // Smart Alignment (LCS)
     function getLCS(arr1, arr2) {
@@ -6846,36 +7422,38 @@ $('et-apply').onclick = () => {
             const totalCap = prevCap + nextCap;
 
             if (totalCap > 0) {
-              const prevSteal = (prevCap / totalCap) * toSteal;
-              const nextSteal = (nextCap / totalCap) * toSteal;
+              const actualSteal = Math.min(toSteal, totalCap);
+              const prevSteal = Math.round((prevCap / totalCap) * actualSteal);
+              const nextSteal = Math.round(actualSteal - prevSteal);
 
               if (prevWord) {
-                prevWord.endMs -= prevSteal;
+                prevWord.endMs = Math.round(prevWord.endMs - prevSteal);
                 insertStart = prevWord.endMs;
               }
               if (nWord) {
-                nWord.startMs += nextSteal;
+                nWord.startMs = Math.round(nWord.startMs + nextSteal);
                 insertEnd = nWord.startMs;
                 fullAnchors[i+1].startMs = nWord.startMs;
               }
             }
           }
 
-          available = Math.max(minNeeded, insertEnd - insertStart);
+          const finalInsertEnd = insertEnd > insertStart ? insertEnd : insertStart + newInGap.length;
+          available = finalInsertEnd - insertStart;
           const insertedWords = newInGap.map(tObj => {
             const isBlank = (tObj.text === "\\");
             return {
               id: allocWordId(),
               text: isBlank ? "" : tObj.text,
               startMs: Math.round(insertStart),
-              endMs: Math.round(insertStart + available),
+              endMs: Math.round(finalInsertEnd),
               isBackground: isBgChannel,
               role: isBgChannel ? 'x-bg' : null,
               agent: editingLine.agent,
               tokenIdx: tObj.tokenIdx
             };
           });
-          timeWordsByLetters(insertedWords, insertStart, insertStart + available);
+          timeWordsByLetters(insertedWords, insertStart, finalInsertEnd);
           resultWords.push(...insertedWords);
         }
       } else if (oldInGap.length > 0) {
@@ -8566,11 +9144,12 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
     const tcRect = tc.getBoundingClientRect();
     let best = null;
 
+    const trackRef = trackEls[line.id];
     for (let i = 0; i < seq.length - 1; i++) {
       const leftW = seq[i];
       const rightW = seq[i + 1];
-      const leftEl = document.getElementById(`w-${leftW.id}`);
-      const rightEl = document.getElementById(`w-${rightW.id}`);
+      const leftEl = (trackRef && trackRef.wordEls && trackRef.wordEls[leftW.id]) || document.getElementById(`w-${leftW.id}`);
+      const rightEl = (trackRef && trackRef.wordEls && trackRef.wordEls[rightW.id]) || document.getElementById(`w-${rightW.id}`);
       if (!leftEl || !rightEl) continue;
 
       const lRect = leftEl.getBoundingClientRect();
