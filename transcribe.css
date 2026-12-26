@@ -6,7 +6,7 @@
     transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
 }
 #btn-quick-transcribe:hover {
-    color: var(--accent);
+    color: var(--accent-text, #ff8533);
     border-color: var(--accent);
     background: rgba(255, 107, 0, 0.1);
 }
@@ -15,7 +15,7 @@
     transform: scale(0.92);
 }
 #btn-quick-transcribe.is-busy {
-    color: var(--accent);
+    color: var(--accent-text, #ff8533);
     border-color: rgba(255, 107, 0, 0.55);
     background: rgba(255, 107, 0, 0.14);
 }
@@ -337,7 +337,7 @@
     user-select: none;
 }
 .tr-check input[type="checkbox"] {
-    accent-color: var(--accent);
+    accent-color: var(--accent-text, #ff8533);
     cursor: pointer;
     width: 14px;
     height: 14px;
@@ -423,8 +423,7 @@
     width: 100%;
     height: 32px;
     margin-top: 2px;
-    filter: invert(0.92) hue-rotate(180deg);
-    opacity: 0.88;
+    opacity: 0.92;
 }
 .tr-audio-btns {
     display: flex;
@@ -434,7 +433,7 @@
 }
 .tr-btn-load-ed {
     border-color: rgba(255, 107, 0, 0.45) !important;
-    color: var(--accent) !important;
+    color: var(--accent-text, #ff8533) !important;
     background: rgba(255, 107, 0, 0.1) !important;
     font-weight: 600;
 }
@@ -657,7 +656,7 @@
 }
 .tr-lb-opt input[type="range"] {
     width: 96px;
-    accent-color: var(--accent);
+    accent-color: var(--accent-text, #ff8533);
     cursor: pointer;
 }
 .tr-lb-opt input[type="number"] {
@@ -739,7 +738,7 @@
     filter: brightness(0.9);
 }
 .tr-lb-opt input[type="checkbox"] {
-    accent-color: var(--accent);
+    accent-color: var(--accent-text, #ff8533);
     cursor: pointer;
     width: 14px;
     height: 14px;
@@ -747,7 +746,7 @@
 .tr-lb-val {
     font-family: 'JetBrains Mono', monospace;
     font-size: 11.5px;
-    color: var(--accent);
+    color: var(--accent-text, #ff8533);
     min-width: 30px;
 }
 .tr-lb-hint {
@@ -824,7 +823,7 @@
 .tr-line-ts {
     font-family: 'JetBrains Mono', monospace;
     font-size: 10.5px;
-    color: var(--accent);
+    color: var(--accent-text, #ff8533);
     min-width: 48px;
     padding-top: 4px;
     cursor: pointer;
@@ -884,7 +883,7 @@
     margin-top: 1px;
 }
 .tr-word-chip.active .ts {
-    color: rgba(255, 255, 255, 0.82);
+    color: rgba(255, 255, 255, 0.95);
 }
 .tr-preview-box.show-word-ts .tr-word-chip .ts {
     display: block;
@@ -964,7 +963,7 @@
 }
 .tr-apply-both-btn {
     border-color: rgba(255, 107, 0, 0.5) !important;
-    color: var(--accent) !important;
+    color: var(--accent-text, #ff8533) !important;
     background: rgba(255, 107, 0, 0.1) !important;
     font-weight: 600;
 }
@@ -1020,7 +1019,7 @@
 }
 .lb-range-row input[type="range"] {
     flex: 1;
-    accent-color: var(--accent);
+    accent-color: var(--accent-text, #ff8533);
 }
 .lb-summary {
     display: flex;
@@ -1070,7 +1069,7 @@
 .qmw-preset-btn.active {
     border-color: var(--accent);
     background: rgba(255, 107, 0, 0.14);
-    color: var(--accent);
+    color: var(--accent-text, #ff8533);
 }
 .qmw-preview {
     font-size: 12px;
@@ -1183,7 +1182,7 @@
     flex: 1;
 }
 .qt-prog-icon {
-    color: var(--accent);
+    color: var(--accent-text, #ff8533);
     font-size: 13px;
     flex-shrink: 0;
 }

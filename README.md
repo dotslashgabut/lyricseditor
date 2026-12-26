@@ -93,6 +93,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 ### Import
 - Apple JSON (.applejson, .applejson.json, or .json with Apple JSON schema)
 - LRC (Standard & Enhanced with Vocal Agent Tags `v1:`, `v2:`, `v3:`, `ch:`, `bg:`, Background Vocals & Song Parts)
+- ASS / SSA (Advanced SubStation Alpha karaoke & dialogue styles)
 - SRT (SubRip)
 - VTT (WebVTT)
 - TTML (Timed Text Markup Language / Apple iTunes / Apple Music, including `itunes:song-part` / `itunes:songPart` song parts)
@@ -105,9 +106,9 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 - Plain Text (.txt with automatic Song Part recognition)
 
 ### Export
-- **Subtitles**: LRC, LRC (Multi-Timestamps), SRT, VTT, TTML, Apple TTML (iTunes), Audacity Labels
-- **Karaoke (Word-Level)**: Apple JSON (`.applejson.json`), Enhanced LRC, Enhanced LRC (Testing), VTT (Words), TTML (Words), Apple TTML (Words), LRCLIB / LyricsFile (`.lyricsfile.yaml`), YouTube SRV3 (Words), Audacity Labels (Words)
-- **Other**: YouTube SRV1/SRV2/SRV3, JSON (Bidirectional with Confidence), YouTube JSON3, Audacity Labels, LRCLIB (`.lyricsfile`), YAML (`.yaml`), Plain Text (with Song Parts), Plain Text (without Song Parts)
+- **Subtitles**: LRC, LRC (Multi-Timestamps), SRT, VTT, ASS, TTML, Apple TTML (iTunes), Audacity Labels
+- **Karaoke (Word-Level)**: Apple JSON (`.applejson.json`), Enhanced LRC, Enhanced LRC (Testing), VTT (Words), ASS (Words), TTML (Words), Apple TTML (Words), LyricsFile YAML (`.lyricsfile.yaml`), YouTube SRV3 (Words), Audacity Labels (Words)
+- **Other**: YouTube SRV1/SRV2/SRV3, JSON (Bidirectional with Confidence), YouTube JSON3, LRCLIB (`.lyricsfile`), YAML (`.yaml`), Plain Text (with Song Parts), Plain Text
 
 ##  Audio Precision & Sync
 
@@ -125,7 +126,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 - **The Problem**: AI models often output word-level timestamps with arbitrary line breaks that don't match the song's phrasing or poetic structure.
 - **Smart Merge (External Files)**: 
     1. Load your word-timed file (**Primary**).
-    2. Click **Smart Merge** in the toolbar and select a "clean" text/lyrics file (**Reference**) that has the correct line phrasing.
+    2. Open **Tools → Smart Merge (via Ref File)...** (or click **Smart Reference Tools** in the toolbar) and select a "clean" text/lyrics file (**Reference**) that has the correct line phrasing.
     3. The editor will automatically redistribute all word timestamps into the line structure of your reference file, preserving every millisecond of timing while fixing the visual layout instantly.
 - **Smart Import (Internal Tracks)**: 
     - If your file contains multiple segments (e.g., an Audacity Label file with separate word and phrase tracks), the **Multiple Segments** modal will appear.
@@ -155,7 +156,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | **Up / Down** | Select Previous / Next Line |
 | **Home / End** | Jump to First / Last Line |
 | **PgUp / PgDn** | Jump 5 Lines Backward / Forward |
-| **Ctrl + Z / Y** | Undo / Redo Changes |
+| **Ctrl + Z / Ctrl + Shift + Z (or Ctrl + Y)** | Undo / Redo Changes |
 | **[ / ]** | Shift Time Backward / Forward (100ms) |
 | **Ctrl + [ / ]** | Shift Time (Large Step: 500ms) |
 
@@ -170,8 +171,8 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | **S** | Focus Search Box |
 | **H** | Open Find & Replace |
 | **T** | Open Global Time Shift modal |
-| **F** | **Hot Fix** (One-click cleanup: compact, remove empty, fill gaps) |
-| **B** | **Quick Transcribe** (Open Local API Transcribe popup) |
+| **F** | **Hot Fix** (One-click cleanup: compact whitespace, remove empty words, fill gaps, shrink line overlaps) |
+| **B** | **Quick Transcribe** (Confirm dialog for Local API Transcribe; opens full modal when no audio is loaded) |
 | **G** | **Jump to Line Number** |
 | **W** | **Jump to Word Number** |
 | **D** | Toggle Default / Compact View Mode |
@@ -185,6 +186,7 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 | Shortcut | Action |
 | :--- | :--- |
 | **Space** | Play / Pause |
+| **X** | Stop Audio (Reset to start) |
 | **Left / Right** | Seek Audio (-5s / +5s) |
 | **Up / Down** | Previous / Next Line |
 | **Home / End** | Jump to First / Last Line |
@@ -196,6 +198,28 @@ These advanced tools are designed to fix one of the most common issues in lyric 
 > While the preview is open it takes over the keyboard, so editor shortcuts cannot change your lyrics behind it.
 
 ##  What's New
+
+### v0.1.7
+
+- **Security & Privacy Hardening**:
+  - **Cohere API Key no longer persisted**: `cohere.apiKey` is stripped before saving to `localStorage` and cleared on load (matching the existing Hugging Face token policy), with `autocomplete="new-password"` and an inline notice in the modal.
+  - **XML, YAML, VTT & Metadata Injection Protection**: hardened `escapeXML` (escapes `& < > " '` and strips invalid XML 1.0 control characters) across TTML, Apple TTML, and Apple JSON exporters; added full `escapeYAML` round-trip escaping for `.lyricsfile`; hardened VTT cue escaping and LRC header sanitization; added `safeMetadataMerge` allowlist blocking `__proto__`, `constructor`, and `prototype` pollution.
+  - **Hardened External Resources & URL Handling**: added `<meta name="referrer" content="no-referrer">`, `referrerpolicy="no-referrer"`, Font Awesome 6.7.2 Subresource Integrity (`integrity` + `crossorigin`), and `rel="noopener noreferrer"` on external links; hardened `normalizeUrl()` with `new URL()` validation and bounded file/polling limits in Local API Transcribe.
+- **Parser & Data Integrity Fixes** (`parser.js`):
+  - Fixed a ReDoS regex in `parseLRC`, preserved `[bg:...]` tags and leading words placed before the first `<timestamp>` tag (inheriting line `startMs` and honoring BG closing delimiters), and prevented simultaneous duet lines from collapsing `endMs`.
+  - Fixed `timeToMs` (signs, TTML `ms`/`s`/`m`/`h` units, SMPTE, `NaN`), finite guards in `msTo*`, single-pass `decodeHTMLEntities`, `parseSRT`/`parseVTT` BOM/CR/`NOTE`/`STYLE`/`REGION` handling, invalid `NOTE` removal from `stringifySRT`, blank line after `WEBVTT`, `stringifyLRCMulti` grouping by `agent + songPart + text`, `parseAudacity` BOM/CR/`NaN`/tab preservation, and `exportAs` preserving multiline subtitle newlines.
+  - Fixed `parseTranscriptionJSON` flat-word `score`/`confidence` `null`/empty/`boolean` coercion guards and O(n+m) flat-word assignment, `<parsererror>` detection in `parseTTML`, and `downloadFile` UTF-8 + deferred `revokeObjectURL`.
+- **Editor, Metadata, Transcribe & Preview Bug Fixes**:
+  - Removed 7 duplicate global functions in `script.js` that shadowed `parser.js`.
+  - Fixed `getWordConfidence()` to prefer raw `0..1` `score` over derived integer `confidence`, hardened `bindDrag` pointer/cancel handling, fixed `repeat`/EOF behavior, `QuotaExceededError` history trimming, AIFF/MP4/ID3/FLAC/OGG/RIFF bounds checks, Smart Tools Unicode/BG handling, `Ctrl+Shift+Z` redo in the edit textarea, and race guards across cover art, custom fonts, microphone recording, modal open, and API health checks.
+  - Hardened `metadata-editor.js` (`sanitizeMetadata`, NCName validation on agents, hardened ID3v2 unsync/DLI/UTF-16BE parser, and focus restore on close).
+  - **Full Lyrics Preview (`lyrics-preview.js`)**: added right-to-left (`RTL_RE`) text layout and right-to-left karaoke highlight sweep for Arabic/Hebrew lines, added LRU `_blurCache` for inactive blurred lines (keyed by true line index `item.idx`, text content, and bitmap dimensions to prevent stale/duplicated lines while scrolling), and released offscreen buffers on close.
+- **Darker Accessible Accent Color & UI Contrast**:
+  - Darkened `--accent` to `#c44900` (`4.88:1` on `#fff`) and `--accent-hover` to `#a83c00` (`6.34:1` on `#fff`), added `--accent-text: #ff8533` (`7.16:1` on `#1a1a1d`) for accent text/icons on dark surfaces, darkened metadata badges (`v2`/`v3`/`v4`), updated `favicon.svg`, and added `color-scheme: dark`, `:focus-visible`, Firefox range styling, and `prefers-reduced-motion` scroll override.
+- **Accessibility & HTML Hygiene**:
+  - Added `role="dialog"`, `aria-modal="true"`, and `aria-labelledby` across all modals, `role="tab"` + live `aria-selected` syncing in Local API Transcribe, explicit `type="button"` on all remaining buttons, `aria-label` on icon/close controls and inputs, fixed multi-control `<label>` wrappers, added missing audio `accept` extensions (`.opus,.flac,.aac,.aif,.aiff`), and fixed `YouTube SRV3 (Words)` label.
+- **Automated Regression Tests**:
+  - Added `tests/audit.test.js` using Node's built-in `node:test` runner (zero npm dependencies), covering XML/YAML escaping, prototype pollution, ReDoS/BG/duet `parseLRC`, `timeToMs`/`msTo*`, HTML entities, SRT/VTT/LRC multi/Audacity exports, `hasXmlParseError`, `parseTranscriptionJSON`, and `getWordConfidence`.
 
 ### v0.1.6
 
@@ -528,7 +552,7 @@ Once the files are downloaded, you can simply open `index.html` in any modern we
 - **Persistence**: Implements a dual-storage system:
     - **LocalStorage**: Stores text metadata, editing lines, and UI preferences.
     - **IndexedDB**: Persists large binary assets (Audio & Lyrics files) to allow instant re-loading without server-side storage.
-- **Privacy & Security**: 100% Client-Side. No data is ever uploaded to a server. All processing and storage happen locally within your browser's private sandbox.
+- **Privacy & Security**: Lyrics editing and local storage happen client-side in your browser. Loading the hosted page fetches webfonts/icons from Google Fonts and cdnjs (with Subresource Integrity), and the optional Local API Transcribe feature sends audio/text directly to the endpoint URL you configure (defaulting to `http://127.0.0.1` loopback). API keys and Hugging Face tokens are not saved to browser storage.
 
 ##  License
 

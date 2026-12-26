@@ -25,11 +25,29 @@
     fontPreset: 'space'    // space | inter | mono | serif
   };
   const PERSIST_KEYS = Object.keys(DEFAULTS);
+  const VALID_THEMES = new Set(['amber', 'midnight', 'mono', 'sunset', 'neon', 'custom']);
+  const VALID_SIZES = new Set(['sm', 'md', 'lg']);
+  const VALID_ALIGNS = new Set(['left', 'center', 'right']);
+  const VALID_FONTS = new Set(['space', 'inter', 'mono', 'serif', 'custom']);
+  const MAX_COVER_BYTES = 15 * 1024 * 1024;
   const S = Object.assign({}, DEFAULTS);
   S.offset = 0; // seconds, session only
   try {
     const raw = JSON.parse(localStorage.getItem(LS_KEY) || 'null');
-    if (raw && typeof raw === 'object') PERSIST_KEYS.forEach(k => { if (raw[k] !== undefined && typeof raw[k] === typeof DEFAULTS[k]) S[k] = raw[k]; });
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      PERSIST_KEYS.forEach(k => {
+        if (Object.prototype.hasOwnProperty.call(raw, k) && typeof raw[k] === typeof DEFAULTS[k]) S[k] = raw[k];
+      });
+      if (!VALID_THEMES.has(S.themeId)) S.themeId = DEFAULTS.themeId;
+      if (!VALID_SIZES.has(S.textSize)) S.textSize = DEFAULTS.textSize;
+      if (!VALID_ALIGNS.has(S.textAlign)) S.textAlign = DEFAULTS.textAlign;
+      if (!VALID_FONTS.has(S.fontPreset)) S.fontPreset = DEFAULTS.fontPreset;
+      S.bgBlur = clamp(Math.round(Number(S.bgBlur) || 0), 0, 100);
+      const ca = parseHex6(S.customAccent);
+      S.customAccent = ca ? '#' + ca.map(n => n.toString(16).padStart(2, '0')).join('').toUpperCase() : DEFAULTS.customAccent;
+      const cb = parseHex6(S.customBg);
+      S.customBg = cb ? '#' + cb.map(n => n.toString(16).padStart(2, '0')).join('').toUpperCase() : DEFAULTS.customBg;
+    }
   } catch (e) {}
   function saveSettings() {
     try {
@@ -88,9 +106,12 @@
 
   function hexToRgba(color, a) {
     if (!color) return `rgba(232,163,61,${a})`;
-    if (color.startsWith('rgb(')) return color.replace('rgb(', 'rgba(').replace(')', ',' + a + ')');
-    let c = color.replace('#', '');
+    const s = String(color).trim();
+    if (s.startsWith('rgba(')) return s.replace(/,\s*[\d.]+\)$/, ',' + a + ')');
+    if (s.startsWith('rgb(')) return s.replace('rgb(', 'rgba(').replace(')', ',' + a + ')');
+    let c = s.replace('#', '');
     if (c.length === 3) c = c[0] + c[0] + c[1] + c[1] + c[2] + c[2];
+    if (!/^[0-9a-f]{6}$/i.test(c)) return `rgba(232,163,61,${a})`;
     const num = parseInt(c, 16);
     return `rgba(${(num >> 16) & 255},${(num >> 8) & 255},${num & 255},${a})`;
   }
@@ -107,8 +128,11 @@
     if (role === 'mono') return `'JetBrains Mono', monospace`;
     return `'Space Grotesk', sans-serif`;
   }
+  let fontsRequested = false;
+  let fontSeq = 0;
   function loadFonts() {
-    if (!document.fonts || !document.fonts.load) return;
+    if (fontsRequested || !document.fonts || !document.fonts.load) return;
+    fontsRequested = true;
     const specs = ['700 32px "Space Grotesk"', '600 32px "Space Grotesk"', '500 20px "Inter"', '700 32px "Inter"', '600 32px "Inter"', '500 20px "JetBrains Mono"', '700 32px "JetBrains Mono"'];
     Promise.all(specs.map(s => document.fonts.load(s).catch(() => null))).then(() => { fontEpoch++; invalidate(); });
   }
@@ -157,12 +181,14 @@
   }
   async function applyCustomFont(buf, name, makeActive) {
     if (!window.FontFace || !document.fonts) throw new Error('This browser does not support custom fonts.');
-    const family = 'LyricsPreviewUserFont_' + Date.now();
+    const mySeq = ++fontSeq;
+    const family = 'LyricsPreviewUserFont_' + Date.now() + '_' + mySeq;
     const face = new FontFace(family, buf);
     await face.load();
+    if (mySeq !== fontSeq) return; // superseded by newer load/remove
     if (customFont.face) { try { document.fonts.delete(customFont.face); } catch (e) {} }
     document.fonts.add(face);
-    customFont.family = family; customFont.face = face; customFont.name = name;
+    customFont.family = family; customFont.face = face; customFont.name = name || 'Custom font';
     if (makeActive) { S.fontPreset = 'custom'; saveSettings(); }
     fontEpoch++; invalidate(); updateFontUI(); syncSettingsUI();
   }
@@ -171,7 +197,8 @@
     if (file.size > MAX_FONT_BYTES) { setFontStatus('Font file is too large (max 15 MB).', true); return; }
     try {
       const buf = await file.arrayBuffer();
-      await applyCustomFont(buf.slice(0), file.name.replace(/\.[^.]+$/, ''), true);
+      const baseName = file.name.replace(/\.[^.]+$/, '').trim() || file.name || 'Custom font';
+      await applyCustomFont(buf.slice(0), baseName, true);
       setFontStatus('Loaded: ' + file.name, false);
       fontDbOp('readwrite', st => st.put({ name: customFont.name, buf }, FONT_KEY)).catch(() => {});
     } catch (e) {
@@ -179,6 +206,7 @@
     }
   }
   function removeCustomFont() {
+    fontSeq++;
     if (customFont.face) { try { document.fonts.delete(customFont.face); } catch (e) {} }
     customFont.family = null; customFont.face = null; customFont.name = '';
     if (S.fontPreset === 'custom') { S.fontPreset = 'space'; saveSettings(); }
@@ -186,8 +214,10 @@
     fontDbOp('readwrite', st => st.delete(FONT_KEY)).catch(() => {});
   }
   async function restoreCustomFont() {
+    const startSeq = fontSeq;
     try {
       const rec = await fontDbOp('readonly', st => st.get(FONT_KEY));
+      if (fontSeq !== startSeq) return; // user uploaded or removed while reading DB
       if (rec && rec.buf) await applyCustomFont(rec.buf, rec.name || 'Custom font', false);
     } catch (e) { /* nothing stored, or storage unavailable */ }
   }
@@ -196,13 +226,17 @@
   const alignedX = (W, padX, rowW, align) => align === 'left' ? padX : align === 'right' ? W - padX - rowW : (W - rowW) / 2;
 
   // ───────────────────────── Lyrics data (editor lines → preview lines) ─────────────────────────
-  const CLOSE_PUNCT = /^[,.;:!?)\]}%…'"”’»]+$/;
-  const OPEN_PUNCT = /^[(\[{“‘«¿¡]+$/;
+  const CLOSE_PUNCT = /^[,.;:!?)\]}%…'"”’»。、！？：；）】》」』]+$/;
+  const OPEN_PUNCT = /^[(\[{“‘«¿¡（【《「『]+$/;
+  const CJK_END_RE = /[\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]$/;
+  const CJK_START_RE = /^[\u3040-\u30FF\u3400-\u9FFF\uF900-\uFAFF\uAC00-\uD7AF]/;
+  const RTL_RE = /[\u0590-\u08FF\uFB1D-\uFDFD\uFE70-\uFEFC]/;
 
   function finalizeWords(ws) {
     return ws.map((w, i) => {
       const next = ws[i + 1];
-      const noSpace = !next || CLOSE_PUNCT.test(next.text) || OPEN_PUNCT.test(w.text);
+      const bothCjk = next && CJK_END_RE.test(w.text) && CJK_START_RE.test(next.text);
+      const noSpace = !next || bothCjk || CLOSE_PUNCT.test(next.text) || OPEN_PUNCT.test(w.text);
       return { text: w.text + (noSpace ? '' : ' '), start: w.start, end: w.end };
     });
   }
@@ -231,45 +265,58 @@
     }
     groups.push(curGroup);
 
-    return groups.map(grp => ({
-      start: Math.min(...grp.map(w => w.start)),
-      end: Math.max(...grp.map(w => w.end)),
-      words: finalizeWords(grp),
-      isBg: true,
-      bgLines: []
-    }));
+    return groups.map(grp => {
+      let gMin = grp[0].start, gMax = grp[0].end;
+      for (let i = 1; i < grp.length; i++) {
+        if (grp[i].start < gMin) gMin = grp[i].start;
+        if (grp[i].end > gMax) gMax = grp[i].end;
+      }
+      return {
+        start: gMin,
+        end: gMax,
+        words: finalizeWords(grp),
+        isBg: true,
+        bgLines: []
+      };
+    });
   }
 
   function buildData(src) {
-    const sorted = (src || []).slice().sort((a, b) => a.startMs - b.startMs);
+    const safeStartMs = l => (l && Number.isFinite(Number(l.startMs))) ? Number(l.startMs) : 0;
+    const safeEndMs = (l, s) => (l && Number.isFinite(Number(l.endMs))) ? Number(l.endMs) : s;
+    const sorted = (src || []).filter(l => l && typeof l === 'object').slice().sort((a, b) => safeStartMs(a) - safeStartMs(b));
     const built = [];
-    let lastPart = '';
     for (const l of sorted) {
+      const lStartMs = safeStartMs(l);
+      const lEndMs = safeEndMs(l, lStartMs);
       const lineBg = !!(l.isBackground || l.role === 'x-bg');
       let ws = [];
       if (l.words && l.words.length) {
         for (const w of l.words) {
+          if (!w || typeof w !== 'object') continue;
           const t = (w.text == null ? '' : String(w.text)).trim();
           if (!t || t === '\\') continue;
-          ws.push({ text: t, start: w.startMs / 1000, end: w.endMs / 1000, bg: lineBg || !!(w.isBackground || w.role === 'x-bg') });
+          const ws0 = Number.isFinite(Number(w.startMs)) ? Number(w.startMs) / 1000 : lStartMs / 1000;
+          const we0 = Number.isFinite(Number(w.endMs)) ? Number(w.endMs) / 1000 : ws0 + 0.08;
+          ws.push({ text: t, start: ws0, end: we0, bg: lineBg || !!(w.isBackground || w.role === 'x-bg') });
         }
       } else if ((l.text || '').trim()) {
         // No word blocks: estimate the timing by letter count (long words get more time)
         const rawToks = l.text.trim().split(/\s+/);
-        let inParen = false;
+        let parenDepth = 0;
         const parsedToks = [];
         for (const rawT of rawToks) {
           let t = rawT;
           let opens = 0, closes = 0;
           while (t.startsWith('(')) { opens++; t = t.slice(1); }
           while (t.endsWith(')')) { closes++; t = t.slice(0, -1); }
-          if (opens > 0) inParen = true;
-          const isTokBg = lineBg || inParen;
+          parenDepth += opens;
+          const isTokBg = lineBg || parenDepth > 0;
           if (t) parsedToks.push({ text: t, bg: isTokBg });
-          if (closes > 0) inParen = false;
+          parenDepth = Math.max(0, parenDepth - closes);
         }
         if (parsedToks.length) {
-          const s = l.startMs / 1000, e = Math.max(l.endMs / 1000, s + 0.2);
+          const s = lStartMs / 1000, e = Math.max(lEndMs / 1000, s + 0.2);
           const wt = parsedToks.map(tk => { let n; try { n = (tk.text.match(/[\p{L}\p{N}]/gu) || []).length; } catch (err) { n = tk.text.length; } return Math.max(1, n); });
           const total = wt.reduce((a, b) => a + b, 0);
           let acc = 0;
@@ -283,17 +330,16 @@
       if (!ws.length) continue; // empty lines only mark gaps
       ws.forEach(w => { if (!(w.end > w.start)) w.end = w.start + 0.08; });
 
-      const mainW = ws.filter(w => !w.bg);
+      const mainW = ws.filter(w => !w.bg).sort((a, b) => a.start - b.start || a.end - b.end);
       const bgW = ws.filter(w => w.bg).map(w => Object.assign({}, w, { text: w.text.replace(/^\(+/, '').replace(/\)+$/, '') })).filter(w => w.text);
       const bgBlocks = buildBgBlocks(bgW);
 
       if (mainW.length) {
-        const start = Math.min(l.startMs / 1000, mainW[0].start);
-        const end = Math.max(l.endMs / 1000, mainW[mainW.length - 1].end);
-        const line = { start, end, words: finalizeWords(mainW), isBg: false, bgLines: [], part: '' };
-        const part = (l.songPart || '').trim();
-        if (part && part !== lastPart) line.part = part;
-        lastPart = part;
+        const start = Math.min(lStartMs / 1000, mainW[0].start);
+        let mainEnd = mainW[0].end;
+        for (let i = 1; i < mainW.length; i++) if (mainW[i].end > mainEnd) mainEnd = mainW[i].end;
+        const end = Math.max(lEndMs / 1000, mainEnd);
+        const line = { start, end, _origEnd: end, words: finalizeWords(mainW), isBg: false, bgLines: [], rawPart: (l.songPart || '').trim(), part: '' };
         for (const bgBlock of bgBlocks) {
           line.bgLines.push(bgBlock);
           line.start = Math.min(line.start, bgBlock.start);
@@ -306,11 +352,21 @@
     }
     built.sort((a, b) => a.start - b.start);
 
-    // Attach standalone bg lines to the overlapping main line (same rule as the reference)
+    // Deduplicate section labels AFTER sorting so out-of-order lines never shift song parts
+    let lastPart = '';
+    for (const line of built) {
+      if (line.isBg) continue;
+      if (line.rawPart) {
+        if (line.rawPart !== lastPart) line.part = line.rawPart;
+        lastPart = line.rawPart;
+      }
+    }
+
+    // Attach standalone bg lines to the overlapping main line using original main end (prevents unbounded chaining)
     const merged = [];
     for (const cur of built) {
       const prev = merged[merged.length - 1];
-      if (cur.isBg && prev && !prev.isBg && cur.start <= prev.end + 0.35) {
+      if (cur.isBg && prev && !prev.isBg && cur.start <= prev._origEnd + 0.35) {
         prev.bgLines.push(cur);
         prev.start = Math.min(prev.start, cur.start);
         prev.end = Math.max(prev.end, cur.end);
@@ -361,15 +417,24 @@
     for (const p of parts) { out.set(p, o); o += p.length; }
     return out;
   }
-  function imageBlob(bytes, hintType) {
+  function imageBlob(bytes) {
     if (!bytes || bytes.length < 8) return null;
-    let type = /^image\//.test(hintType || '') ? hintType : '';
-    if (bytes[0] === 0xFF && bytes[1] === 0xD8) type = 'image/jpeg';
+    // Strictly require magic-byte verified raster formats (do not trust arbitrary MIME hints like image/svg+xml)
+    let type = '';
+    if (bytes[0] === 0xFF && bytes[1] === 0xD8 && bytes[2] === 0xFF) type = 'image/jpeg';
     else if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4E && bytes[3] === 0x47) type = 'image/png';
     else if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) type = 'image/gif';
-    else if (ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WEBP') type = 'image/webp';
+    else if (bytes.length >= 12 && ascii(bytes, 0, 4) === 'RIFF' && ascii(bytes, 8, 4) === 'WEBP') type = 'image/webp';
     else if (bytes[0] === 0x42 && bytes[1] === 0x4D) type = 'image/bmp';
     return type ? new Blob([bytes], { type }) : null;
+  }
+  function unsyncStrip(bytes) {
+    const out = [];
+    for (let i = 0; i < bytes.length; i++) {
+      out.push(bytes[i]);
+      if (bytes[i] === 0xFF && i + 1 < bytes.length && bytes[i + 1] === 0x00) i++;
+    }
+    return new Uint8Array(out);
   }
   // Prefer the "front cover" picture (type 3), otherwise the first one found
   const pickPicture = list => list.find(x => x.picType === 3) || list[0] || null;
@@ -379,47 +444,59 @@
     const head = await readBytes(blob, 0, 10);
     if (head.length < 10 || ascii(head, 0, 3) !== 'ID3') return null;
     const ver = head[3], flags = head[5];
-    const size = syncsafe4(head, 6);
-    const u8 = await readBytes(blob, 10, size);
+    const size = Math.min(syncsafe4(head, 6), MAX_PIC_BYTES + 1024 * 1024, Math.max(0, blob.size - 10));
+    const rawU8 = await readBytes(blob, 10, size);
+    const u8 = ((flags & 0x80) && ver <= 3) ? unsyncStrip(rawU8) : rawU8;
     const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     let off = 0;
-    if (ver >= 3 && (flags & 0x40) && u8.length > 4) off += (ver === 4 ? syncsafe4(u8, 0) : dv.getUint32(0, false) + 4);
+    if (ver >= 3 && (flags & 0x40) && u8.length >= 4) off += (ver === 4 ? Math.max(4, syncsafe4(u8, 0)) : dv.getUint32(0, false) + 4);
     const pics = [];
     while (off + (ver === 2 ? 6 : 10) <= u8.length) {
-      let id, fsz, hdr;
+      let id, fsz, hdr, fFlags = 0;
       if (ver === 2) { id = ascii(u8, off, 3); fsz = (u8[off + 3] << 16) | (u8[off + 4] << 8) | u8[off + 5]; hdr = 6; }
-      else { id = ascii(u8, off, 4); fsz = ver === 4 ? syncsafe4(u8, off + 4) : dv.getUint32(off + 4, false); hdr = 10; }
+      else { id = ascii(u8, off, 4); fsz = ver === 4 ? syncsafe4(u8, off + 4) : dv.getUint32(off + 4, false); fFlags = u8[off + 9]; hdr = 10; }
       if (!id || id.charCodeAt(0) === 0 || fsz <= 0 || off + hdr + fsz > u8.length) break;
       if (id === 'APIC' || id === 'PIC') {
-        const end = off + hdr + fsz;
-        let p = off + hdr;
-        const enc = u8[p++];
-        let mime = '';
-        if (ver === 2) { mime = 'image/' + (ascii(u8, p, 3) === 'PNG' ? 'png' : 'jpeg'); p += 3; }
-        else { const m0 = p; while (p < end && u8[p] !== 0) p++; mime = ascii(u8, m0, p - m0); p++; }
-        const picType = u8[p++];
-        if (enc === 1 || enc === 2) { while (p + 1 < end && !(u8[p] === 0 && u8[p + 1] === 0)) p += 2; p += 2; }
-        else { while (p < end && u8[p] !== 0) p++; p++; }
-        if (p < end) pics.push({ picType, mime, data: u8.subarray(p, end) });
+        let fb = u8.subarray(off + hdr, off + hdr + fsz);
+        if (ver === 4) {
+          if ((fFlags & 0x01) && fb.length >= 4) fb = fb.subarray(4);
+          if ((fFlags & 0x02) || (flags & 0x80)) fb = unsyncStrip(fb);
+        }
+        let p = 0;
+        const end = fb.length;
+        if (p < end) {
+          const enc = fb[p++];
+          if (ver === 2) { p += 3; }
+          else { while (p < end && fb[p] !== 0) p++; p++; }
+          if (p < end) {
+            const picType = fb[p++];
+            if (enc === 1 || enc === 2) { while (p + 1 < end && !(fb[p] === 0 && fb[p + 1] === 0)) p += 2; p += 2; }
+            else { while (p < end && fb[p] !== 0) p++; p++; }
+            if (p < end) pics.push({ picType, data: fb.subarray(p, end) });
+          }
+        }
       }
       off += hdr + fsz;
     }
     const best = pickPicture(pics);
-    return best ? imageBlob(best.data, best.mime) : null;
+    return best ? imageBlob(best.data) : null;
   }
 
   // FLAC "PICTURE" structure — shared by FLAC metadata blocks and Ogg METADATA_BLOCK_PICTURE comments
   function parseFlacPicture(u) {
     try {
+      if (!u || u.length < 32) return null;
       let p = 0;
       const picType = u32be(u, p); p += 4;
       const mimeLen = u32be(u, p); p += 4;
-      const mime = ascii(u, p, mimeLen); p += mimeLen;
+      if (p + mimeLen + 4 > u.length) return null;
+      p += mimeLen;
       const descLen = u32be(u, p); p += 4 + descLen;
+      if (p + 20 > u.length) return null;
       p += 16; // width, height, colour depth, indexed colours
       const dataLen = u32be(u, p); p += 4;
-      if (dataLen <= 0 || p + dataLen > u.length) return null;
-      return { picType, mime, data: u.subarray(p, p + dataLen) };
+      if (dataLen <= 0 || dataLen > MAX_PIC_BYTES || p + dataLen > u.length) return null;
+      return { picType, data: u.subarray(p, p + dataLen) };
     } catch (e) { return null; }
   }
   async function coverFromFlac(file, start) {
@@ -464,7 +541,9 @@
     if (pk[0] === 3 && ascii(pk, 1, 6) === 'vorbis') p = 7;
     else if (ascii(pk, 0, 8) === 'OpusTags') p = 8;
     else return null;
+    if (p + 4 > pk.length) return null;
     p += 4 + u32le(pk, p);            // vendor string
+    if (p + 4 > pk.length) return null;
     const count = u32le(pk, p); p += 4;
     const pics = [];
     for (let i = 0; i < count && p + 4 <= pk.length; i++) {
@@ -472,14 +551,14 @@
       if (p + len > pk.length) break;
       let eq = -1;
       for (let k = p, lim = Math.min(p + len, p + 40); k < lim; k++) { if (pk[k] === 0x3D) { eq = k; break; } }
-      if (eq > p) {
+      if (eq > p && (p + len - eq - 1) <= Math.ceil(MAX_PIC_BYTES * 1.4)) {
         const key = ascii(pk, p, eq - p).toUpperCase();
         if (key === 'METADATA_BLOCK_PICTURE' || key === 'COVERART') {
           try {
             const bin = atob(ascii(pk, eq + 1, p + len - eq - 1).replace(/\s+/g, ''));
             const bytes = new Uint8Array(bin.length);
             for (let k = 0; k < bin.length; k++) bytes[k] = bin.charCodeAt(k);
-            if (key === 'COVERART') pics.push({ picType: 3, mime: '', data: bytes });
+            if (key === 'COVERART') pics.push({ picType: 3, data: bytes });
             else { const pic = parseFlacPicture(bytes); if (pic) pics.push(pic); }
           } catch (e) { /* malformed base64 — ignore this comment */ }
         }
@@ -487,7 +566,7 @@
       p += len;
     }
     const best = pickPicture(pics);
-    return best ? imageBlob(best.data, best.mime) : null;
+    return best ? imageBlob(best.data) : null;
   }
 
   // MP4 / M4A: moov → udta → meta → ilst → covr → data
@@ -503,7 +582,10 @@
       if (type === first) {
         let bs = o + hdr;
         const be = o + size;
-        if (type === 'meta' && ascii(u, bs + 8, 4) === 'hdlr') bs += 4; // iTunes-style meta is a FullBox
+        if (type === 'meta' && bs + 4 <= be) {
+          const isFullBox = (u[bs] === 0 && u[bs + 1] === 0 && u[bs + 2] === 0 && u[bs + 3] === 0) || (bs + 12 <= be && ascii(u, bs + 8, 4) === 'hdlr');
+          if (isFullBox) bs += 4;
+        }
         if (!rest.length) return [bs, be];
         const r = mp4Find(u, bs, be, rest);
         if (r) return r;
@@ -541,9 +623,10 @@
     let o = 12;
     for (let n = 0; n < 1000 && o + 8 <= file.size; n++) {
       const h = await readBytes(file, o, 8);
+      if (h.length < 8) break;
       const id = ascii(h, 0, 4).toLowerCase();
       const len = bigEndian ? u32be(h, 4) : u32le(h, 4);
-      if (id === 'id3 ') return coverFromId3(file.slice(o + 8, o + 8 + len));
+      if (id === 'id3 ') return coverFromId3(file.slice(o + 8, Math.min(file.size, o + 8 + len)));
       o += 8 + len + (len & 1);
     }
     return null;
@@ -570,11 +653,18 @@
     return null;
   }
 
+  let coverSeq = 0;
   function setCoverFromBlob(blob, source) {
+    const mySeq = ++coverSeq;
     return new Promise(resolve => {
       const url = URL.createObjectURL(blob);
       const img = new Image();
       img.onload = () => {
+        if (mySeq !== coverSeq || !(img.width > 0 && img.height > 0)) {
+          URL.revokeObjectURL(url);
+          resolve(false);
+          return;
+        }
         if (cover.url) URL.revokeObjectURL(cover.url);
         cover.url = url; cover.img = img; cover.accent = averageColor(img); cover.source = source;
         invalidate(); updateCoverUI(); resolve(true);
@@ -584,6 +674,7 @@
     });
   }
   function clearCover() {
+    coverSeq++;
     if (cover.url) URL.revokeObjectURL(cover.url);
     cover.url = null; cover.img = null; cover.source = 'none'; cover.accent = '#E8A33D';
     invalidate(); updateCoverUI();
@@ -592,7 +683,9 @@
     if (cover.custom || file === cover.audioFile) return;
     cover.audioFile = file;
     if (!file) { clearCover(); return; }
+    const mySeq = ++coverSeq;
     const blob = await extractEmbeddedCover(file);
+    if (mySeq !== coverSeq || cover.custom || cover.audioFile !== file) return;
     if (cover.audioFile !== file || cover.custom) return;
     if (blob) { if (!(await setCoverFromBlob(blob, 'embedded'))) clearCover(); }
     else clearCover();
@@ -608,7 +701,7 @@
   const BUCKETS = 56;
   let _peaks = { buf: null, data: new Float32Array(BUCKETS) };
   function getPeaks(audioBuffer) {
-    if (!audioBuffer) return _peaks.buf ? (_peaks = { buf: null, data: new Float32Array(BUCKETS) }).data : _peaks.data;
+    if (!audioBuffer || !(audioBuffer.numberOfChannels > 0)) return _peaks.buf ? (_peaks = { buf: null, data: new Float32Array(BUCKETS) }).data : _peaks.data;
     if (_peaks.buf === audioBuffer) return _peaks.data;
     const ch = audioBuffer.getChannelData(0);
     const per = Math.floor(ch.length / BUCKETS) || 1;
@@ -641,13 +734,23 @@
   }
   function drawEllipsisText(ctx, text, x, y, maxW) {
     if (!text) return;
-    if (ctx.measureText(text).width <= maxW) { ctx.fillText(text, x, y); return; }
-    let lo = 0, hi = text.length;
+    if (ctx.measureText(text).width <= maxW) {
+      ctx.save();
+      if (RTL_RE.test(text)) ctx.direction = 'rtl';
+      ctx.fillText(text, x, y);
+      ctx.restore();
+      return;
+    }
+    const chars = Array.from(text); // code-point safe (no split surrogate pairs)
+    let lo = 0, hi = chars.length;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (ctx.measureText(text.slice(0, mid) + '…').width <= maxW) lo = mid; else hi = mid - 1;
+      if (ctx.measureText(chars.slice(0, mid).join('') + '…').width <= maxW) lo = mid; else hi = mid - 1;
     }
-    ctx.fillText(text.slice(0, lo) + '…', x, y);
+    ctx.save();
+    if (RTL_RE.test(text)) ctx.direction = 'rtl';
+    ctx.fillText(chars.slice(0, lo).join('') + '…', x, y);
+    ctx.restore();
   }
 
   function bgBlurPx(W, H) { return (clamp(Number(S.bgBlur) || 0, 0, 100) / 100) * 140 * (Math.max(W, H) / 1920); }
@@ -656,6 +759,7 @@
     return (b > 0.4 ? `blur(${b.toFixed(1)}px) ` : '') + `brightness(${brightness}) saturate(${saturate})`;
   }
   function drawBlurBackdrop(ctx, W, H, img, brightness, saturate, alpha) {
+    if (!img || !(img.width > 0 && img.height > 0)) return;
     ctx.save();
     const maxDim = Math.max(W, H) * 1.45;
     const ir = img.width / img.height;
@@ -732,6 +836,42 @@
     }
     _scratch.x.clearRect(0, 0, W, h);
     return _scratch;
+  }
+
+  // Cached already-blurred bitmaps for inactive lines so steady playback/scrolling avoids re-running ctx.filter blur per frame
+  const _blurCache = new Map();
+  let _blurCacheMeta = '';
+  const MAX_BLUR_CACHE_ENTRIES = 48;
+  function getBlurredLineBitmap(W, sh, key, blurPx, drawFn) {
+    const metaKey = `${dataSrcVer}|${fontEpoch}|${W}`;
+    if (_blurCacheMeta !== metaKey) {
+      _blurCache.clear();
+      _blurCacheMeta = metaKey;
+    }
+    const hit = _blurCache.get(key);
+    if (hit && hit.width === W && hit.height === sh) {
+      // Refresh insertion order for simple LRU behavior
+      _blurCache.delete(key);
+      _blurCache.set(key, hit);
+      return hit;
+    }
+    const scr = getScratch(W, sh);
+    scr.x.save();
+    drawFn(scr.x);
+    scr.x.restore();
+    const out = document.createElement('canvas');
+    out.width = W;
+    out.height = sh;
+    const octx = out.getContext('2d');
+    octx.filter = `blur(${blurPx.toFixed(1)}px)`;
+    octx.drawImage(scr.c, 0, 0, W, sh, 0, 0, W, sh);
+    octx.filter = 'none';
+    if (_blurCache.size >= MAX_BLUR_CACHE_ENTRIES) {
+      const oldest = _blurCache.keys().next().value;
+      if (oldest !== undefined) _blurCache.delete(oldest);
+    }
+    _blurCache.set(key, out);
+    return out;
   }
 
   // ───────────────────────── Renderer ─────────────────────────
@@ -833,12 +973,16 @@
           interludeProgress = clamp(trackTime / Math.max(0.5, lines[0].start - LEAD), 0, 1);
         }
       } else {
-        const cur = lines[activeIdx], next = lines[activeIdx + 1];
+        let maxActiveEnd = lines[activeIdx].end;
+        for (let k = 0; k < activeIdx; k++) {
+          if (lines[k].end > maxActiveEnd) maxActiveEnd = lines[k].end;
+        }
+        const next = lines[activeIdx + 1];
         if (next) {
-          const gapDur = next.start - cur.end;
+          const gapDur = next.start - maxActiveEnd;
           if (gapDur > INTERLUDE_GAP) {
-            interludeAmt = easeSine((trackTime - (cur.end + 0.4)) / 0.5) * easeSine((next.start - LEAD - trackTime) / 0.45);
-            interludeProgress = clamp((trackTime - cur.end) / gapDur, 0, 1);
+            interludeAmt = easeSine((trackTime - (maxActiveEnd + 0.4)) / 0.5) * easeSine((next.start - LEAD - trackTime) / 0.45);
+            interludeProgress = clamp((trackTime - maxActiveEnd) / gapDur, 0, 1);
           }
         }
       }
@@ -907,7 +1051,8 @@
         if (lineObj.bgLines && lineObj.bgLines.length > 0) {
           const bgSize = Math.max(11, Math.round(baseLyricSize * 0.5));
           const bgRowStep = bgSize * 1.22;
-          ctx.font = `600 ${bgSize}px ${displayFont}`;
+          const bgFont = `600 ${bgSize}px ${displayFont}`;
+          ctx.font = bgFont;
           const bgs = lineObj.bgLines;
           for (let bi = 0; bi < bgs.length; bi++) {
             const bgLine = bgs[bi];
@@ -927,7 +1072,7 @@
               else vis = 1;
             }
             if (vis > 0.01) {
-              const bgRows = wrapWords(ctx, bgLine.words, maxLineW * 0.92);
+              const bgRows = wrapWords(ctx, bgLine.words, maxLineW * 0.92, bgFont);
               const bgH = bgRows.length * bgRowStep;
               const bgGap = bgSize * 0.35;
               blockH += (bgH + bgGap) * vis;
@@ -1016,104 +1161,126 @@
             ctx.restore();
           }
 
-          // Blurred inactive lines: drawn once into a scratch layer and blurred in a single pass
-          let scr = null;
+          // Blurred inactive lines: cache the already-blurred bitmap keyed by rounded blur radius
           if (!item.isCurrent && inactiveBlurPx > 0.15) {
-            const pad = Math.ceil(inactiveBlurPx * 3 + 4);
+            const qBlur = Math.round(inactiveBlurPx * 2) / 2;
+            const pad = Math.ceil(qBlur * 3 + 4);
             const top = Math.floor(cy - item.blockH / 2 - pad);
             const sh = Math.ceil(item.blockH + pad * 2);
-            scr = getScratch(W, sh);
-            scr.top = top; scr.h = sh;
-            scr.x.font = `${item.line.isBg ? 600 : 700} ${item.fSize}px ${displayFont}`;
-            scr.x.fillStyle = theme.titleColor;
-            scr.x.textAlign = 'left';
-            scr.x.textBaseline = 'middle';
-          }
+            const rowTextKey = item.rows.map(r => r.words.map(w => w.text).join('')).join('\n');
+            const bKey = [item.idx, rowTextKey, align, Math.round(padX), sh, item.line.isBg ? 1 : 0, item.fSize.toFixed(1), displayFont, theme.titleColor, item.blockH.toFixed(1), item.partH.toFixed(1), qBlur.toFixed(1)].join('|');
+            const cachedBlur = getBlurredLineBitmap(W, sh, bKey, qBlur, (sx) => {
+              sx.font = `${item.line.isBg ? 600 : 700} ${item.fSize}px ${displayFont}`;
+              sx.fillStyle = theme.titleColor;
+              sx.textAlign = 'left';
+              sx.textBaseline = 'middle';
+              let localY = pad + item.partH + rowStep / 2;
+              for (const row of item.rows) {
+                const rowIsRtl = row.words.some(w => RTL_RE.test(w.text));
+                sx.direction = rowIsRtl ? 'rtl' : 'ltr';
+                const rowLeft = alignedX(W, padX, row.width * item.wScale, align);
+                let curX = rowIsRtl ? (rowLeft + row.width * item.wScale) : rowLeft;
+                for (const w of row.words) {
+                  wordMetrics(ctx, w, item.wrapFont);
+                  const wWidth = w._cw * item.wScale;
+                  if (rowIsRtl) curX -= wWidth;
+                  sx.fillText(w.text, curX, localY);
+                  if (!rowIsRtl) curX += wWidth;
+                }
+                localY += rowStep;
+              }
+            });
+            const isPast = trackTime >= item.line.start;
+            ctx.save();
+            ctx.globalAlpha = edgeAlpha * (isPast ? (0.38 + 0.58 * item.act) : 0.32) * (item.line.isBg ? 0.85 : 1);
+            ctx.drawImage(cachedBlur, 0, 0, W, sh, 0, top, W, sh);
+            ctx.restore();
+            rowY += rowStep * item.rows.length;
+          } else {
+            for (const row of item.rows) {
+              const rowIsRtl = row.words.some(w => RTL_RE.test(w.text));
+              ctx.font = `${item.line.isBg ? 600 : 700} ${item.fSize}px ${displayFont}`;
+              ctx.save();
+              ctx.direction = rowIsRtl ? 'rtl' : 'ltr';
+              const rowLeft = alignedX(W, padX, row.width * item.wScale, align);
+              let curX = rowIsRtl ? (rowLeft + row.width * item.wScale) : rowLeft;
 
-          for (const row of item.rows) {
-            ctx.font = `${item.line.isBg ? 600 : 700} ${item.fSize}px ${displayFont}`;
-            let curX = alignedX(W, padX, row.width * item.wScale, align);
+              for (const w of row.words) {
+                wordMetrics(ctx, w, item.wrapFont);
+                const wWidth = w._cw * item.wScale;
+                const trimmedW = w._ct * item.wScale;
+                if (rowIsRtl) curX -= wWidth;
 
-            for (const w of row.words) {
-              wordMetrics(ctx, w, item.wrapFont);
-              const wWidth = w._cw * item.wScale;
-              const trimmedW = w._ct * item.wScale;
-
-              if (!item.isCurrent) {
-                if (scr) {
-                  scr.x.fillText(w.text, curX, rowY - scr.top);
-                } else {
+                if (!item.isCurrent) {
                   const isPast = trackTime >= item.line.start;
                   ctx.save();
                   ctx.globalAlpha = edgeAlpha * (isPast ? (0.38 + 0.58 * item.act) : 0.32) * (item.line.isBg ? 0.85 : 1);
                   ctx.fillStyle = theme.titleColor;
                   ctx.fillText(w.text, curX, rowY);
                   ctx.restore();
-                }
-              } else {
-                if (!S.wordHighlight) {
-                  ctx.save();
-                  ctx.globalAlpha = edgeAlpha;
-                  ctx.fillStyle = theme.titleColor;
-                  ctx.fillText(w.text, curX, rowY);
-                  ctx.restore();
-                  curX += wWidth;
-                  continue;
-                }
-                const wDur = Math.max(0.04, w.end - w.start);
-                const wProg = clamp((trackTime - w.start) / wDur, 0, 1);
-                const isSinging = (trackTime >= w.start && trackTime <= w.end);
-                const isSung = (trackTime > w.end);
-
-                let liftY = 0, popScale = 1;
-                if (isSinging) {
-                  const env = Math.sin(wProg * Math.PI);
-                  liftY = -item.fSize * 0.075 * env;
-                  popScale = 1 + 0.05 * env;
-                } else if (isSung) {
-                  const settle = clamp((trackTime - w.end) / 0.18, 0, 1);
-                  popScale = 1 + 0.012 * (1 - settle);
-                }
-
-                ctx.save();
-                const cx = curX + trimmedW / 2;
-                ctx.translate(cx, rowY + liftY);
-                ctx.scale(popScale, popScale);
-                ctx.translate(-cx, -(rowY + liftY));
-
-                ctx.globalAlpha = edgeAlpha * (isSung ? 0.96 : 0.34);
-                ctx.fillStyle = theme.titleColor;
-                ctx.fillText(w.text, curX, rowY + liftY);
-
-                if (isSung || isSinging) {
-                  ctx.save();
-                  if (isSinging) {
-                    const glowPad = Math.max(18, item.fSize * 0.55);
-                    const sweepRight = curX + trimmedW * easeOutCubic(wProg) + glowPad * 0.45;
-                    ctx.beginPath();
-                    ctx.rect(curX - glowPad, rowY + liftY - item.fSize * 1.3, (sweepRight - (curX - glowPad)), item.fSize * 2.6);
-                    ctx.clip();
+                } else {
+                  if (!S.wordHighlight) {
+                    ctx.save();
+                    ctx.globalAlpha = edgeAlpha;
+                    ctx.fillStyle = theme.titleColor;
+                    ctx.fillText(w.text, curX, rowY);
+                    ctx.restore();
+                    if (!rowIsRtl) curX += wWidth;
+                    continue;
                   }
-                  ctx.globalAlpha = edgeAlpha;
-                  ctx.fillStyle = isSinging ? accent : theme.titleColor;
-                  if (isSinging) { ctx.shadowColor = hexToRgba(accent, 0.36); ctx.shadowBlur = item.fSize * 0.18; }
+                  const wDur = Math.max(0.04, w.end - w.start);
+                  const wProg = clamp((trackTime - w.start) / wDur, 0, 1);
+                  const isSinging = (trackTime >= w.start && trackTime <= w.end);
+                  const isSung = (trackTime > w.end);
+
+                  let liftY = 0, popScale = 1;
+                  if (isSinging) {
+                    const env = Math.sin(wProg * Math.PI);
+                    liftY = -item.fSize * 0.075 * env;
+                    popScale = 1 + 0.05 * env;
+                  } else if (isSung) {
+                    const settle = clamp((trackTime - w.end) / 0.18, 0, 1);
+                    popScale = 1 + 0.012 * (1 - settle);
+                  }
+
+                  ctx.save();
+                  const cx = rowIsRtl ? (curX + wWidth - trimmedW / 2) : (curX + trimmedW / 2);
+                  ctx.translate(cx, rowY + liftY);
+                  ctx.scale(popScale, popScale);
+                  ctx.translate(-cx, -(rowY + liftY));
+
+                  ctx.globalAlpha = edgeAlpha * (isSung ? 0.96 : 0.34);
+                  ctx.fillStyle = theme.titleColor;
                   ctx.fillText(w.text, curX, rowY + liftY);
+
+                  if (isSung || isSinging) {
+                    ctx.save();
+                    if (isSinging) {
+                      const glowPad = Math.max(18, item.fSize * 0.55);
+                      ctx.beginPath();
+                      if (rowIsRtl) {
+                        const glyphRight = curX + wWidth;
+                        const sweepLeft = glyphRight - trimmedW * easeOutCubic(wProg) - glowPad * 0.45;
+                        ctx.rect(sweepLeft, rowY + liftY - item.fSize * 1.3, (glyphRight + glowPad) - sweepLeft, item.fSize * 2.6);
+                      } else {
+                        const sweepRight = curX + trimmedW * easeOutCubic(wProg) + glowPad * 0.45;
+                        ctx.rect(curX - glowPad, rowY + liftY - item.fSize * 1.3, (sweepRight - (curX - glowPad)), item.fSize * 2.6);
+                      }
+                      ctx.clip();
+                    }
+                    ctx.globalAlpha = edgeAlpha;
+                    ctx.fillStyle = isSinging ? accent : theme.titleColor;
+                    if (isSinging) { ctx.shadowColor = hexToRgba(accent, 0.36); ctx.shadowBlur = item.fSize * 0.18; }
+                    ctx.fillText(w.text, curX, rowY + liftY);
+                    ctx.restore();
+                  }
                   ctx.restore();
                 }
-                ctx.restore();
+                if (!rowIsRtl) curX += wWidth;
               }
-              curX += wWidth;
+              ctx.restore();
+              rowY += rowStep;
             }
-            rowY += rowStep;
-          }
-
-          if (scr) {
-            const isPast = trackTime >= item.line.start;
-            ctx.save();
-            ctx.filter = `blur(${inactiveBlurPx.toFixed(1)}px)`;
-            ctx.globalAlpha = edgeAlpha * (isPast ? (0.38 + 0.58 * item.act) : 0.32) * (item.line.isBg ? 0.85 : 1);
-            ctx.drawImage(scr.c, 0, 0, W, scr.h, 0, scr.top, W, scr.h);
-            ctx.restore();
           }
 
           // Background vocals attached to this line (auto show / hide, never blurred)
@@ -1126,17 +1293,22 @@
               ctx.font = `600 ${bgItem.bgSize}px ${displayFont}`;
 
               for (const bgRow of bgItem.bgRows) {
-                let bx = alignedX(W, padX, bgRow.width, align);
+                const bgRowIsRtl = bgRow.words.some(w => RTL_RE.test(w.text));
+                ctx.save();
+                ctx.direction = bgRowIsRtl ? 'rtl' : 'ltr';
+                const bgRowLeft = alignedX(W, padX, bgRow.width, align);
+                let bx = bgRowIsRtl ? (bgRowLeft + bgRow.width) : bgRowLeft;
                 const by = bgY + slideOffset;
                 for (const bw of bgRow.words) {
                   const bwWidth = ctx.measureText(bw.text).width;
+                  if (bgRowIsRtl) bx -= bwWidth;
                   if (!S.wordHighlight) {
                     ctx.save();
                     ctx.globalAlpha = bgAlphaBase * 0.85;
                     ctx.fillStyle = theme.titleColor;
                     ctx.fillText(bw.text, bx, by);
                     ctx.restore();
-                    bx += bwWidth;
+                    if (!bgRowIsRtl) bx += bwWidth;
                     continue;
                   }
                   const bTrimmedW = ctx.measureText(bw.text.replace(/\s+$/, '')).width;
@@ -1151,7 +1323,7 @@
                     bScale = 1 + 0.04 * env;
                   }
                   ctx.save();
-                  const bcx = bx + bTrimmedW / 2;
+                  const bcx = bgRowIsRtl ? (bx + bwWidth - bTrimmedW / 2) : (bx + bTrimmedW / 2);
                   ctx.translate(bcx, by + bLift);
                   ctx.scale(bScale, bScale);
                   ctx.translate(-bcx, -(by + bLift));
@@ -1164,9 +1336,15 @@
                     ctx.save();
                     if (bSinging) {
                       const bGlowPad = Math.max(12, bgItem.bgSize * 0.55);
-                      const sweepRight = bx + bTrimmedW * easeOutCubic(bwProg) + bGlowPad * 0.45;
                       ctx.beginPath();
-                      ctx.rect(bx - bGlowPad, by + bLift - bgItem.bgSize * 1.3, (sweepRight - (bx - bGlowPad)), bgItem.bgSize * 2.6);
+                      if (bgRowIsRtl) {
+                        const bGlyphRight = bx + bwWidth;
+                        const bSweepLeft = bGlyphRight - bTrimmedW * easeOutCubic(bwProg) - bGlowPad * 0.45;
+                        ctx.rect(bSweepLeft, by + bLift - bgItem.bgSize * 1.3, (bGlyphRight + bGlowPad) - bSweepLeft, bgItem.bgSize * 2.6);
+                      } else {
+                        const sweepRight = bx + bTrimmedW * easeOutCubic(bwProg) + bGlowPad * 0.45;
+                        ctx.rect(bx - bGlowPad, by + bLift - bgItem.bgSize * 1.3, (sweepRight - (bx - bGlowPad)), bgItem.bgSize * 2.6);
+                      }
                       ctx.clip();
                     }
                     ctx.globalAlpha = bgAlphaBase * 0.94;
@@ -1176,8 +1354,9 @@
                     ctx.restore();
                   }
                   ctx.restore();
-                  bx += bwWidth;
+                  if (!bgRowIsRtl) bx += bwWidth;
                 }
+                ctx.restore();
                 bgY += bgItem.bgRowStep;
               }
               bgY -= bgItem.bgRowStep / 2;
@@ -1237,8 +1416,8 @@
   // ───────────────────────── Controller ─────────────────────────
   let overlay, stage, canvas, c2d;
   let isOpen = false, rafId = 0, needsDraw = true, rev = 0, lastKey = '';
-  let data = [], dataSrcRef = null, dataSrcLen = -1, tGlobalFrozen = 0;
-  let uiTimer = 0, seeking = false, prevFocus = null, lastPlayIcon = null, lastTimeText = '';
+  let data = [], dataSrcRef = null, dataSrcLen = -1, dataSrcVer = -1, tGlobalFrozen = 0;
+  let uiTimer = 0, seeking = false, suppressNextClick = false, prevFocus = null, lastPlayIcon = null, lastTimeText = '';
   const MAX_CANVAS_DIM = 4096;
   const dpr = () => Math.min(3, window.devicePixelRatio || 1);
 
@@ -1264,6 +1443,19 @@
       fsResizeTimers.push(setTimeout(() => { if (isOpen) resize(true); }, ms));
     });
   }
+  function getDurationMs(b) {
+    if (!b) return 0;
+    if (b.duration > 0) return b.duration;
+    let maxEnd = 0;
+    if (Array.isArray(b.lines)) {
+      for (let i = 0; i < b.lines.length; i++) {
+        const e = Number(b.lines[i] && b.lines[i].endMs);
+        if (Number.isFinite(e) && e > maxEnd) maxEnd = e;
+      }
+    }
+    return maxEnd > 0 ? maxEnd + 2000 : 0;
+  }
+
   function stageRectSize() {
     const docEl = document.documentElement;
     const vv = window.visualViewport;
@@ -1282,20 +1474,6 @@
       unzoomedVv ? Math.round(vv.height) : 0,
       inStageFs ? Math.round(r.height || 0) : 0
     );
-    if (inStageFs) {
-      const ow = window.outerWidth || 0, oh = window.outerHeight || 0;
-      const dprVal = window.devicePixelRatio || 1;
-      const sw = (window.screen && window.screen.width) || 0;
-      const sh = (window.screen && window.screen.height) || 0;
-      if (ow > 0 && oh > h && Math.abs(ow - w) <= 4) {
-        h = Math.max(h, oh);
-      }
-      if (sw > 0 && sh > h && Math.abs(sw - w) <= 4) {
-        h = Math.max(h, sh);
-      } else if (sw > 0 && sh > 0 && dprVal > 0 && Math.abs(Math.round(sw / dprVal) - w) <= 4) {
-        h = Math.max(h, Math.round(sh / dprVal));
-      }
-    }
     if ((w <= 0 || h <= 0) && stage) {
       if (w <= 0) w = r.width || stage.clientWidth || 0;
       if (h <= 0) h = r.height || stage.clientHeight || 0;
@@ -1352,21 +1530,30 @@
     const b = ctxBridge();
     if (!b || !c2d || !canvas.width || !canvas.height) return;
 
-    if (b.lines !== dataSrcRef || b.lines.length !== dataSrcLen) {
-      dataSrcRef = b.lines; dataSrcLen = b.lines.length;
+    const ver = typeof b.linesVersion === 'number' ? b.linesVersion : -1;
+    if (b.lines !== dataSrcRef || b.lines.length !== dataSrcLen || ver !== dataSrcVer) {
+      dataSrcRef = b.lines; dataSrcLen = b.lines.length; dataSrcVer = ver;
       data = buildData(b.lines); invalidate();
     }
     syncEmbeddedCover(b.lastAudioFile || null);
 
     const ms = trackMs(b);
-    const dur = b.duration > 0 ? b.duration : (b.lines.length ? b.lines[b.lines.length - 1].endMs + 2000 : 0);
+    const dur = getDurationMs(b);
     const playing = !!b.isPlaying;
 
     // Controls state
     const icon = playing ? 'fa-pause' : 'fa-play';
-    if (icon !== lastPlayIcon) { $('lp-play').innerHTML = `<i class="fas ${icon}"></i>`; lastPlayIcon = icon; }
+    if (icon !== lastPlayIcon) {
+      const playBtn = $('lp-play');
+      if (playBtn) {
+        playBtn.innerHTML = `<i class="fas ${icon}"></i>`;
+        playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+        playBtn.title = playing ? 'Pause (Space)' : 'Play (Space)';
+      }
+      lastPlayIcon = icon;
+    }
     const tt = `${fmtTime(ms / 1000)} / ${fmtTime(dur / 1000)}`;
-    if (tt !== lastTimeText) { $('lp-time').textContent = tt; lastTimeText = tt; }
+    if (tt !== lastTimeText) { const te = $('lp-time'); if (te) te.textContent = tt; lastTimeText = tt; }
 
     const key = Math.round(ms) + '|' + canvas.width + 'x' + canvas.height + '|' + rev;
     if (!force && !playing && !needsDraw && key === lastKey) return;
@@ -1388,8 +1575,7 @@
   function frame() {
     if (!isOpen) return;
     rafId = requestAnimationFrame(frame);
-    const { w, h } = stageRectSize();
-    if (Math.round(w * 100) !== lastCW || Math.round(h * 100) !== lastCH || dpr() !== lastDpr) resize(false);
+    if (dpr() !== lastDpr) resize(false);
     drawCurrentFrame(false);
   }
 
@@ -1419,7 +1605,12 @@
   function syncFsButtonUI() {
     const on = !!nativeFsEl();
     const btn = $('lp-fs-btn');
-    if (btn) { btn.innerHTML = `<i class="fas ${on ? 'fa-compress' : 'fa-expand'}"></i>`; btn.title = on ? 'Exit fullscreen' : 'Fullscreen'; }
+    if (btn) {
+      btn.innerHTML = `<i class="fas ${on ? 'fa-compress' : 'fa-expand'}"></i>`;
+      const lbl = on ? 'Exit fullscreen' : 'Fullscreen';
+      btn.title = lbl;
+      btn.setAttribute('aria-label', lbl);
+    }
   }
   function enterNativeFs() {
     const req = stage && (stage.requestFullscreen || stage.webkitRequestFullscreen);
@@ -1500,7 +1691,9 @@
     stage.classList.add('lp-ui');
     clearTimeout(uiTimer);
     uiTimer = setTimeout(() => {
-      if (!$('lp-settings').classList.contains('open') && !seeking) stage.classList.remove('lp-ui');
+      const ae = document.activeElement;
+      const focusInControls = ae && stage.contains(ae) && ae !== stage && !!(ae.closest('.lp-controls, .lp-topright, .lp-settings'));
+      if (!$('lp-settings').classList.contains('open') && !seeking && !focusInControls) stage.classList.remove('lp-ui');
     }, 2800);
   }
 
@@ -1557,8 +1750,11 @@
     overlay.hidden = true;
     overlay.setAttribute('aria-hidden', 'true');
     document.documentElement.classList.remove('lp-open');
+    // Release large offscreen buffers and lyric references when closed
+    _backdrop = null; _layer = null; _scratch = null; _blurCache.clear(); _blurCacheMeta = '';
+    data = []; dataSrcRef = null; dataSrcLen = -1; dataSrcVer = -1;
     if (typeof window.flushPendingTimelineResize === 'function') window.flushPendingTimelineResize();
-    if (prevFocus && prevFocus.focus) { try { prevFocus.focus({ preventScroll: true }); } catch (e) {} }
+    if (prevFocus && prevFocus.focus && document.contains(prevFocus)) { try { prevFocus.focus({ preventScroll: true }); } catch (e) {} }
   }
   function beginOverlayFadeOut() {
     if (isOpen) return;
@@ -1626,8 +1822,9 @@
     const f = layout.footer, b = ctxBridge();
     if (!f || !b) return;
     const r = canvas.getBoundingClientRect();
+    if (!(r.width > 0)) return;
     const px = (e.clientX - r.left) * (canvas.width / r.width);
-    const dur = b.duration > 0 ? b.duration : (b.lines.length ? b.lines[b.lines.length - 1].endMs + 2000 : 0);
+    const dur = getDurationMs(b);
     if (dur <= 0 || typeof window.seekMs !== 'function') return;
     window.seekMs(clamp((px - f.tx) / f.tw, 0, 1) * dur);
     invalidate();
@@ -1636,6 +1833,7 @@
     const f = layout.footer;
     if (!f) return false;
     const r = canvas.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return false;
     const sx = canvas.width / r.width, sy = canvas.height / r.height;
     const x = (e.clientX - r.left) * sx, y = (e.clientY - r.top) * sy;
     return x >= f.x0 && x <= f.x1 && y >= f.y0 && y <= f.y1;
@@ -1668,12 +1866,13 @@
         const btn = e.target.closest('button[data-value]');
         if (!btn) return;
         const key = group.dataset.key, v = btn.dataset.value;
+        if (!Object.prototype.hasOwnProperty.call(DEFAULTS, key)) return;
         S[key] = typeof DEFAULTS[key] === 'boolean' ? (v === 'on') : v;
         saveSettings(); syncSettingsUI(); invalidate();
       });
     });
     $('lp-bgblur').addEventListener('input', e => {
-      S.bgBlur = parseInt(e.target.value, 10) || 0;
+      S.bgBlur = clamp(parseInt(e.target.value, 10) || 0, 0, 100);
       $('lp-bgblur-val').textContent = S.bgBlur + '%';
       saveSettings(); invalidate();
     });
@@ -1703,8 +1902,19 @@
       const f = e.target.files && e.target.files[0];
       e.target.value = '';
       if (!f) return;
+      if (f.size > MAX_COVER_BYTES) {
+        if (typeof window.showToast === 'function') window.showToast('Cover image is too large (max 15 MB).', 'warning');
+        return;
+      }
+      if (!/^image\/(jpeg|png|gif|webp|bmp)$/i.test(f.type || '')) {
+        if (typeof window.showToast === 'function') window.showToast('Please select a JPEG, PNG, GIF, WEBP, or BMP image.', 'warning');
+        return;
+      }
       cover.custom = true;
-      if (!(await setCoverFromBlob(f, 'custom'))) cover.custom = false;
+      if (!(await setCoverFromBlob(f, 'custom'))) {
+        cover.custom = false;
+        if (typeof window.showToast === 'function') window.showToast('Could not load cover image.', 'error');
+      }
     });
     $('lp-cover-remove').addEventListener('click', () => {
       cover.custom = false;
@@ -1724,7 +1934,11 @@
       PERSIST_KEYS.forEach(k => S[k] = DEFAULTS[k]);
       S.offset = 0; saveSettings(); syncSettingsUI(); invalidate();
     });
-    $('lp-settings-close').addEventListener('click', () => { $('lp-settings').classList.remove('open'); showUI(); });
+    $('lp-settings-close').addEventListener('click', () => {
+      $('lp-settings').classList.remove('open');
+      if ($('lp-settings-btn')) $('lp-settings-btn').focus({ preventScroll: true });
+      showUI();
+    });
   }
 
   // ───────────────────────── Init ─────────────────────────
@@ -1746,6 +1960,8 @@
     $('lp-fs-btn').addEventListener('click', toggleNativeFs);
     $('lp-settings-btn').addEventListener('click', () => { $('lp-settings').classList.toggle('open'); showUI(); });
     $('lp-play').addEventListener('click', () => { if (typeof window.togglePlay === 'function') window.togglePlay(); showUI(); });
+    const lpStopBtn = $('lp-stop');
+    if (lpStopBtn) lpStopBtn.addEventListener('click', () => { if (typeof window.stopPlay === 'function') window.stopPlay(); invalidate(); showUI(); });
     $('lp-prev').addEventListener('click', () => { if (typeof window.jumpLines === 'function') window.jumpLines(-1); invalidate(); showUI(); });
     $('lp-next').addEventListener('click', () => { if (typeof window.jumpLines === 'function') window.jumpLines(1); invalidate(); showUI(); });
     wireSettings();
@@ -1756,6 +1972,7 @@
     canvas.addEventListener('pointerdown', e => {
       if (inFooter(e)) {
         seeking = true;
+        suppressNextClick = true;
         try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
         seekFromPointer(e); showUI();
       }
@@ -1765,6 +1982,7 @@
     canvas.addEventListener('pointerup', endSeek);
     canvas.addEventListener('pointercancel', endSeek);
     canvas.addEventListener('click', e => {
+      if (suppressNextClick) { suppressNextClick = false; return; }
       if (inFooter(e)) return;
       if ($('lp-settings').classList.contains('open')) { $('lp-settings').classList.remove('open'); showUI(); return; }
       const wasHidden = !stage.classList.contains('lp-ui');
@@ -1780,23 +1998,51 @@
     // Keyboard: while the preview is open it owns the keyboard (so editor shortcuts can't edit lyrics behind it)
     document.addEventListener('keydown', e => {
       if (!isOpen) return;
-      const tag = (e.target && e.target.tagName) || '';
-      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      const target = e.target;
+      const tag = (target && target.tagName) || '';
+      const typing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!(target && target.isContentEditable);
       if (e.key === 'Escape') {
         e.stopImmediatePropagation(); e.preventDefault();
-        if ($('lp-settings').classList.contains('open')) $('lp-settings').classList.remove('open');
-        else closePreview();
+        if ($('lp-settings').classList.contains('open')) {
+          $('lp-settings').classList.remove('open');
+          if ($('lp-settings-btn')) $('lp-settings-btn').focus({ preventScroll: true });
+        } else closePreview();
         return;
       }
-      if (typing) { e.stopPropagation(); return; }
-      if (e.ctrlKey || e.metaKey || e.altKey) return; // let browser shortcuts (reload, devtools...) work
+      if (e.key === 'Tab') {
+        // Focus trap inside overlay
+        const focusables = Array.from(overlay.querySelectorAll('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'))
+          .filter(el => !el.disabled && el.offsetParent !== null);
+        if (focusables.length > 0) {
+          const first = focusables[0], last = focusables[focusables.length - 1];
+          if (e.shiftKey && (document.activeElement === first || !overlay.contains(document.activeElement))) {
+            e.preventDefault(); last.focus();
+          } else if (!e.shiftKey && (document.activeElement === last || !overlay.contains(document.activeElement))) {
+            e.preventDefault(); first.focus();
+          }
+        }
+        return;
+      }
+      if (typing) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) {
+        // Block editor-mutating shortcuts from firing behind the preview while preserving browser shortcuts
+        const mk = (e.key || '').toLowerCase();
+        if (e.altKey && (mk === 'n' || mk === 'p')) { e.preventDefault(); e.stopImmediatePropagation(); }
+        else if ((e.ctrlKey || e.metaKey) && (['z', 'y', '[', ']', '{', '}', 'e', 'f', 's', 'o'].includes(mk) || e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+          e.preventDefault(); e.stopImmediatePropagation();
+        }
+        return;
+      }
+      const onInteractive = tag === 'BUTTON' || tag === 'A' || (target && target.getAttribute && target.getAttribute('role') === 'button');
+      if (e.key === ' ' && onInteractive) return;
       e.stopImmediatePropagation();
       const k = e.key.toLowerCase();
       const b = ctxBridge();
       if (e.key === ' ' || k === 'k') { e.preventDefault(); if (typeof window.togglePlay === 'function') window.togglePlay(); }
+      else if (k === 'x') { e.preventDefault(); if (typeof window.stopPlay === 'function') window.stopPlay(); invalidate(); }
       else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault();
-        if (b && typeof window.seekMs === 'function') window.seekMs(clamp(trackMs(b) + (e.key === 'ArrowLeft' ? -5000 : 5000), 0, b.duration || 0));
+        if (b && typeof window.seekMs === 'function') window.seekMs(clamp(trackMs(b) + (e.key === 'ArrowLeft' ? -5000 : 5000), 0, getDurationMs(b)));
         invalidate();
       }
       else if (e.key === 'ArrowUp') { e.preventDefault(); if (typeof window.jumpLines === 'function') window.jumpLines(-1); invalidate(); }
