@@ -1,4 +1,4 @@
-/* ── Local API Transcribe (Cohere Transcribe 2 & WhisperX) + Line Break Formatter ── */
+/* ── Local API Transcribe (Cohere Transcribe 2, WhisperX & speech.cpp) + Line Break Formatter ── */
 
 /* Quick Transcribe button right next to #btn-hotfix (text shown on screens > 1440px) */
 #btn-quick-transcribe {
@@ -126,6 +126,7 @@
 /* Provider segmented switch */
 .tr-seg {
     display: inline-flex;
+    flex-wrap: wrap;
     gap: 3px;
     padding: 3px;
     border-radius: 7px;
@@ -364,6 +365,93 @@
     font-size: 11px;
     color: var(--text-muted);
     line-height: 1.45;
+}
+.tr-code-inline {
+    font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border);
+    color: var(--text-main);
+}
+.tr-server-info {
+    margin-top: 5px;
+    padding: 6px 8px;
+    border-radius: 5px;
+    background: rgba(255, 107, 0, 0.07);
+    border: 1px solid rgba(255, 107, 0, 0.25);
+    font-size: 11px;
+    line-height: 1.4;
+    color: var(--text-main);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    align-items: center;
+}
+.tr-server-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 10px;
+    font-weight: 600;
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    background: rgba(74, 222, 128, 0.12);
+    border: 1px solid rgba(74, 222, 128, 0.32);
+    color: #bbf7d0;
+}
+.tr-server-tag.muted {
+    background: rgba(255, 255, 255, 0.05);
+    border-color: var(--border);
+    color: var(--text-muted);
+}
+.tr-cmd-box {
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--bg-dark);
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.tr-cmd-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+}
+.tr-cmd-copy {
+    border: 1px solid var(--border);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-muted);
+    border-radius: 4px;
+    padding: 1px 6px;
+    font-size: 10.5px;
+    font-family: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    transition: border-color 0.12s, color 0.12s, background 0.12s;
+}
+.tr-cmd-copy:hover {
+    border-color: var(--accent);
+    color: var(--text-main);
+    background: rgba(255, 107, 0, 0.1);
+}
+.tr-cmd-code {
+    font-family: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+    font-size: 10.5px;
+    color: var(--text-main);
+    line-height: 1.4;
+    word-break: break-all;
+    user-select: all;
+}
+.tr-https-active {
+    color: #fde68a;
 }
 
 /* Audio Source Card */

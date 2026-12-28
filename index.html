@@ -63,8 +63,8 @@
                     <div class="dropdown-item" id="tool-lyrics-preview" title="Shortcut: V"><i class="fas fa-display"></i> Full Lyrics Preview (Fullscreen)</div>
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Transcription & Line Breaks</div>
-                    <div class="dropdown-item" id="tool-transcribe-api" style="color: var(--accent-text); font-weight: 600;" title="Transcribe or force-align audio using local Cohere Transcribe 2 or WhisperX API, with live preview and line-break rules"><i class="fas fa-microphone"></i> Transcribe / Align (Local API)...</div>
-                    <div class="dropdown-item" id="tool-import-raw-json" title="Paste or load Raw JSON output from Cohere Transcribe 2 or WhisperX Local to preview and format lines before loading"><i class="fas fa-file-code"></i> Import Raw JSON (Cohere / WhisperX)...</div>
+                    <div class="dropdown-item" id="tool-transcribe-api" style="color: var(--accent-text); font-weight: 600;" title="Transcribe or force-align audio using local Cohere Transcribe 2, WhisperX, or speech.cpp API, with live preview and line-break rules"><i class="fas fa-microphone"></i> Transcribe / Align (Local API)...</div>
+                    <div class="dropdown-item" id="tool-import-raw-json" title="Paste or load Raw JSON output from Cohere Transcribe 2, WhisperX Local, or speech.cpp to preview and format lines before loading"><i class="fas fa-file-code"></i> Import Raw JSON (Cohere / WhisperX / speech.cpp)...</div>
                     <div class="dropdown-item" id="tool-line-break-settings" title="Re-format loaded lyrics using Line Pause, Max Words / Line, Break at &quot;.&quot;, and Break at &quot;,&quot; with optional preview"><i class="fas fa-text-height"></i> Line Break & Pause Formatter...</div>
                     <div class="dropdown-item" id="tool-break-at-dot" title="Quickly split lines after sentence-ending punctuation (. ! ? … 。！？)"><i class="fas fa-scissors"></i> Quick Break at "."</div>
                     <div class="dropdown-item" id="tool-break-at-comma" title="Quickly split lines after clause punctuation (, ; : ，、；：)"><i class="fas fa-scissors"></i> Quick Break at ","</div>
@@ -144,7 +144,7 @@
             <!-- Hot Fix (one-click) -->
             <button type="button" class="btn tool-btn" id="btn-hotfix" title="Hot Fix: compact whitespace + remove empty + trim overlaps + fill gaps"><i class="fas fa-bolt"></i> <span>Hot Fix</span></button>
             <!-- Quick Transcribe (right of Hot Fix; text shown on screens > 1440px) -->
-            <button type="button" class="btn tool-btn" id="btn-quick-transcribe" title="Quick Transcribe (Local API: Cohere / WhisperX) (B)" aria-label="Quick Transcribe"><i class="fas fa-microphone"></i> <span>Transcribe</span></button>
+            <button type="button" class="btn tool-btn" id="btn-quick-transcribe" title="Quick Transcribe (Local API: Cohere / WhisperX / speech.cpp) (B)" aria-label="Quick Transcribe"><i class="fas fa-microphone"></i> <span>Transcribe</span></button>
         </div>
         <div class="toolbar-center" aria-hidden="true"></div>
         <div class="toolbar-right">
@@ -1250,7 +1250,7 @@
         </div>
     </div>
 
-    <!-- Local API Transcribe & Forced Align Modal (Cohere Transcribe 2 & WhisperX) -->
+    <!-- Local API Transcribe & Forced Align Modal (Cohere Transcribe 2, WhisperX & speech.cpp) -->
     <div class="modal-overlay" id="transcribe-modal" style="display:none">
         <div class="modal-box tr-modal-box" role="dialog" aria-modal="true" aria-labelledby="tr-modal-title">
             <div class="tr-modal-head">
@@ -1259,6 +1259,7 @@
                     <div class="tr-seg" role="tablist" aria-label="Transcription provider">
                         <button type="button" class="tr-seg-btn active" id="tr-prov-cohere" role="tab" aria-selected="true">Cohere Transcribe 2</button>
                         <button type="button" class="tr-seg-btn" id="tr-prov-whisperx" role="tab" aria-selected="false">WhisperX Local</button>
+                        <button type="button" class="tr-seg-btn" id="tr-prov-speechcpp" role="tab" aria-selected="false">speech.cpp</button>
                     </div>
                 </div>
                 <div class="tr-head-right">
@@ -1327,6 +1328,39 @@
                                         <option value="large-v3">large-v3</option>
                                         <option value="turbo">turbo</option>
                                     </select>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- speech.cpp Connection -->
+                        <div id="tr-conn-speechcpp" class="tr-hidden">
+                            <div class="tr-field" style="margin-bottom:8px;">
+                                <label for="tr-sc-url">API Base URL <span style="font-weight:400; opacity:0.7;">(speech serve)</span></label>
+                                <input type="text" id="tr-sc-url" class="tr-input tr-mono" value="http://127.0.0.1:8080" spellcheck="false" placeholder="http://127.0.0.1:8080">
+                            </div>
+                            <div class="tr-field" style="margin-bottom:8px;">
+                                <label for="tr-sc-key">API Key <span style="font-weight:400; opacity:0.7;">(optional Bearer for proxy)</span></label>
+                                <input type="password" id="tr-sc-key" class="tr-input tr-mono" placeholder="Leave blank for local speech serve" autocomplete="new-password" spellcheck="false">
+                                <div class="tr-hint" style="margin-top:4px;">Key is not saved in browser storage.</div>
+                            </div>
+                            <div class="tr-field">
+                                <label for="tr-sc-model">Recognition Model <span style="font-weight:400; opacity:0.7;">(GET /v1/models)</span></label>
+                                <div class="tr-row-inline">
+                                    <select id="tr-sc-model" class="tr-select">
+                                        <option value="">Auto (server active model)</option>
+                                    </select>
+                                    <button type="button" class="btn tr-btn-sm" id="tr-sc-refresh" title="Refresh active models from /v1/models" aria-label="Refresh speech.cpp models"><i class="fas fa-sync-alt"></i></button>
+                                </div>
+                                <div class="tr-server-info tr-hidden" id="tr-sc-server-info"></div>
+                                <div class="tr-cmd-box" style="margin-top:6px;">
+                                    <div class="tr-cmd-head">
+                                        <span>Start server (with CORS):</span>
+                                        <button type="button" class="tr-cmd-copy" id="tr-sc-copy-cmd" title="Copy speech serve command" aria-label="Copy speech serve command"><i class="fas fa-copy"></i> Copy</button>
+                                    </div>
+                                    <code class="tr-cmd-code" id="tr-sc-cmd">speech serve cohere-transcribe-2.0-nano silero-vad --cors-origin "*"</code>
+                                </div>
+                                <div class="tr-hint" id="tr-sc-https-note" style="margin-top:5px;">
+                                    <b>HTTPS → local HTTP:</b> use <code class="tr-code-inline">127.0.0.1</code>, allow browser <b>Local network</b> prompt (Chrome/Edge), disable <b>Brave Shields</b> (Safari blocks HTTP on HTTPS).
                                 </div>
                             </div>
                         </div>
@@ -1536,6 +1570,128 @@
                             </div>
                         </div>
 
+                        <!-- speech.cpp Params -->
+                        <div id="tr-params-speechcpp" class="tr-hidden" style="display:flex; flex-direction:column; gap:9px;">
+                            <div class="tr-row-2">
+                                <div class="tr-field">
+                                    <label for="tr-sc-lang">Language</label>
+                                    <select id="tr-sc-lang" class="tr-select">
+                                        <option value="auto">Auto-detect</option>
+                                        <option value="en">English (en)</option>
+                                        <option value="ja">Japanese (ja)</option>
+                                        <option value="zh">Chinese (zh)</option>
+                                        <option value="yue">Cantonese (yue)</option>
+                                        <option value="ko">Korean (ko)</option>
+                                        <option value="id">Indonesian (id)</option>
+                                        <option value="ms">Malay (ms)</option>
+                                        <option value="th">Thai (th)</option>
+                                        <option value="vi">Vietnamese (vi)</option>
+                                        <option value="fil">Filipino (fil)</option>
+                                        <option value="ar">Arabic (ar)</option>
+                                        <option value="hi">Hindi (hi)</option>
+                                        <option value="fa">Persian (fa)</option>
+                                        <option value="tr">Turkish (tr)</option>
+                                        <option value="ru">Russian (ru)</option>
+                                        <option value="uk">Ukrainian (uk)</option>
+                                        <option value="de">German (de)</option>
+                                        <option value="fr">French (fr)</option>
+                                        <option value="es">Spanish (es)</option>
+                                        <option value="pt">Portuguese (pt)</option>
+                                        <option value="it">Italian (it)</option>
+                                        <option value="nl">Dutch (nl)</option>
+                                        <option value="pl">Polish (pl)</option>
+                                        <option value="cs">Czech (cs)</option>
+                                        <option value="sv">Swedish (sv)</option>
+                                        <option value="da">Danish (da)</option>
+                                        <option value="fi">Finnish (fi)</option>
+                                        <option value="el">Greek (el)</option>
+                                        <option value="ro">Romanian (ro)</option>
+                                        <option value="hu">Hungarian (hu)</option>
+                                        <option value="bg">Bulgarian (bg)</option>
+                                        <option value="hr">Croatian (hr)</option>
+                                        <option value="sk">Slovak (sk)</option>
+                                        <option value="sl">Slovenian (sl)</option>
+                                        <option value="lt">Lithuanian (lt)</option>
+                                        <option value="lv">Latvian (lv)</option>
+                                        <option value="et">Estonian (et)</option>
+                                        <option value="mk">Macedonian (mk)</option>
+                                    </select>
+                                </div>
+                                <div class="tr-field">
+                                    <label for="tr-sc-vad">VAD Chunking</label>
+                                    <select id="tr-sc-vad" class="tr-select" title="chunking_strategy: transcribe speech regions using a loaded detection model (e.g. silero-vad)">
+                                        <option value="auto_detect">Auto (use VAD if loaded)</option>
+                                        <option value="auto">server_vad (default)</option>
+                                        <option value="server_vad">server_vad (custom)</option>
+                                        <option value="off">Off (whole audio)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div id="tr-sc-vad-box" class="tr-details tr-hidden">
+                                <div class="tr-row-2" style="margin-bottom:8px;">
+                                    <div class="tr-field">
+                                        <label for="tr-sc-vad-thresh">threshold (0–1)</label>
+                                        <input type="number" id="tr-sc-vad-thresh" class="tr-input tr-mono" min="0.05" max="0.95" step="0.05" value="0.5">
+                                    </div>
+                                    <div class="tr-field">
+                                        <label for="tr-sc-vad-pad">prefix_padding_ms</label>
+                                        <input type="number" id="tr-sc-vad-pad" class="tr-input tr-mono" min="0" max="2000" step="50" value="300">
+                                    </div>
+                                </div>
+                                <div class="tr-field">
+                                    <label for="tr-sc-vad-sil">silence_duration_ms</label>
+                                    <input type="number" id="tr-sc-vad-sil" class="tr-input tr-mono" min="100" max="5000" step="50" value="500">
+                                </div>
+                            </div>
+
+                            <div class="tr-row-2">
+                                <div class="tr-field">
+                                    <label for="tr-sc-tmode">Transcript Mode</label>
+                                    <select id="tr-sc-tmode" class="tr-select" title="Supported by Cohere Transcribe (verbatim / clean) and Haas v1.5 (verbatim / intended)">
+                                        <option value="">Model default</option>
+                                        <option value="verbatim">verbatim</option>
+                                        <option value="clean">clean (Cohere)</option>
+                                        <option value="intended">intended (Haas v1.5)</option>
+                                    </select>
+                                </div>
+                                <div class="tr-field">
+                                    <label for="tr-sc-decoding">Decoding</label>
+                                    <select id="tr-sc-decoding" class="tr-select" title="Supported by ReazonSpeech v2 (beam / greedy)">
+                                        <option value="">Model default</option>
+                                        <option value="beam">beam</option>
+                                        <option value="greedy">greedy (faster)</option>
+                                    </select>
+                                </div>
+                            </div>
+
+                            <div class="tr-checks">
+                                <label class="tr-check" title="Request word and segment timestamps via verbose_json (automatically falls back when the loaded model is untimed, e.g. Qwen3-ASR)"><input type="checkbox" id="tr-sc-timestamps" checked> Word &amp; segment timestamps</label>
+                                <label class="tr-check" title="Request speaker labels (A, B, ...) via diarized_json (requires nemotron-3-diarization + silero-vad, or nemotron-3.5-transcribe)"><input type="checkbox" id="tr-sc-diarize"> Speaker diarization</label>
+                            </div>
+
+                            <details class="tr-details">
+                                <summary>Advanced Options (Prompt, Noise Reduction, Keywords)</summary>
+                                <div class="tr-field" style="margin-bottom:8px;">
+                                    <label for="tr-sc-prompt">Prompt <span style="font-weight:400; opacity:0.7;">(Qwen3-ASR, Nemotron, ZONOS3)</span></label>
+                                    <input type="text" id="tr-sc-prompt" class="tr-input" placeholder="Names, terms, or song context...">
+                                </div>
+                                <div class="tr-field" style="margin-bottom:8px;">
+                                    <label for="tr-sc-noise">Noise Reduction <span style="font-weight:400; opacity:0.7;">(requires re-use model)</span></label>
+                                    <select id="tr-sc-noise" class="tr-select">
+                                        <option value="">Off</option>
+                                        <option value="near_field">near_field</option>
+                                        <option value="far_field">far_field</option>
+                                    </select>
+                                </div>
+                                <div class="tr-field">
+                                    <label for="tr-sc-keywords">Custom Keywords <span style="font-weight:400; opacity:0.7;">(Haas, one per line; disables timestamps)</span></label>
+                                    <textarea id="tr-sc-keywords" class="tr-textarea tr-mono" rows="2" style="min-height:56px; font-size:11.5px;" placeholder="Haas=ハース,ハウス"></textarea>
+                                </div>
+                            </details>
+                            <div class="tr-hint">Non-WAV audio (MP3, FLAC, M4A, OGG…) and files &gt;24 MB are automatically converted to 16-bit mono WAV in your browser.</div>
+                        </div>
+
                         <!-- Actions & Progress -->
                         <div class="tr-actions">
                             <button type="button" class="btn btn-run" id="tr-btn-run">Run Transcription</button>
@@ -1574,6 +1730,9 @@
                                 <label class="tr-check tr-hidden" id="tr-wx-keep-seg-wrap" style="font-size:11px; text-transform:none; letter-spacing:0;">
                                     <input type="checkbox" id="tr-wx-keep-seg"> Keep WhisperX segments
                                 </label>
+                                <label class="tr-check tr-hidden" id="tr-sc-keep-seg-wrap" style="font-size:11px; text-transform:none; letter-spacing:0;">
+                                    <input type="checkbox" id="tr-sc-keep-seg"> Keep speech.cpp segments
+                                </label>
                             </div>
                             <div class="tr-lb-controls">
                                 <label class="tr-lb-opt">
@@ -1608,7 +1767,7 @@
                                 <button type="button" class="tr-seg-btn" id="tr-out-tab-json" role="tab" aria-selected="false">Raw JSON</button>
                             </div>
                             <div class="tr-preview-tools">
-                                <button type="button" class="btn tr-btn-sm" id="tr-btn-import-json" title="Paste or load Raw JSON from Cohere Transcribe 2 or WhisperX Local"><i class="fas fa-file-import"></i> Import JSON</button>
+                                <button type="button" class="btn tr-btn-sm" id="tr-btn-import-json" title="Paste or load Raw JSON from Cohere Transcribe 2, WhisperX Local, or speech.cpp"><i class="fas fa-file-import"></i> Import JSON</button>
                                 <input type="text" id="tr-word-filter" class="tr-input" placeholder="Highlight word..." aria-label="Highlight word filter">
                                 <label class="tr-check" style="font-size:11.5px;"><input type="checkbox" id="tr-chk-autoscroll" checked> Auto-scroll</label>
                                 <label class="tr-check" style="font-size:11.5px;"><input type="checkbox" id="tr-chk-line-ts" checked> Line ts</label>
@@ -1752,18 +1911,18 @@
         </div>
     </div>
 
-    <!-- Import Raw JSON Modal (Cohere Transcribe 2 / WhisperX) -->
+    <!-- Import Raw JSON Modal (Cohere Transcribe 2 / WhisperX / speech.cpp) -->
     <div class="modal-overlay" id="import-raw-json-modal" style="display:none">
         <div class="modal-box lb-modal-box" role="dialog" aria-modal="true" aria-labelledby="irj-modal-title">
             <div class="tr-modal-head">
                 <div class="tr-head-left">
-                    <h3 id="irj-modal-title"><i class="fas fa-file-code" style="color:var(--accent-text);"></i> Import Raw JSON (Cohere / WhisperX)</h3>
+                    <h3 id="irj-modal-title"><i class="fas fa-file-code" style="color:var(--accent-text);"></i> Import Raw JSON (Cohere / WhisperX / speech.cpp)</h3>
                 </div>
                 <button type="button" class="icon-btn" id="irj-close-top" title="Close"><i class="fas fa-times"></i></button>
             </div>
             <div class="lb-modal-body">
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-                    <span class="tr-hint">Supports Cohere Transcribe 2 (<code>/v2/audio/transcriptions</code>, <code>/align</code>) and WhisperX (v1 <code>verbose_json</code>, v2 result or job wrapper).</span>
+                    <span class="tr-hint">Supports Cohere Transcribe 2 (<code>/v2/audio/transcriptions</code>, <code>/align</code>), WhisperX (v1 <code>verbose_json</code>, v2 result), and speech.cpp (<code>/v1/audio/transcriptions</code> <code>verbose_json</code> / <code>diarized_json</code>, <code>speech asr --format json</code>).</span>
                     <div>
                         <input type="file" id="irj-file-input" class="tr-hidden" accept=".json,.txt,application/json,text/plain" aria-label="Load raw JSON or text file">
                         <button type="button" class="btn tr-btn-sm" id="irj-browse-btn"><i class="fas fa-folder-open"></i> Load .json / .txt File</button>

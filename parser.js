@@ -1054,7 +1054,7 @@ function unwrapTranscriptionJSON(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   // WhisperX v2 polling envelope: { status: "completed", result: { segments: [...] } }
   if (raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result) &&
-      (Array.isArray(raw.result.segments) || Array.isArray(raw.result.words))) {
+      (Array.isArray(raw.result.segments) || Array.isArray(raw.result.words) || Array.isArray(raw.result.tokens))) {
     return raw.result;
   }
   return raw;
@@ -1065,7 +1065,7 @@ function isTranscriptionJSON(raw) {
   if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
   if (Array.isArray(p.cues) || Array.isArray(p.events)) return false;
 
-  // WhisperX segments array (v1 verbose_json or v2 result)
+  // WhisperX / speech.cpp segments array (v1 verbose_json, diarized_json, v2 result, or CLI json)
   if (Array.isArray(p.segments) && p.segments.length > 0) {
     const s0 = p.segments[0];
     if (s0 && typeof s0 === 'object' && s0.start !== undefined &&
@@ -1074,7 +1074,7 @@ function isTranscriptionJSON(raw) {
     }
   }
 
-  // Cohere Transcribe 2 / OpenAI verbose_json flat words array (seconds, w.word)
+  // Cohere Transcribe 2 / OpenAI / speech.cpp verbose_json flat words array (seconds, w.word)
   if (Array.isArray(p.words) && p.words.length > 0) {
     const w0 = p.words[0];
     if (w0 && typeof w0 === 'object' &&
@@ -1083,10 +1083,20 @@ function isTranscriptionJSON(raw) {
     }
   }
 
-  // Plain Cohere/WhisperX JSON with text only (distinguished from arbitrary objects by metadata keys)
+  // speech.cpp CLI / worker tokens array ({ start, end, text })
+  if (Array.isArray(p.tokens) && p.tokens.length > 0) {
+    const t0 = p.tokens[0];
+    if (t0 && typeof t0 === 'object' && typeof t0.start === 'number' && typeof t0.text === 'string' && !('startMs' in t0)) {
+      return true;
+    }
+  }
+
+  // Plain Cohere / WhisperX / speech.cpp JSON with text only (distinguished from arbitrary objects by metadata keys)
   if (typeof p.text === 'string' && p.text.trim() &&
       (p.model || p.mode === 'transcribe' || p.mode === 'align' || p.status === 'success' ||
-       p.task === 'transcribe' || p.task === 'translate' || p.source_file)) {
+       p.task === 'transcribe' || p.task === 'translate' || p.source_file ||
+       typeof p.stop === 'string' || Array.isArray(p.languages) || typeof p.untimed === 'string' ||
+       (p.usage && typeof p.usage === 'object' && p.usage.type === 'duration'))) {
     return true;
   }
 
@@ -1135,6 +1145,49 @@ function getSavedLineBreakOptsForParser() {
   }
 }
 
+const SPEECH_CPP_UNSPACED_RE = /[\u2E80-\u2FDF\u3000-\u30FF\u31F0-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u{1AFF0}-\u{1B16F}\u{20000}-\u{323AF}]/u;
+
+function speechCppSpeakerLabel(n) {
+  if (!Number.isFinite(n) || n < 0) return '';
+  let x = Math.floor(n);
+  let out = '';
+  while (x >= 0) {
+    out = String.fromCharCode(65 + (x % 26)) + out;
+    x = Math.floor(x / 26) - 1;
+  }
+  return out;
+}
+
+function speechCppTokensToWords(tokens) {
+  if (!Array.isArray(tokens) || !tokens.length) return [];
+  const groups = [];
+  let prevLast = '';
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok || typeof tok !== 'object') continue;
+    const raw = typeof tok.text === 'string' ? tok.text : (typeof tok.word === 'string' ? tok.word : '');
+    if (!raw) continue;
+    const chars = Array.from(raw);
+    const first = chars[0] || '';
+    const s = Number.isFinite(Number(tok.start)) ? Number(tok.start) : 0;
+    const e = Number.isFinite(Number(tok.end)) ? Math.max(s, Number(tok.end)) : s;
+    const starts = !groups.length ||
+      /^\s/u.test(first) ||
+      SPEECH_CPP_UNSPACED_RE.test(first) ||
+      Boolean(prevLast && SPEECH_CPP_UNSPACED_RE.test(prevLast));
+    if (starts) {
+      groups.push({ start: s, end: e, text: raw });
+    } else {
+      groups[groups.length - 1].end = Math.max(groups[groups.length - 1].end, e);
+      groups[groups.length - 1].text += raw;
+    }
+    prevLast = chars[chars.length - 1] || '';
+  }
+  return groups
+    .map((g) => ({ word: g.text.replace(/^\s+/u, '').trim(), start: g.start, end: g.end }))
+    .filter((w) => w.word.length > 0);
+}
+
 function parseTranscriptionJSON(raw) {
   const p = unwrapTranscriptionJSON(raw);
   if (!p) return [];
@@ -1142,24 +1195,44 @@ function parseTranscriptionJSON(raw) {
   const TR_DOT_RE = /[.!?…。！？]["'”’)\]]*$/;
   const TR_COMMA_RE = /[,;:，、；：]["'”’)\]]*$/;
   const isAlignMode = p.mode === 'align';
+  const rawFlatWords = (Array.isArray(p.words) && p.words.length)
+    ? p.words
+    : ((Array.isArray(p.tokens) && p.tokens.length) ? speechCppTokensToWords(p.tokens) : []);
 
-  // Case 1: WhisperX segments array (preferred when present)
+  // Case 1: WhisperX / speech.cpp segments array (preferred when present)
   if (Array.isArray(p.segments) && p.segments.length > 0) {
     let nextWid = 1;
     const cues = [];
     // Pre-sort flat words once to assign boundary words cleanly in O(n + m)
-    const flatSortedWords = (Array.isArray(p.words) && p.words.length)
-      ? p.words.filter(w => w && typeof w === 'object' && Number.isFinite(Number(w.start)))
+    const flatSortedWords = rawFlatWords.length
+      ? rawFlatWords.filter(w => w && typeof w === 'object' && Number.isFinite(Number(w.start)))
           .slice()
           .sort((a, b) => Number(a.start) - Number(b.start))
       : [];
     let flatCursor = 0;
 
+    // Map numeric speaker indices (speech.cpp CLI/worker) in order of first appearance -> A, B, ...
+    const speakerNumMap = new Map();
+    p.segments.forEach((seg) => {
+      if (seg && typeof seg === 'object' && typeof seg.speaker === 'number' && Number.isFinite(seg.speaker) && seg.speaker >= 0) {
+        if (!speakerNumMap.has(seg.speaker)) {
+          speakerNumMap.set(seg.speaker, speechCppSpeakerLabel(speakerNumMap.size));
+        }
+      }
+    });
+
     p.segments.forEach((seg, idx) => {
       if (!seg || typeof seg !== 'object') return;
       const segStartMs = Math.max(0, Math.round((Number(seg.start) || 0) * 1000));
       const segEndMs = Math.max(segStartMs + 20, Math.round((Number(seg.end) || Number(seg.start) || 0) * 1000));
-      const speaker = String(seg.speaker || seg.speaker_id || '').trim();
+      let speaker = '';
+      if (typeof seg.speaker === 'string') {
+        speaker = seg.speaker.trim();
+      } else if (typeof seg.speaker === 'number' && speakerNumMap.has(seg.speaker)) {
+        speaker = speakerNumMap.get(seg.speaker);
+      } else if (typeof seg.speaker_id === 'string') {
+        speaker = seg.speaker_id.trim();
+      }
       let segWords = Array.isArray(seg.words) ? seg.words : [];
 
       if (!segWords.length && flatSortedWords.length) {
@@ -1220,9 +1293,9 @@ function parseTranscriptionJSON(raw) {
     return cues;
   }
 
-  // Case 2: Flat words array (Cohere Transcribe 2 / Forced Align / OpenAI verbose_json)
-  if (Array.isArray(p.words) && p.words.length > 0) {
-    const flatWords = p.words.map((w) => {
+  // Case 2: Flat words / tokens array (Cohere Transcribe 2 / Forced Align / OpenAI verbose_json / speech.cpp)
+  if (rawFlatWords.length > 0) {
+    const flatWords = rawFlatWords.map((w) => {
       if (!w || typeof w !== 'object') return null;
       const wt = String(w.word !== undefined ? w.word : (w.text || '')).trim();
       if (!wt) return null;
@@ -1299,9 +1372,32 @@ function parseTranscriptionJSON(raw) {
     });
   }
 
-  // Case 3: Text-only Cohere / WhisperX JSON
+  // Case 3: Text-only Cohere / WhisperX / speech.cpp JSON
   if (typeof p.text === 'string' && p.text.trim()) {
     const rawLines = p.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const durSec = Number.isFinite(Number(p.duration)) && Number(p.duration) > 0
+      ? Number(p.duration)
+      : (p.usage && typeof p.usage === 'object' && Number.isFinite(Number(p.usage.seconds)) && Number(p.usage.seconds) > 0
+        ? Number(p.usage.seconds)
+        : 0);
+    if (durSec > 0 && rawLines.length > 0) {
+      const totalMs = Math.round(durSec * 1000);
+      const weights = rawLines.map((l) => Math.max(1, Array.from(l.replace(/\s+/g, '')).length));
+      const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+      let accMs = 0;
+      return rawLines.map((txt, i) => {
+        const startMs = accMs;
+        const sliceMs = Math.round((weights[i] / totalWeight) * totalMs);
+        accMs = i === rawLines.length - 1 ? totalMs : startMs + sliceMs;
+        return {
+          id: i + 1,
+          startMs,
+          endMs: Math.max(startMs + 20, accMs),
+          text: txt,
+          words: null,
+        };
+      });
+    }
     return rawLines.map((txt, i) => ({
       id: i + 1,
       startMs: i * 3000,
@@ -1802,9 +1898,13 @@ function parseMetadata(content, format) {
         }
       } else if (isTranscriptionJSON(p)) {
         const t = unwrapTranscriptionJSON(p);
-        const lang = t.output_language || t.source_language || t.language;
-        if (lang && lang !== 'auto' && lang !== 'unknown') metadata.language = String(lang);
-        if (Number.isFinite(t.duration) && t.duration > 0) metadata.durationMs = Math.round(t.duration * 1000);
+        const rawLang = t.output_language || t.source_language || t.language || (Array.isArray(t.languages) && t.languages[0]);
+        const lang = rawLang ? String(rawLang).split(',')[0].trim() : '';
+        if (lang && lang !== 'auto' && lang !== 'unknown') metadata.language = lang;
+        const durSec = Number.isFinite(t.duration) && t.duration > 0
+          ? t.duration
+          : (t.usage && typeof t.usage === 'object' && Number.isFinite(t.usage.seconds) && t.usage.seconds > 0 ? t.usage.seconds : 0);
+        if (durSec > 0) metadata.durationMs = Math.round(durSec * 1000);
         const srcName = t.filename || t.source_file;
         if (srcName) metadata.title = String(srcName).replace(/\.[^/.]+$/, '');
         if (t.model) metadata.by = String(t.model).split('/').pop();

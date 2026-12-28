@@ -1,4 +1,4 @@
-/* ── Local API Transcription (Cohere Transcribe 2 & WhisperX) & Line Break Tools ── */
+/* ── Local API Transcription (Cohere Transcribe 2, WhisperX & speech.cpp) & Line Break Tools ── */
 (() => {
     'use strict';
 
@@ -6,10 +6,11 @@
     const LB_KEY = 'lyricseditor_linebreak_opts';
     const DOT_RE = /[.!?…。！？]["'”’)\]]*$/;
     const COMMA_RE = /[,;:，、；：]["'”’)\]]*$/;
+    const SPEECH_UNSPACED_RE = /[\u2E80-\u2FDF\u3000-\u30FF\u31F0-\u33FF\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\uFF00-\uFFEF\u{1AFF0}-\u{1B16F}\u{20000}-\u{323AF}]/u;
 
     const DEFAULT_COHERE_MODEL = 'CohereLabs/cohere-transcribe-2.0-nano';
     const DEFAULT_CFG = {
-        provider: 'cohere', // 'cohere' | 'whisperx'
+        provider: 'cohere', // 'cohere' | 'whisperx' | 'speechcpp'
         cohere: {
             url: 'http://127.0.0.1:8000',
             apiKey: '',
@@ -41,6 +42,24 @@
             maxSpeakers: 0,
             keepSegments: false,
         },
+        speechcpp: {
+            url: 'http://127.0.0.1:8080',
+            apiKey: '',
+            model: '',
+            language: 'auto',
+            vadMode: 'auto_detect', // 'auto_detect' | 'auto' | 'server_vad' | 'off'
+            vadThreshold: 0.5,
+            vadPrefixPaddingMs: 300,
+            vadSilenceDurationMs: 500,
+            transcriptMode: '', // '' | 'verbatim' | 'clean' | 'intended'
+            decoding: '', // '' | 'beam' | 'greedy'
+            wordTimestamps: true,
+            diarize: false,
+            noiseReduction: '', // '' | 'near_field' | 'far_field'
+            prompt: '',
+            keywords: '',
+            keepSegments: false,
+        },
         showWordTs: false,
         showLineTs: true,
         autoScroll: true,
@@ -69,8 +88,21 @@
     let micChunks = [];
     let micTimer = null;
     let micStartedAt = 0;
-    const lastResults = { cohere: null, whisperx: null }; // per-provider normalized results
+    const lastResults = { cohere: null, whisperx: null, speechcpp: null }; // per-provider normalized results
     const getCurrentResult = () => lastResults[cfg.provider] || null;
+    let speechCppServerInfo = {
+        checked: false,
+        baseUrl: '',
+        version: '',
+        recognition: null,
+        hasDetection: false,
+        detectionId: '',
+        hasDiarization: false,
+        diarizationId: '',
+        hasEnhancement: false,
+        enhancementId: '',
+        genericModels: [],
+    };
     let abortCtrl = null;
     let activeJobId = null;
     let activeJobProvider = null;
@@ -98,6 +130,8 @@
     let pvRafId = 0;
     const MAX_RAW_JSON_BYTES = 20 * 1024 * 1024;
     const MAX_WAV_CONVERT_BYTES = 40 * 1024 * 1024;
+    const MAX_SPEECHCPP_WAV_BYTES = 24 * 1000 * 1000; // speech.cpp 25 MB form limit with margin
+    const MAX_SPEECHCPP_INPUT_BYTES = 250 * 1024 * 1024;
     const POLL_MAX_DURATION_MS = 60 * 60 * 1000;
     const POLL_MAX_ERRORS = 5;
 
@@ -107,16 +141,37 @@
         return !!v && typeof v === 'object' && !Array.isArray(v);
     }
 
+    function providerTag(p) {
+        if (p === 'whisperx') return 'WhisperX';
+        if (p === 'speechcpp') return 'speech.cpp';
+        return 'Cohere';
+    }
+
+    function providerFullName(p) {
+        if (p === 'whisperx') return 'WhisperX Local';
+        if (p === 'speechcpp') return 'speech.cpp';
+        return 'Cohere Transcribe 2';
+    }
+
+    function getKeepSegmentsForProvider(p) {
+        if (p === 'whisperx') return Boolean(cfg.whisperx.keepSegments);
+        if (p === 'speechcpp') return Boolean(cfg.speechcpp.keepSegments);
+        return false;
+    }
+
     function loadCfg() {
         try {
             const raw = JSON.parse(localStorage.getItem(CFG_KEY) || '{}');
             if (!isPlainObj(raw)) return JSON.parse(JSON.stringify(DEFAULT_CFG));
             const rawCohere = isPlainObj(raw.cohere) ? raw.cohere : {};
             const rawWx = isPlainObj(raw.whisperx) ? raw.whisperx : {};
+            const rawSc = isPlainObj(raw.speechcpp) ? raw.speechcpp : {};
             const cohere = { ...DEFAULT_CFG.cohere, ...rawCohere };
             const whisperx = { ...DEFAULT_CFG.whisperx, ...rawWx };
-            // Never load/persist Cohere API key from localStorage (matches HF token security policy)
+            const speechcpp = { ...DEFAULT_CFG.speechcpp, ...rawSc };
+            // Never load/persist API keys from localStorage (matches HF token security policy)
             cohere.apiKey = '';
+            speechcpp.apiKey = '';
             cohere.maxTokens = Math.round(clampNum(Number(cohere.maxTokens), 32, 4096, DEFAULT_CFG.cohere.maxTokens));
             cohere.numBeams = Math.round(clampNum(Number(cohere.numBeams), 1, 8, DEFAULT_CFG.cohere.numBeams));
             cohere.temperature = clampNum(Number(cohere.temperature), 0, 1.5, DEFAULT_CFG.cohere.temperature);
@@ -125,10 +180,27 @@
             whisperx.minSpeakers = Math.round(clampNum(Number(whisperx.minSpeakers), 0, 20, 0));
             whisperx.maxSpeakers = Math.round(clampNum(Number(whisperx.maxSpeakers), 0, 20, 0));
             if (whisperx.apiMode !== 'v1' && whisperx.apiMode !== 'v2') whisperx.apiMode = DEFAULT_CFG.whisperx.apiMode;
+            speechcpp.url = typeof speechcpp.url === 'string' && speechcpp.url.trim() ? speechcpp.url.trim() : DEFAULT_CFG.speechcpp.url;
+            speechcpp.model = typeof speechcpp.model === 'string' ? speechcpp.model : '';
+            speechcpp.language = typeof speechcpp.language === 'string' && speechcpp.language ? speechcpp.language : 'auto';
+            if (!['auto_detect', 'auto', 'server_vad', 'off'].includes(speechcpp.vadMode)) speechcpp.vadMode = 'auto_detect';
+            speechcpp.vadThreshold = clampNum(Number(speechcpp.vadThreshold), 0.05, 0.95, DEFAULT_CFG.speechcpp.vadThreshold);
+            speechcpp.vadPrefixPaddingMs = Math.round(clampNum(Number(speechcpp.vadPrefixPaddingMs), 0, 2000, DEFAULT_CFG.speechcpp.vadPrefixPaddingMs));
+            speechcpp.vadSilenceDurationMs = Math.round(clampNum(Number(speechcpp.vadSilenceDurationMs), 100, 5000, DEFAULT_CFG.speechcpp.vadSilenceDurationMs));
+            if (!['', 'verbatim', 'clean', 'intended'].includes(speechcpp.transcriptMode)) speechcpp.transcriptMode = '';
+            if (!['', 'beam', 'greedy'].includes(speechcpp.decoding)) speechcpp.decoding = '';
+            if (!['', 'near_field', 'far_field'].includes(speechcpp.noiseReduction)) speechcpp.noiseReduction = '';
+            speechcpp.wordTimestamps = speechcpp.wordTimestamps !== undefined ? Boolean(speechcpp.wordTimestamps) : true;
+            speechcpp.diarize = Boolean(speechcpp.diarize);
+            speechcpp.keepSegments = Boolean(speechcpp.keepSegments);
+            speechcpp.prompt = typeof speechcpp.prompt === 'string' ? speechcpp.prompt : '';
+            speechcpp.keywords = typeof speechcpp.keywords === 'string' ? speechcpp.keywords : '';
+            const provider = raw.provider === 'whisperx' ? 'whisperx' : (raw.provider === 'speechcpp' ? 'speechcpp' : 'cohere');
             return {
-                provider: raw.provider === 'whisperx' ? 'whisperx' : 'cohere',
+                provider,
                 cohere,
                 whisperx,
+                speechcpp,
                 showWordTs: Boolean(raw.showWordTs),
                 showLineTs: raw.showLineTs !== undefined ? Boolean(raw.showLineTs) : true,
                 autoScroll: raw.autoScroll !== undefined ? Boolean(raw.autoScroll) : true,
@@ -140,10 +212,11 @@
 
     function saveCfg() {
         try {
-            // Strip plaintext apiKey before persisting
+            // Strip plaintext apiKeys before persisting
             const safe = {
                 ...cfg,
                 cohere: { ...cfg.cohere, apiKey: '' },
+                speechcpp: { ...cfg.speechcpp, apiKey: '' },
             };
             localStorage.setItem(CFG_KEY, JSON.stringify(safe));
         } catch (_) {}
@@ -224,6 +297,56 @@
     function cohereHeaders(extra = {}) {
         const k = String(cfg.cohere.apiKey || '').trim();
         return k ? { ...extra, 'X-API-Key': k } : { ...extra };
+    }
+
+    function normalizeSpeechCppUrl(raw) {
+        return normalizeUrl(raw, 'http://127.0.0.1:8080').replace(/\/v1$/i, '');
+    }
+
+    function speechCppHeaders(extra = {}) {
+        const k = String(cfg.speechcpp.apiKey || '').trim();
+        if (!k) return { ...extra };
+        return { ...extra, Authorization: /^Bearer\s+/i.test(k) ? k : `Bearer ${k}` };
+    }
+
+    function getSpeechCppCorsOriginArg() {
+        try {
+            const loc = typeof window !== 'undefined' ? window.location : null;
+            if (loc && (loc.protocol === 'http:' || loc.protocol === 'https:') && loc.origin && loc.origin !== 'null') {
+                return loc.origin;
+            }
+        } catch (_) {}
+        return '*';
+    }
+
+    function getSpeechCppServeCommand(modelsArg = 'cohere-transcribe-2.0-nano silero-vad') {
+        return `speech serve ${modelsArg} --cors-origin "${getSpeechCppCorsOriginArg()}"`;
+    }
+
+    function isHttpsToHttpMix(targetUrl) {
+        try {
+            const loc = typeof window !== 'undefined' ? window.location : null;
+            return Boolean(loc && loc.protocol === 'https:' && /^http:\/\//i.test(String(targetUrl || '')));
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function buildSpeechCppConnectError(targetUrl) {
+        const cmd = getSpeechCppServeCommand();
+        if (isHttpsToHttpMix(targetUrl)) {
+            return `Cannot reach speech.cpp or blocked by CORS / HTTPS rules. Run: ${cmd} — and allow browser "Local network" prompt (Chrome/Edge) or disable Brave Shields (Safari blocks HTTP on HTTPS).`;
+        }
+        return `Cannot reach speech.cpp or blocked by CORS. Start server with: ${cmd}`;
+    }
+
+    function syncSpeechCppCommandHint() {
+        const cmdEl = el('tr-sc-cmd');
+        if (cmdEl) cmdEl.textContent = getSpeechCppServeCommand();
+        const noteEl = el('tr-sc-https-note');
+        if (noteEl) {
+            noteEl.classList.toggle('tr-https-active', isHttpsToHttpMix(normalizeSpeechCppUrl(cfg.speechcpp.url)));
+        }
     }
 
     function formatBytes(bytes) {
@@ -353,6 +476,78 @@
         return result.length ? result : null;
     }
 
+    function splitUntimedTextByRules(text, opts, durationSec) {
+        const rawLines = String(text || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (!rawLines.length) return [];
+
+        const brkDot = Boolean(opts && opts.breakDot);
+        const brkComma = Boolean(opts && opts.breakComma);
+        const maxWords = Math.max(2, parseInt(opts && opts.maxWords, 10) || 10);
+
+        let chunks = rawLines;
+        if (brkDot || brkComma) {
+            const punctRe = brkDot && brkComma
+                ? /([.!?…。！？,;:，、；：]["'”’)\]]*)/g
+                : (brkDot ? /([.!?…。！？]["'”’)\]]*)/g : /([,;:，、；：]["'”’)\]]*)/g);
+            const next = [];
+            for (const line of chunks) {
+                const parts = line.split(punctRe);
+                let cur = '';
+                for (let i = 0; i < parts.length; i++) {
+                    if (i % 2 === 0) {
+                        cur += parts[i];
+                    } else {
+                        cur = (cur + parts[i]).trim();
+                        if (cur) next.push(cur);
+                        cur = '';
+                    }
+                }
+                if (cur.trim()) next.push(cur.trim());
+            }
+            if (next.length) chunks = next;
+        }
+
+        const finalLines = [];
+        for (const chunk of chunks) {
+            const wsTokens = chunk.split(/\s+/).filter(Boolean);
+            if (wsTokens.length > maxWords) {
+                for (let i = 0; i < wsTokens.length; i += maxWords) {
+                    finalLines.push(wsTokens.slice(i, i + maxWords).join(' '));
+                }
+            } else {
+                finalLines.push(chunk);
+            }
+        }
+
+        const hasDur = Number.isFinite(Number(durationSec)) && Number(durationSec) > 0;
+        if (!hasDur) {
+            return finalLines.map((txt, idx) => ({
+                start: idx * 3,
+                end: (idx + 1) * 3,
+                text: txt,
+                words: [],
+                speaker: '',
+            }));
+        }
+
+        const totalDur = Number(durationSec);
+        const weights = finalLines.map((l) => Math.max(1, Array.from(l.replace(/\s+/g, '')).length));
+        const totalWeight = weights.reduce((a, b) => a + b, 0) || 1;
+        let acc = 0;
+        return finalLines.map((txt, idx) => {
+            const start = acc;
+            const sliceDur = (weights[idx] / totalWeight) * totalDur;
+            acc = idx === finalLines.length - 1 ? totalDur : start + sliceDur;
+            return {
+                start,
+                end: Math.max(start + 0.05, acc),
+                text: txt,
+                words: [],
+                speaker: '',
+            };
+        });
+    }
+
     function buildPreviewLines(result, opts, keepSegments) {
         if (!result) return [];
 
@@ -362,8 +557,8 @@
             if (aligned) return aligned;
         }
 
-        // WhisperX keep original segment breaks
-        if (result.provider === 'whisperx' && keepSegments && Array.isArray(result.segments) && result.segments.length) {
+        // WhisperX / speech.cpp keep original segment breaks
+        if ((result.provider === 'whisperx' || result.provider === 'speechcpp') && keepSegments && Array.isArray(result.segments) && result.segments.length) {
             return result.segments.map((seg) => ({
                 start: Number(seg.start) || 0,
                 end: Math.max(Number(seg.start) || 0, Number(seg.end) || 0),
@@ -389,16 +584,9 @@
             })).filter((l) => l.text);
         }
 
-        // Plain text fallback (no timestamps)
+        // Plain text fallback (no timestamps, e.g. Qwen3-ASR in speech.cpp)
         if (result.text && result.text.trim()) {
-            const rawLines = result.text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-            return rawLines.map((txt, idx) => ({
-                start: idx * 3,
-                end: (idx + 1) * 3,
-                text: txt,
-                words: [],
-                speaker: '',
-            }));
+            return splitUntimedTextByRules(result.text, opts, result.duration);
         }
 
         return [];
@@ -469,7 +657,7 @@
 
     // ── Load / Replace Lyrics into Editor ──
     function applyResultToEditor(result, opts = {}) {
-        const keepSegments = cfg.provider === 'whisperx' ? Boolean(cfg.whisperx.keepSegments) : false;
+        const keepSegments = getKeepSegmentsForProvider(result.provider || cfg.provider);
         const previewLines = buildPreviewLines(result, lbOpts, keepSegments);
         if (!previewLines.length) {
             notify('No transcript lines to load into the editor.', 'warning');
@@ -485,7 +673,7 @@
         if (typeof stopPlay === 'function') stopPlay();
 
         const hasWords = Array.isArray(result.words) && result.words.length > 0;
-        const providerTag = result.provider === 'whisperx' ? 'WhisperX' : 'Cohere';
+        const provLabel = providerTag(result.provider);
         const rawBase = String(result.filename || audioFilename || 'transcript')
             .split(/[\\/]/).pop()
             .replace(/[\u0000-\u001F\u007F<>:"|?*]/g, '')
@@ -493,20 +681,20 @@
             .trim();
         const baseName = rawBase || 'transcript';
         const ext = hasWords ? 'elrc' : 'lrc';
-        const virtualName = `${baseName} (${providerTag}).${ext}`;
+        const virtualName = `${baseName} (${provLabel}).${ext}`;
 
         // Update editor global state
         /* global lines, lyricsFullname, lyricsFilename, originalFilename, lastImportFormat, duration, audio, audioFilename */
         lines = newLines;
         lyricsFullname = virtualName;
-        lyricsFilename = `${baseName} (${providerTag})`;
+        lyricsFilename = `${baseName} (${provLabel})`;
         lastImportFormat = hasWords ? 'lrc_enhanced' : 'lrc';
         if (!audioFilename || originalFilename === 'lyrics') {
             originalFilename = baseName;
         }
 
-        // Update language metadata if detected and valid BCP-47-like code
-        const cleanLang = String(result.language || '').trim();
+        // Update language metadata if detected and valid BCP-47-like code (speech.cpp may comma-join multiple tags like "ja,en")
+        const cleanLang = String(result.language || '').split(',')[0].trim();
         if (window.appMetadata && cleanLang && cleanLang !== 'auto' && cleanLang !== 'unknown' && /^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(cleanLang)) {
             window.appMetadata.language = cleanLang;
             if (typeof window.saveAppMetadata === 'function') window.saveAppMetadata();
@@ -530,7 +718,7 @@
         if (typeof updateDisplay === 'function') updateDisplay();
 
         notify(
-            `Loaded ${lines.length} lines from ${providerTag}${opts.replaced ? ' (previous lyrics replaced)' : ''}.`,
+            `Loaded ${lines.length} lines from ${provLabel}${opts.replaced ? ' (previous lyrics replaced)' : ''}.`,
             'success',
             3800
         );
@@ -980,7 +1168,7 @@
         const quickBtn = el('btn-quick-transcribe');
         if (runBtn) runBtn.disabled = running;
         if (resetBtn) resetBtn.disabled = running;
-        ['tr-prov-cohere', 'tr-prov-whisperx', 'tr-cohere-url', 'tr-cohere-switch', 'tr-wx-url', 'tr-wx-apimode'].forEach((id) => {
+        ['tr-prov-cohere', 'tr-prov-whisperx', 'tr-prov-speechcpp', 'tr-cohere-url', 'tr-cohere-switch', 'tr-wx-url', 'tr-wx-apimode', 'tr-sc-url', 'tr-sc-model', 'tr-sc-refresh'].forEach((id) => {
             if (el(id)) el(id).disabled = running;
         });
         if (runTopBtn) {
@@ -1005,7 +1193,7 @@
             quickBtn.classList.toggle('is-busy', running);
             quickBtn.title = running
                 ? 'Transcribing... click to view progress / abort'
-                : 'Quick Transcribe (Local API: Cohere / WhisperX) (B)';
+                : 'Quick Transcribe (Local API: Cohere / WhisperX / speech.cpp) (B)';
             quickBtn.innerHTML = running
                 ? '<i class="fas fa-spinner fa-spin"></i> <span>Transcribe</span>'
                 : '<i class="fas fa-microphone"></i> <span>Transcribe</span>';
@@ -1017,8 +1205,10 @@
         let label;
         if (cfg.provider === 'cohere') {
             label = cfg.cohere.mode === 'align' ? 'Run Forced Alignment' : 'Run Transcription';
-        } else {
+        } else if (cfg.provider === 'whisperx') {
             label = cfg.whisperx.task === 'translate' ? 'Run Translation' : 'Run Transcription';
+        } else {
+            label = 'Run Transcription';
         }
         const runBtn = el('tr-btn-run');
         if (runBtn) runBtn.textContent = label;
@@ -1026,7 +1216,158 @@
         if (runTopLabel) runTopLabel.textContent = label;
     }
 
-    // ── Health Checks ──
+    // ── Health Checks & speech.cpp Model Discovery ──
+    function parseSpeechCppModelsPayload(mData, baseUrl) {
+        const info = {
+            checked: true,
+            baseUrl,
+            version: '',
+            recognition: null,
+            hasDetection: false,
+            detectionId: '',
+            hasDiarization: false,
+            diarizationId: '',
+            hasEnhancement: false,
+            enhancementId: '',
+            genericModels: [],
+        };
+        const items = isPlainObj(mData) && Array.isArray(mData.data) ? mData.data : [];
+        for (const item of items) {
+            if (!isPlainObj(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
+            const id = item.id.trim();
+            if (!info.version && typeof item.version === 'string') info.version = item.version;
+            const sp = isPlainObj(item.speech) ? item.speech : null;
+            if (!sp || typeof sp.task !== 'string') {
+                info.genericModels.push(id);
+                continue;
+            }
+            if (sp.task === 'recognition') {
+                const optionsMap = {};
+                if (Array.isArray(sp.options)) {
+                    for (const opt of sp.options) {
+                        if (isPlainObj(opt) && typeof opt.name === 'string') optionsMap[opt.name] = opt;
+                    }
+                }
+                info.recognition = {
+                    id,
+                    name: typeof sp.name === 'string' && sp.name ? sp.name : id,
+                    architecture: typeof sp.architecture === 'string' ? sp.architecture : '',
+                    weightType: typeof sp.weight_type === 'string' ? sp.weight_type : '',
+                    device: typeof sp.device === 'string' ? sp.device : '',
+                    sampleRate: Number.isFinite(Number(sp.sample_rate)) && Number(sp.sample_rate) > 0 ? Number(sp.sample_rate) : 16000,
+                    languages: Array.isArray(sp.languages) ? sp.languages.filter((l) => typeof l === 'string') : [],
+                    options: optionsMap,
+                    defaults: isPlainObj(item.defaults) ? item.defaults : {},
+                };
+            } else if (sp.task === 'detection') {
+                info.hasDetection = true;
+                info.detectionId = id;
+            } else if (sp.task === 'diarization') {
+                info.hasDiarization = true;
+                info.diarizationId = id;
+            } else if (sp.task === 'enhancement') {
+                info.hasEnhancement = true;
+                info.enhancementId = id;
+            }
+        }
+        return info;
+    }
+
+    function updateSpeechCppServerUI(info) {
+        const sel = el('tr-sc-model');
+        if (sel) {
+            const prev = cfg.speechcpp.model || '';
+            const autoLabel = info && info.recognition
+                ? `Auto (${info.recognition.id})`
+                : 'Auto (server active model)';
+            const opts = [new Option(autoLabel, '')];
+            const seen = new Set(['']);
+            if (info && info.recognition && !seen.has(info.recognition.id)) {
+                seen.add(info.recognition.id);
+                opts.push(new Option(info.recognition.id, info.recognition.id));
+            }
+            if (info && Array.isArray(info.genericModels)) {
+                for (const id of info.genericModels) {
+                    if (!seen.has(id)) {
+                        seen.add(id);
+                        opts.push(new Option(id, id));
+                    }
+                }
+            }
+            if (prev && !seen.has(prev)) {
+                opts.push(new Option(`${prev} (saved)`, prev));
+            }
+            sel.replaceChildren(...opts);
+            sel.value = prev;
+        }
+
+        const box = el('tr-sc-server-info');
+        if (!box) return;
+        if (!info || !info.checked) {
+            box.classList.add('tr-hidden');
+            box.innerHTML = '';
+            return;
+        }
+
+        box.classList.remove('tr-hidden');
+        if (info.recognition) {
+            const rec = info.recognition;
+            const metaParts = [rec.weightType, rec.device].filter(Boolean).join(' · ');
+            const hasTs = Boolean(rec.options.timestamps);
+            const hasSpk = Boolean(info.hasDiarization || rec.options.speakers);
+            const tags = [
+                `<span class="tr-server-tag${hasTs ? '' : ' muted'}">${hasTs ? 'Timestamps ✓' : 'Untimed text'}</span>`,
+                `<span class="tr-server-tag${info.hasDetection ? '' : ' muted'}">${info.hasDetection ? 'VAD ✓' : 'No VAD'}</span>`,
+            ];
+            if (hasSpk) tags.push('<span class="tr-server-tag">Diarize ✓</span>');
+            if (info.hasEnhancement) tags.push('<span class="tr-server-tag">Enhance ✓</span>');
+            box.innerHTML = `<span class="tr-mono" style="font-weight:600;">${esc(rec.id)}</span>` +
+                (metaParts ? `<span style="color:var(--text-muted);">(${esc(metaParts)})</span>` : '') +
+                tags.join('');
+        } else if (info.genericModels.length) {
+            box.innerHTML = `<span>${info.genericModels.length} OpenAI-compatible model${info.genericModels.length === 1 ? '' : 's'} listed.</span>`;
+        } else {
+            box.innerHTML = `<span style="color:#fde68a;">No recognition model loaded yet. Pass an ASR model to <code class="tr-code-inline">speech serve</code> or pick one at <code class="tr-code-inline">${esc(info.baseUrl)}/</code>.</span>`;
+        }
+    }
+
+    async function probeSpeechCppServer(base, signal) {
+        const headers = speechCppHeaders();
+        const [mOutcome, hOutcome] = await Promise.allSettled([
+            fetch(`${base}/v1/models`, { headers, signal, cache: 'no-store' }),
+            fetch(`${base}/health`, { headers, signal, cache: 'no-store' }),
+        ]);
+
+        if (mOutcome.status === 'rejected' && hOutcome.status === 'rejected') {
+            throw mOutcome.reason || hOutcome.reason;
+        }
+
+        let mRes = mOutcome.status === 'fulfilled' ? mOutcome.value : null;
+        let hRes = hOutcome.status === 'fulfilled' ? hOutcome.value : null;
+        let mData = null;
+
+        if (mRes) {
+            const mCt = mRes.headers.get('content-type') || '';
+            const body = mCt.includes('json') ? await mRes.json().catch(() => null) : await mRes.text().catch(() => '');
+            if (!mRes.ok) {
+                throw new Error(extractApiError(body, mRes.status));
+            }
+            if (!isPlainObj(body)) {
+                throw new Error(`Not speech.cpp /v1/models JSON (HTTP ${mRes.status})`);
+            }
+            mData = body;
+        } else if (hRes) {
+            const hCt = hRes.headers.get('content-type') || '';
+            const hBody = hCt.includes('json') ? await hRes.json().catch(() => null) : await hRes.text().catch(() => '');
+            if (!hRes.ok || !isPlainObj(hBody) || hBody.status !== 'ok') {
+                throw new Error(extractApiError(hBody, hRes.status));
+            }
+            mData = { data: [] };
+        }
+
+        return parseSpeechCppModelsPayload(mData, base);
+    }
+
     async function fetchCohereHealth(base, signal) {
         const res = await fetch(`${base}/health`, { headers: cohereHeaders(), signal });
         const ct = res.headers.get('content-type') || '';
@@ -1101,7 +1442,7 @@
                     pill.title = data.last_error || 'Cohere model error';
                     return false;
                 }
-            } else {
+            } else if (cfg.provider === 'whisperx') {
                 const base = normalizeUrl(cfg.whisperx.url, 'http://127.0.0.1:8765');
                 const [hRes, mRes] = await Promise.all([
                     fetch(`${base}/api/health`, { signal: ctrl.signal, cache: 'no-store' }),
@@ -1138,15 +1479,56 @@
                 label.textContent = `Online · WhisperX ${ver} (${dev})`;
                 pill.title = `Python ${health.python || '?'} · PyTorch ${health.torch_version || '?'} · ${health.cuda_available ? (health.cuda_device || 'CUDA') : 'CPU'}`;
                 return true;
+            } else if (cfg.provider === 'speechcpp') {
+                const base = normalizeSpeechCppUrl(cfg.speechcpp.url);
+                const info = await probeSpeechCppServer(base, ctrl.signal);
+                if (seq !== healthSeq) return false;
+                speechCppServerInfo = info;
+                updateSpeechCppServerUI(info);
+
+                if (info.recognition) {
+                    const rec = info.recognition;
+                    const devPart = rec.device ? ` (${rec.device})` : '';
+                    dot.className = 'tr-dot ok';
+                    pill.className = 'tr-health-pill ok';
+                    label.textContent = `Online · ${rec.id}${devPart}`;
+                    const extras = [];
+                    if (info.version) extras.push(`speech.cpp v${info.version}`);
+                    if (rec.weightType) extras.push(rec.weightType);
+                    if (info.hasDetection) extras.push(`VAD: ${info.detectionId}`);
+                    if (info.hasDiarization) extras.push(`Diarizer: ${info.diarizationId}`);
+                    if (info.hasEnhancement) extras.push(`Enhancer: ${info.enhancementId}`);
+                    pill.title = extras.length ? extras.join(' · ') : `speech.cpp · ${rec.id}`;
+                    return true;
+                } else if (info.genericModels.length) {
+                    dot.className = 'tr-dot ok';
+                    pill.className = 'tr-health-pill ok';
+                    label.textContent = `Online · ${info.genericModels[0]}`;
+                    pill.title = `OpenAI-compatible endpoint (${info.genericModels.length} model(s))`;
+                    return true;
+                } else {
+                    dot.className = 'tr-dot busy';
+                    pill.className = 'tr-health-pill';
+                    label.textContent = 'Connected · no ASR model';
+                    pill.title = `speech.cpp is running without a recognition model. Run: ${getSpeechCppServeCommand()}`;
+                    return false;
+                }
             }
         } catch (e) {
             if (seq !== healthSeq) return false;
             dot.className = 'tr-dot err';
             pill.className = 'tr-health-pill err';
             label.textContent = 'API Offline (retry)';
-            const msg = e && e.name === 'AbortError'
-                ? 'Timed out after 10s. Is the local server running?'
-                : (e instanceof TypeError ? 'Cannot reach server or blocked by CORS.' : String(e.message || e));
+            let msg;
+            if (e && e.name === 'AbortError') {
+                msg = 'Timed out after 10s. Is the local server running?';
+            } else if (e instanceof TypeError) {
+                msg = cfg.provider === 'speechcpp'
+                    ? buildSpeechCppConnectError(normalizeSpeechCppUrl(cfg.speechcpp.url))
+                    : 'Cannot reach server or blocked by CORS.';
+            } else {
+                msg = String(e.message || e);
+            }
             pill.title = msg;
             return false;
         } finally {
@@ -1333,6 +1715,415 @@
         };
     }
 
+    // ── speech.cpp Payload & Audio Helpers ──
+    function speakerIndexToLabel(n) {
+        if (!Number.isFinite(n) || n < 0) return '';
+        let x = Math.floor(n);
+        let s = '';
+        while (x >= 0) {
+            s = String.fromCharCode(65 + (x % 26)) + s;
+            x = Math.floor(x / 26) - 1;
+        }
+        return s;
+    }
+
+    function tokensToSpeechWords(tokens) {
+        if (!Array.isArray(tokens) || !tokens.length) return [];
+        const groups = [];
+        let prevLastChar = '';
+        for (const tok of tokens) {
+            if (!isPlainObj(tok)) continue;
+            const raw = typeof tok.text === 'string' ? tok.text : (typeof tok.word === 'string' ? tok.word : '');
+            if (!raw) continue;
+            const chars = Array.from(raw);
+            const firstCh = chars[0] || '';
+            const s = Number.isFinite(Number(tok.start)) ? Number(tok.start) : 0;
+            const e = Number.isFinite(Number(tok.end)) ? Math.max(s, Number(tok.end)) : s;
+            const startsWord = !groups.length ||
+                /^\s/u.test(firstCh) ||
+                SPEECH_UNSPACED_RE.test(firstCh) ||
+                Boolean(prevLastChar && SPEECH_UNSPACED_RE.test(prevLastChar));
+            if (startsWord) {
+                groups.push({ start: s, end: e, text: raw });
+            } else {
+                groups[groups.length - 1].end = Math.max(groups[groups.length - 1].end, e);
+                groups[groups.length - 1].text += raw;
+            }
+            prevLastChar = chars[chars.length - 1] || '';
+        }
+        return groups
+            .map((g) => ({ word: g.text.replace(/^\s+/u, '').trim(), start: g.start, end: g.end }))
+            .filter((w) => w.word.length > 0);
+    }
+
+    function joinSpeechText(a, b) {
+        if (!a) return b || '';
+        if (!b) return a;
+        const aChars = Array.from(a);
+        const bChars = Array.from(b);
+        const lastA = aChars[aChars.length - 1] || '';
+        const firstB = bChars[0] || '';
+        if (/\s$/u.test(a) || /^\s/u.test(b) || SPEECH_UNSPACED_RE.test(lastA) || SPEECH_UNSPACED_RE.test(firstB)) {
+            return a + b;
+        }
+        return `${a} ${b}`;
+    }
+
+    function inspectWavHeader(headerBuf, totalFileSize) {
+        if (!headerBuf || headerBuf.byteLength < 44) return { valid: false };
+        const view = new DataView(headerBuf);
+        const tag = (at) => String.fromCharCode(
+            view.getUint8(at),
+            view.getUint8(at + 1),
+            view.getUint8(at + 2),
+            view.getUint8(at + 3)
+        );
+        if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return { valid: false };
+
+        let fmt = null;
+        for (let at = 12; at + 8 <= view.byteLength; ) {
+            const id = tag(at);
+            const size = view.getUint32(at + 4, true);
+            if (id === 'fmt ' && size >= 16 && at + 24 <= view.byteLength) {
+                const rawCode = view.getUint16(at + 8, true);
+                const channels = view.getUint16(at + 10, true);
+                const sampleRate = view.getUint32(at + 12, true);
+                const bitsPerSample = view.getUint16(at + 22, true);
+                let effCode = rawCode;
+                if (rawCode === 0xFFFE && size >= 40 && at + 34 <= view.byteLength) {
+                    effCode = view.getUint16(at + 32, true);
+                }
+                const supportedPcm = effCode === 1 && (bitsPerSample === 16 || bitsPerSample === 24 || bitsPerSample === 32);
+                const supportedFloat = effCode === 3 && bitsPerSample === 32;
+                if ((!supportedPcm && !supportedFloat) || channels === 0 || sampleRate === 0) {
+                    return { valid: false };
+                }
+                fmt = { channels, sampleRate, bitsPerSample };
+            } else if (id === 'data') {
+                if (!fmt) return { valid: false };
+                const totalBytes = Number.isFinite(totalFileSize) && totalFileSize > 0 ? totalFileSize : view.byteLength;
+                const dataBytes = Math.max(0, Math.min(size, totalBytes - (at + 8)));
+                const bytesPerFrame = fmt.channels * (fmt.bitsPerSample / 8);
+                const durationSec = bytesPerFrame > 0 ? dataBytes / (bytesPerFrame * fmt.sampleRate) : 0;
+                return { valid: dataBytes > 0, ...fmt, durationSec };
+            }
+            const step = 8 + size + (size & 1);
+            if (step <= 0) break;
+            at += step;
+        }
+        return { valid: false };
+    }
+
+    function encodePcm16MonoWavBlob(samples, sampleRate) {
+        const numSamples = samples.length;
+        const dataBytes = numSamples * 2;
+        const buffer = new ArrayBuffer(44 + dataBytes);
+        const view = new DataView(buffer);
+        const writeStr = (offset, str) => {
+            for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+        };
+        writeStr(0, 'RIFF');
+        view.setUint32(4, 36 + dataBytes, true);
+        writeStr(8, 'WAVE');
+        writeStr(12, 'fmt ');
+        view.setUint32(16, 16, true);
+        view.setUint16(20, 1, true);
+        view.setUint16(22, 1, true);
+        view.setUint32(24, sampleRate, true);
+        view.setUint32(28, sampleRate * 2, true);
+        view.setUint16(32, 2, true);
+        view.setUint16(34, 16, true);
+        writeStr(36, 'data');
+        view.setUint32(40, dataBytes, true);
+
+        let offset = 44;
+        for (let i = 0; i < numSamples; i++, offset += 2) {
+            const s = Math.max(-1, Math.min(1, samples[i]));
+            view.setInt16(offset, Math.round(s * 32767), true);
+        }
+        return new Blob([buffer], { type: 'audio/wav' });
+    }
+
+    function cutSpeechPieces(samples, sampleRate, maxWavBytes = MAX_SPEECHCPP_WAV_BYTES) {
+        const maxSamples = Math.max(sampleRate, Math.floor((maxWavBytes - 44) / 2));
+        if (samples.length <= maxSamples) {
+            return [{ samples, startSec: 0 }];
+        }
+        const windowSamples = Math.min(Math.round(8 * sampleRate), maxSamples >> 1);
+        const frameSamples = Math.max(1, Math.round(0.1 * sampleRate));
+        const pieces = [];
+        let cursor = 0;
+        while (cursor < samples.length) {
+            const rem = samples.length - cursor;
+            if (rem <= maxSamples) {
+                pieces.push({ samples: samples.subarray(cursor), startSec: cursor / sampleRate });
+                break;
+            }
+            const endLimit = cursor + maxSamples;
+            const searchFrom = Math.max(cursor + frameSamples, endLimit - windowSamples);
+            let bestCut = endLimit;
+            let quietest = Infinity;
+            for (let from = searchFrom; from + frameSamples <= endLimit; from += frameSamples) {
+                let energy = 0;
+                for (let i = from; i < from + frameSamples; i++) {
+                    const v = samples[i];
+                    energy += v * v;
+                }
+                if (energy < quietest) {
+                    quietest = energy;
+                    bestCut = from + (frameSamples >> 1);
+                }
+            }
+            if (bestCut <= cursor) bestCut = endLimit;
+            pieces.push({ samples: samples.subarray(cursor, bestCut), startSec: cursor / sampleRate });
+            cursor = bestCut;
+        }
+        return pieces;
+    }
+
+    async function prepareSpeechCppWavPieces(file, targetRate, signal) {
+        const safeRate = Math.round(clampNum(Number(targetRate), 8000, 48000, 16000));
+        const rawBase = String((file && file.name) || 'audio').replace(/\.[^/.]+$/, '').trim() || 'audio';
+
+        if (file.size <= MAX_SPEECHCPP_WAV_BYTES) {
+            try {
+                const head = await file.slice(0, 65536).arrayBuffer();
+                const wavInfo = inspectWavHeader(head, file.size);
+                if (wavInfo.valid) {
+                    return [{
+                        blob: file,
+                        filename: /\.wav$/i.test(file.name || '') ? file.name : `${rawBase}.wav`,
+                        startSec: 0,
+                        durationSec: wavInfo.durationSec,
+                        totalDurationSec: wavInfo.durationSec,
+                    }];
+                }
+            } catch (_) {}
+        }
+
+        if (file.size > MAX_SPEECHCPP_INPUT_BYTES) {
+            throw new Error(`Audio file (${formatBytes(file.size)}) exceeds the 250 MB browser conversion limit. Convert it to 16 kHz mono WAV first (ffmpeg -i input -ac 1 -ar 16000 out.wav).`);
+        }
+
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+            throw new Error('This browser does not support Web Audio decoding. Provide a 16-bit PCM WAV file under 24 MB.');
+        }
+
+        setStatus('Converting audio to 16-bit mono WAV for speech.cpp...');
+        const arr = await file.arrayBuffer();
+        if (signal && signal.aborted) throw new Error('__ABORTED__');
+
+        const ctx = new AudioCtx();
+        let audioBuf;
+        try {
+            audioBuf = await ctx.decodeAudioData(arr);
+        } catch (decodeErr) {
+            throw new Error(`Browser could not decode "${file.name || 'audio'}" (${decodeErr.message || 'unsupported codec'}). Convert to WAV first.`);
+        } finally {
+            try { await ctx.close(); } catch (_) {}
+        }
+        if (signal && signal.aborted) throw new Error('__ABORTED__');
+
+        const totalDurationSec = audioBuf.duration || (audioBuf.length / (audioBuf.sampleRate || safeRate));
+        let monoSamples = null;
+        let outRate = safeRate;
+
+        const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+        if (OfflineCtx && audioBuf.sampleRate !== safeRate && totalDurationSec > 0) {
+            try {
+                const frameCount = Math.max(1, Math.ceil(totalDurationSec * safeRate));
+                const offline = new OfflineCtx(1, frameCount, safeRate);
+                const src = offline.createBufferSource();
+                src.buffer = audioBuf;
+                src.connect(offline.destination);
+                src.start(0);
+                const rendered = await offline.startRendering();
+                monoSamples = rendered.getChannelData(0);
+                outRate = rendered.sampleRate;
+            } catch (_) {
+                monoSamples = null;
+            }
+        }
+
+        if (!monoSamples) {
+            const numCh = audioBuf.numberOfChannels || 1;
+            const len = audioBuf.length;
+            const mixed = new Float32Array(len);
+            for (let ch = 0; ch < numCh; ch++) {
+                const chData = audioBuf.getChannelData(ch);
+                for (let i = 0; i < len; i++) mixed[i] += chData[i];
+            }
+            if (numCh > 1) {
+                const inv = 1 / numCh;
+                for (let i = 0; i < len; i++) mixed[i] *= inv;
+            }
+            if (audioBuf.sampleRate === safeRate) {
+                monoSamples = mixed;
+                outRate = safeRate;
+            } else {
+                const ratio = audioBuf.sampleRate / safeRate;
+                const outLen = Math.max(1, Math.round(len / ratio));
+                const resampled = new Float32Array(outLen);
+                for (let i = 0; i < outLen; i++) {
+                    const pos = i * ratio;
+                    const idx = Math.min(len - 1, Math.floor(pos));
+                    const next = Math.min(len - 1, idx + 1);
+                    const frac = pos - idx;
+                    resampled[i] = mixed[idx] * (1 - frac) + mixed[next] * frac;
+                }
+                monoSamples = resampled;
+                outRate = safeRate;
+            }
+        }
+
+        if (signal && signal.aborted) throw new Error('__ABORTED__');
+
+        const rawPieces = cutSpeechPieces(monoSamples, outRate, MAX_SPEECHCPP_WAV_BYTES);
+        return rawPieces.map((p, idx) => ({
+            blob: encodePcm16MonoWavBlob(p.samples, outRate),
+            filename: rawPieces.length > 1 ? `${rawBase}-part${idx + 1}.wav` : `${rawBase}.wav`,
+            startSec: p.startSec,
+            durationSec: p.samples.length / outRate,
+            totalDurationSec,
+        }));
+    }
+
+    function normalizeSpeechCppResult(data, file, extra = {}) {
+        const safe = isPlainObj(data) ? data : {};
+        const rawSegments = Array.isArray(safe.segments) ? safe.segments.filter(isPlainObj) : [];
+
+        // Support both OpenAI verbose_json `words` and speech.cpp CLI/worker `tokens`
+        let sourceWords = [];
+        if (Array.isArray(safe.words) && safe.words.length) {
+            sourceWords = safe.words.filter(isPlainObj);
+        } else if (Array.isArray(safe.tokens) && safe.tokens.length) {
+            sourceWords = tokensToSpeechWords(safe.tokens);
+        }
+
+        const flatSortedWords = sourceWords
+            .filter((w) => Number.isFinite(Number(w.start)))
+            .slice()
+            .sort((a, b) => Number(a.start) - Number(b.start));
+
+        // Map integer speaker indices (speech asr --format json) in order of first appearance -> A, B, ...
+        const speakerIntMap = new Map();
+        for (const seg of rawSegments) {
+            if (typeof seg.speaker === 'number' && Number.isFinite(seg.speaker) && seg.speaker >= 0 && !speakerIntMap.has(seg.speaker)) {
+                speakerIntMap.set(seg.speaker, speakerIndexToLabel(speakerIntMap.size));
+            }
+        }
+        const resolveSpeaker = (spk) => {
+            if (typeof spk === 'string') return spk.trim();
+            if (typeof spk === 'number' && speakerIntMap.has(spk)) return speakerIntMap.get(spk);
+            return '';
+        };
+
+        let flatCursor = 0;
+        const flatWords = [];
+        const makeWord = (w, fallbackStart, speaker) => {
+            if (!isPlainObj(w)) return null;
+            const txt = String(w.word !== undefined ? w.word : (w.text || '')).trim();
+            if (!txt) return null;
+            const hasStart = w.start !== undefined && w.start !== null && typeof w.start !== 'boolean' && Number.isFinite(Number(w.start));
+            const hasEnd = w.end !== undefined && w.end !== null && typeof w.end !== 'boolean' && Number.isFinite(Number(w.end));
+            const ws = hasStart ? Number(w.start) : fallbackStart;
+            const we = hasEnd ? Math.max(ws, Number(w.end)) : ws;
+            return { word: txt, start: ws, end: we, speaker: speaker || '' };
+        };
+
+        const normSegments = rawSegments.map((seg, idx) => {
+            const segStart = Number.isFinite(Number(seg.start)) ? Number(seg.start) : 0;
+            const segEnd = Number.isFinite(Number(seg.end)) ? Math.max(segStart, Number(seg.end)) : segStart;
+            const speaker = resolveSpeaker(seg.speaker !== undefined ? seg.speaker : seg.speaker_id);
+            let segWords = Array.isArray(seg.words) ? seg.words : [];
+
+            if (!segWords.length && flatSortedWords.length) {
+                const nextSeg = rawSegments[idx + 1];
+                const nextStart = nextSeg && Number.isFinite(Number(nextSeg.start)) ? Number(nextSeg.start) : Infinity;
+                const upper = idx === rawSegments.length - 1 ? Infinity : Math.min(segEnd, nextStart);
+                const assigned = [];
+                while (flatCursor < flatSortedWords.length) {
+                    const at = Number(flatSortedWords[flatCursor].start);
+                    if (at < upper || (idx === rawSegments.length - 1 && at <= segEnd + 0.001)) {
+                        assigned.push(flatSortedWords[flatCursor++]);
+                    } else {
+                        break;
+                    }
+                }
+                segWords = assigned;
+            }
+
+            const normWords = [];
+            for (const w of segWords) {
+                const obj = makeWord(w, segStart, speaker);
+                if (!obj) continue;
+                normWords.push(obj);
+                flatWords.push(obj);
+            }
+
+            return {
+                start: segStart,
+                end: segEnd,
+                text: String(seg.text || '').trim(),
+                words: normWords,
+                speaker,
+            };
+        });
+
+        // Preserve any remaining unassigned or flat-only words
+        while (flatCursor < flatSortedWords.length) {
+            const obj = makeWord(flatSortedWords[flatCursor++], 0, '');
+            if (obj) flatWords.push(obj);
+        }
+        if (!flatWords.length && sourceWords.length) {
+            for (const w of sourceWords) {
+                const obj = makeWord(w, 0, '');
+                if (obj) flatWords.push(obj);
+            }
+        }
+
+        const warnings = Array.isArray(extra.warnings) ? extra.warnings.slice() : [];
+        if (typeof safe.untimed === 'string' && safe.untimed.trim()) {
+            warnings.push(`Untimed output: ${safe.untimed.trim()}`);
+        }
+        if (safe.stop === 'model_limit' || extra.stop === 'model_limit') {
+            warnings.push('Model reached its token limit (X-Speech-Stop: model_limit). Enable VAD chunking (silero-vad) for long audio.');
+        }
+
+        let lang = '';
+        if (typeof safe.language === 'string' && safe.language.trim()) {
+            lang = safe.language.trim();
+        } else if (Array.isArray(safe.languages) && safe.languages.length) {
+            lang = safe.languages.filter(Boolean).join(',');
+        } else {
+            lang = cfg.speechcpp.language || 'auto';
+        }
+
+        const dur = Number.isFinite(Number(safe.duration)) && Number(safe.duration) > 0
+            ? Number(safe.duration)
+            : (isPlainObj(safe.usage) && Number.isFinite(Number(safe.usage.seconds)) ? Number(safe.usage.seconds) : (Number(extra.duration) || 0));
+
+        const activeRec = speechCppServerInfo && speechCppServerInfo.recognition;
+        const resolvedModel = safe.model || extra.model || cfg.speechcpp.model || (activeRec && activeRec.id) || 'speech.cpp';
+        const resolvedDevice = safe.device || extra.device || (activeRec && activeRec.device) || '';
+
+        return {
+            provider: 'speechcpp',
+            mode: 'transcribe',
+            model: resolvedModel,
+            device: resolvedDevice,
+            filename: safe.filename || (file && file.name) || 'audio',
+            language: lang,
+            duration: dur,
+            text: typeof safe.text === 'string' ? safe.text : (normSegments.length ? normSegments.map((s) => s.text).join('\n') : flatWords.map((w) => w.word).join(' ')),
+            words: flatWords,
+            segments: normSegments,
+            warnings,
+            raw: safe,
+        };
+    }
+
     // ── Execution ──
     async function runRequest(options = {}) {
         if (isRunning) return;
@@ -1359,7 +2150,9 @@
         activeJobProvider = jobProvider;
         activeJobUrl = jobProvider === 'whisperx'
             ? normalizeUrl(cfg.whisperx.url, 'http://127.0.0.1:8765')
-            : normalizeUrl(cfg.cohere.url, 'http://127.0.0.1:8000');
+            : (jobProvider === 'speechcpp'
+                ? normalizeSpeechCppUrl(cfg.speechcpp.url)
+                : normalizeUrl(cfg.cohere.url, 'http://127.0.0.1:8000'));
         activeJobApiMode = jobProvider === 'whisperx' ? cfg.whisperx.apiMode : 'v2';
         const initialLyricsSig = (typeof lines !== 'undefined' && Array.isArray(lines)) ? JSON.stringify(lines) : '[]';
         const initialAudioName = typeof audioFilename !== 'undefined' ? String(audioFilename || '') : '';
@@ -1368,9 +2161,12 @@
         clearTimeout(abortFallbackTimer);
         clearTimeout(quickHideTimer);
 
+        const scModelLabel = cfg.speechcpp.model || (speechCppServerInfo.recognition && speechCppServerInfo.recognition.id) || 'auto';
         const provShort = cfg.provider === 'whisperx'
             ? `WhisperX (${cfg.whisperx.model})`
-            : `Cohere (${String(cfg.cohere.model).split('/').pop()})`;
+            : (cfg.provider === 'speechcpp'
+                ? `speech.cpp (${scModelLabel})`
+                : `Cohere (${String(cfg.cohere.model).split('/').pop()})`);
         if (el('qt-prog-title')) el('qt-prog-title').textContent = `Transcribing · ${provShort}`;
         if (quickWidgetMode) {
             setQuickWidgetVisible(true, 'busy', `Transcribing · ${provShort}`);
@@ -1385,8 +2181,10 @@
             let normalized;
             if (cfg.provider === 'cohere') {
                 normalized = await runCohere(file, abortCtrl.signal);
-            } else {
+            } else if (cfg.provider === 'whisperx') {
                 normalized = await runWhisperX(file, abortCtrl.signal);
+            } else {
+                normalized = await runSpeechCpp(file, abortCtrl.signal);
             }
 
             if (!normalized) {
@@ -1650,6 +2448,275 @@
         }
     }
 
+    async function runSpeechCpp(file, signal) {
+        const base = activeJobUrl || normalizeSpeechCppUrl(cfg.speechcpp.url);
+        const sc = cfg.speechcpp;
+
+        // Lightweight capability probe if not yet checked for this base URL
+        if (!speechCppServerInfo.checked || speechCppServerInfo.baseUrl !== base) {
+            const probeCtrl = new AbortController();
+            const probeTimer = setTimeout(() => probeCtrl.abort(), 4000);
+            const onOuterAbort = () => probeCtrl.abort();
+            if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
+            try {
+                const info = await probeSpeechCppServer(base, probeCtrl.signal);
+                speechCppServerInfo = info;
+                updateSpeechCppServerUI(info);
+            } catch (_) {
+                // Continue even if /v1/models is unavailable on a custom proxy
+            } finally {
+                clearTimeout(probeTimer);
+                if (signal) signal.removeEventListener('abort', onOuterAbort);
+            }
+        }
+        if (signal && signal.aborted) throw new Error('__ABORTED__');
+
+        const serverMatched = speechCppServerInfo.checked && speechCppServerInfo.baseUrl === base;
+        const rec = serverMatched ? speechCppServerInfo.recognition : null;
+        const opts = rec ? rec.options : null;
+        const targetRate = rec && rec.sampleRate ? rec.sampleRate : 16000;
+
+        const pieces = await prepareSpeechCppWavPieces(file, targetRate, signal);
+        if (signal && signal.aborted) throw new Error('__ABORTED__');
+
+        const warnings = [];
+        let keywordsList = String(sc.keywords || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+        if (keywordsList.length && opts && !opts.keywords) {
+            warnings.push(`Loaded model (${rec.id}) does not accept custom keywords[]; keywords were skipped.`);
+            keywordsList = [];
+        }
+
+        const useDiarize = Boolean(sc.diarize);
+        const modelHasOwnSpeakers = Boolean(opts && opts.speakers);
+        const responseFormat = useDiarize ? 'diarized_json' : 'verbose_json';
+
+        let sendGranularities = Boolean(sc.wordTimestamps && responseFormat === 'verbose_json' && !keywordsList.length);
+        if (sendGranularities && opts && !opts.timestamps) {
+            sendGranularities = false;
+            warnings.push(`Loaded model (${rec.id}) does not output word/segment timestamps; lines were formatted from plain text.`);
+        }
+
+        let vadStrategy;
+        if (useDiarize && modelHasOwnSpeakers) {
+            vadStrategy = 'off';
+        } else if (useDiarize) {
+            vadStrategy = sc.vadMode === 'server_vad' ? 'server_vad' : 'auto';
+        } else if (sc.vadMode === 'auto_detect') {
+            vadStrategy = (serverMatched && speechCppServerInfo.hasDetection) ? 'auto' : 'off';
+        } else {
+            vadStrategy = sc.vadMode;
+        }
+
+        const estTotalDur = pieces.length ? (pieces[0].totalDurationSec || 0) : 0;
+        if (vadStrategy === 'off' && rec && rec.architecture === 'fastconformer' && estTotalDur > 60) {
+            warnings.push(`Tip: "${rec.id}" is more accurate on audio over 60s with VAD chunking. Start server with silero-vad (e.g. ${getSpeechCppServeCommand('<model> silero-vad')}).`);
+        }
+
+        let promptText = String(sc.prompt || '').trim();
+        if (promptText && opts && !opts.prompt) {
+            warnings.push(`Loaded model (${rec.id}) does not accept a prompt; prompt was skipped.`);
+            promptText = '';
+        }
+
+        let tMode = sc.transcriptMode || '';
+        if (tMode && opts) {
+            if (!opts.transcript_mode) {
+                warnings.push(`Loaded model (${rec.id}) does not accept transcript_mode; option was skipped.`);
+                tMode = '';
+            } else if (Array.isArray(opts.transcript_mode.choices) && !opts.transcript_mode.choices.includes(tMode)) {
+                warnings.push(`Loaded model (${rec.id}) supports transcript_mode [${opts.transcript_mode.choices.join(', ')}]; "${tMode}" was skipped.`);
+                tMode = '';
+            }
+        }
+
+        let decMode = sc.decoding || '';
+        if (decMode && opts && !opts.decoding) {
+            warnings.push(`Loaded model (${rec.id}) does not accept decoding="${decMode}"; option was skipped.`);
+            decMode = '';
+        }
+
+        let langTag = sc.language && sc.language !== 'auto' ? sc.language : '';
+        if (langTag && rec && Array.isArray(rec.languages) && rec.languages.length) {
+            const baseLang = langTag.split('-')[0].toLowerCase();
+            const supported = rec.languages.some((l) => l.toLowerCase() === baseLang || l.toLowerCase() === langTag.toLowerCase());
+            if (!supported) {
+                const previewLangs = rec.languages.slice(0, 10).join(', ') + (rec.languages.length > 10 ? '…' : '');
+                warnings.push(`Loaded model (${rec.id}) does not list "${langTag}" (${previewLangs}); switched to auto-detect.`);
+                langTag = '';
+            }
+        }
+
+        const noiseMode = sc.noiseReduction || '';
+        const explicitModel = String(sc.model || '').trim();
+
+        const buildPieceForm = (piece) => {
+            const fd = new FormData();
+            fd.append('file', piece.blob, piece.filename);
+            if (explicitModel) fd.append('model', explicitModel);
+            fd.append('response_format', responseFormat);
+            if (sendGranularities) {
+                fd.append('timestamp_granularities[]', 'segment');
+                fd.append('timestamp_granularities[]', 'word');
+            }
+            if (langTag) fd.append('language', langTag);
+            if (promptText) fd.append('prompt', promptText);
+            if (tMode) fd.append('transcript_mode', tMode);
+            if (decMode) fd.append('decoding', decMode);
+            if (noiseMode) fd.append('noise_reduction', noiseMode);
+            for (const kw of keywordsList) {
+                fd.append('keywords[]', kw);
+            }
+            if (vadStrategy === 'auto') {
+                fd.append('chunking_strategy', 'auto');
+            } else if (vadStrategy === 'server_vad') {
+                fd.append('chunking_strategy[type]', 'server_vad');
+                fd.append('chunking_strategy[threshold]', String(sc.vadThreshold));
+                fd.append('chunking_strategy[prefix_padding_ms]', String(sc.vadPrefixPaddingMs));
+                fd.append('chunking_strategy[silence_duration_ms]', String(sc.vadSilenceDurationMs));
+            }
+            return fd;
+        };
+
+        const postPiece = async (piece, retryState = {}) => {
+            let res;
+            try {
+                res = await fetch(`${base}/v1/audio/transcriptions`, {
+                    method: 'POST',
+                    headers: speechCppHeaders(),
+                    body: buildPieceForm(piece),
+                    signal,
+                });
+            } catch (fetchErr) {
+                if (fetchErr && fetchErr.name === 'AbortError') throw fetchErr;
+                if (fetchErr instanceof TypeError) {
+                    throw new Error(buildSpeechCppConnectError(base));
+                }
+                throw fetchErr;
+            }
+
+            const ct = res.headers.get('content-type') || '';
+            const payload = ct.includes('json')
+                ? await res.json().catch(() => null)
+                : await res.text().catch(() => '');
+
+            if (!res.ok) {
+                const errObj = isPlainObj(payload) && isPlainObj(payload.error) ? payload.error : null;
+                const errParam = errObj && typeof errObj.param === 'string' ? errObj.param : '';
+                const errMsg = errObj && typeof errObj.message === 'string' ? errObj.message : '';
+
+                // Graceful fallback if an unprobed model does not support word/segment timestamps
+                if (res.status === 400 && sendGranularities && !retryState.retriedTs &&
+                    (errParam === 'timestamps' || errParam === 'timestamp_granularities[]' || /timestamp/i.test(errMsg))) {
+                    sendGranularities = false;
+                    warnings.push('Loaded model does not support word/segment timestamps; fell back to plain transcript.');
+                    return postPiece(piece, { ...retryState, retriedTs: true });
+                }
+                // Graceful fallback if auto_detect VAD ran against a server without a detection model
+                if (res.status === 400 && sc.vadMode === 'auto_detect' && vadStrategy !== 'off' && !useDiarize &&
+                    !retryState.retriedVad && errParam.startsWith('chunking_strategy')) {
+                    vadStrategy = 'off';
+                    return postPiece(piece, { ...retryState, retriedVad: true });
+                }
+                throw new Error(extractApiError(payload, res.status));
+            }
+
+            const data = isPlainObj(payload) ? payload : { text: String(payload || '') };
+            return {
+                data,
+                stop: res.headers.get('X-Speech-Stop') || data.stop || 'complete',
+            };
+        };
+
+        if (pieces.length === 1) {
+            setStatus(`Uploading & transcribing with speech.cpp${rec ? ` (${rec.id})` : ''}...`);
+            setProgress(0, true, true);
+            const { data, stop } = await postPiece(pieces[0]);
+            return normalizeSpeechCppResult(data, file, {
+                warnings,
+                stop,
+                duration: pieces[0].totalDurationSec,
+                model: explicitModel || (rec && rec.id) || '',
+                device: (rec && rec.device) || '',
+            });
+        }
+
+        // Multi-piece transcription for >24 MB audio (joined cleanly with time offsets)
+        let mergedText = '';
+        const mergedSegments = [];
+        const mergedWords = [];
+        const mergedLangs = [];
+        let overallStop = 'complete';
+        let untimedReason = '';
+        let totalDur = 0;
+
+        for (let i = 0; i < pieces.length; i++) {
+            if (signal && signal.aborted) throw new Error('__ABORTED__');
+            const p = pieces[i];
+            const pct = Math.round((i / pieces.length) * 100);
+            setProgress(pct, i === 0, true);
+            setStatus(`Transcribing with speech.cpp (part ${i + 1}/${pieces.length} · ${fmtClock(p.startSec)})...`);
+
+            const { data, stop } = await postPiece(p);
+            if (stop === 'model_limit') overallStop = 'model_limit';
+            if (typeof data.untimed === 'string' && data.untimed && !untimedReason) {
+                untimedReason = data.untimed;
+            }
+            mergedText = joinSpeechText(mergedText, typeof data.text === 'string' ? data.text : '');
+
+            if (Array.isArray(data.segments)) {
+                for (const seg of data.segments) {
+                    if (!isPlainObj(seg)) continue;
+                    mergedSegments.push({
+                        ...seg,
+                        start: (Number(seg.start) || 0) + p.startSec,
+                        end: (Number(seg.end) || 0) + p.startSec,
+                    });
+                }
+            }
+            const pieceWords = Array.isArray(data.words)
+                ? data.words
+                : (Array.isArray(data.tokens) ? tokensToSpeechWords(data.tokens) : []);
+            for (const w of pieceWords) {
+                if (!isPlainObj(w)) continue;
+                mergedWords.push({
+                    ...w,
+                    start: (Number(w.start) || 0) + p.startSec,
+                    end: (Number(w.end) || 0) + p.startSec,
+                });
+            }
+            const rawLang = typeof data.language === 'string'
+                ? data.language.split(',')
+                : (Array.isArray(data.languages) ? data.languages : []);
+            for (const l of rawLang) {
+                const clean = String(l || '').trim();
+                if (clean && mergedLangs[mergedLangs.length - 1] !== clean) mergedLangs.push(clean);
+            }
+            const pieceDur = Number.isFinite(Number(data.duration)) && Number(data.duration) > 0
+                ? Number(data.duration)
+                : (p.durationSec || 0);
+            totalDur = Math.max(totalDur, p.startSec + pieceDur);
+        }
+
+        const combinedRaw = {
+            task: 'transcribe',
+            ...(mergedLangs.length ? { language: mergedLangs.join(',') } : {}),
+            duration: totalDur || estTotalDur,
+            text: mergedText,
+            ...(mergedSegments.length ? { segments: mergedSegments } : {}),
+            ...(mergedWords.length ? { words: mergedWords } : {}),
+            ...(untimedReason ? { untimed: untimedReason } : {}),
+            pieces: pieces.length,
+        };
+
+        return normalizeSpeechCppResult(combinedRaw, file, {
+            warnings,
+            stop: overallStop,
+            duration: totalDur || estTotalDur,
+            model: explicitModel || (rec && rec.id) || '',
+            device: (rec && rec.device) || '',
+        });
+    }
+
     async function abortActive() {
         if (!isRunning || abortRequested) return;
         abortRequested = true;
@@ -1707,7 +2774,7 @@
             return;
         }
         bar.classList.remove('tr-hidden');
-        el('tr-st-provider').textContent = res.provider === 'whisperx' ? 'WhisperX' : 'Cohere';
+        el('tr-st-provider').textContent = providerTag(res.provider);
         el('tr-st-model').textContent = String(res.model || '—').split('/').pop();
         el('tr-st-lang').textContent = res.language || '—';
         el('tr-st-words').textContent = String(res.words ? res.words.length : 0);
@@ -1728,10 +2795,13 @@
         if (!isRunning) {
             if (cur) {
                 const warnState = cur.warnings && cur.warnings.length ? 'warn' : 'ok';
-                const provLabel = cur.provider === 'whisperx' ? 'WhisperX' : 'Cohere';
+                const provLabel = providerTag(cur.provider);
                 const wLen = cur.words ? cur.words.length : 0;
                 const timePart = cur.elapsed && cur.elapsed !== '—' ? ` in ${cur.elapsed}s` : '';
-                setStatus(`${provLabel} result ready${timePart} · ${wLen} words.`, warnState);
+                const countPart = wLen > 0
+                    ? `${wLen} words`
+                    : (cur.segments && cur.segments.length ? `${cur.segments.length} segments` : 'text ready');
+                setStatus(`${provLabel} result ready${timePart} · ${countPart}.`, warnState);
             } else {
                 setStatus('Ready. Press Ctrl+Enter to run.', 'idle');
             }
@@ -1964,14 +3034,14 @@
             pvWordSpans = [];
             pvLineRows = [];
             pvResetHighlight();
-            const provName = cfg.provider === 'whisperx' ? 'WhisperX Local' : 'Cohere Transcribe 2';
-            box.innerHTML = `<div class="tr-empty">No <b>${provName}</b> result yet.<br>Select audio and run transcription/alignment, or import Raw JSON.<br>Adjust <b>Line Pause</b>, <b>Max Words / Line</b>, <b>Break at "."</b>, and <b>Break at ","</b> to preview lines before loading into the editor.</div>`;
+            const provName = providerFullName(cfg.provider);
+            box.innerHTML = `<div class="tr-empty">No <b>${esc(provName)}</b> result yet.<br>Select audio and run transcription/alignment, or import Raw JSON.<br>Adjust <b>Line Pause</b>, <b>Max Words / Line</b>, <b>Break at "."</b>, and <b>Break at ","</b> to preview lines before loading into the editor.</div>`;
             if (hint) hint.textContent = '';
             if (stLines) stLines.textContent = '—';
             return;
         }
 
-        const keepSegments = cfg.provider === 'whisperx' ? Boolean(cfg.whisperx.keepSegments) : false;
+        const keepSegments = getKeepSegmentsForProvider(cfg.provider);
         const previewLines = buildPreviewLines(cur, lbOpts, keepSegments);
         const wCount = cur.words ? cur.words.length : 0;
         if (hint) hint.textContent = `${previewLines.length} lines · ${wCount} words`;
@@ -2037,15 +3107,26 @@
     // ── Sync UI <-> Config ──
     function syncTranscribeFormFromState() {
         const isCohere = cfg.provider === 'cohere';
+        const isWx = cfg.provider === 'whisperx';
+        const isSc = cfg.provider === 'speechcpp';
+
         el('tr-prov-cohere').classList.toggle('active', isCohere);
-        el('tr-prov-whisperx').classList.toggle('active', !isCohere);
+        el('tr-prov-whisperx').classList.toggle('active', isWx);
+        if (el('tr-prov-speechcpp')) el('tr-prov-speechcpp').classList.toggle('active', isSc);
         el('tr-prov-cohere').setAttribute('aria-selected', String(isCohere));
-        el('tr-prov-whisperx').setAttribute('aria-selected', String(!isCohere));
+        el('tr-prov-whisperx').setAttribute('aria-selected', String(isWx));
+        if (el('tr-prov-speechcpp')) el('tr-prov-speechcpp').setAttribute('aria-selected', String(isSc));
+
         el('tr-conn-cohere').classList.toggle('tr-hidden', !isCohere);
-        el('tr-conn-whisperx').classList.toggle('tr-hidden', isCohere);
+        el('tr-conn-whisperx').classList.toggle('tr-hidden', !isWx);
+        if (el('tr-conn-speechcpp')) el('tr-conn-speechcpp').classList.toggle('tr-hidden', !isSc);
+
         el('tr-params-cohere').classList.toggle('tr-hidden', !isCohere);
-        el('tr-params-whisperx').classList.toggle('tr-hidden', isCohere);
-        el('tr-wx-keep-seg-wrap').classList.toggle('tr-hidden', isCohere);
+        el('tr-params-whisperx').classList.toggle('tr-hidden', !isWx);
+        if (el('tr-params-speechcpp')) el('tr-params-speechcpp').classList.toggle('tr-hidden', !isSc);
+
+        el('tr-wx-keep-seg-wrap').classList.toggle('tr-hidden', !isWx);
+        if (el('tr-sc-keep-seg-wrap')) el('tr-sc-keep-seg-wrap').classList.toggle('tr-hidden', !isSc);
 
         // Cohere fields
         el('tr-cohere-url').value = cfg.cohere.url;
@@ -2086,6 +3167,29 @@
         el('tr-wx-minspk').value = cfg.whisperx.minSpeakers;
         el('tr-wx-maxspk').value = cfg.whisperx.maxSpeakers;
         el('tr-wx-keep-seg').checked = cfg.whisperx.keepSegments;
+
+        // speech.cpp fields
+        if (el('tr-sc-url')) el('tr-sc-url').value = cfg.speechcpp.url;
+        if (el('tr-sc-key')) el('tr-sc-key').value = cfg.speechcpp.apiKey;
+        updateSpeechCppServerUI(speechCppServerInfo.checked ? speechCppServerInfo : null);
+        if (el('tr-sc-lang')) el('tr-sc-lang').value = cfg.speechcpp.language;
+        if (el('tr-sc-vad')) el('tr-sc-vad').value = cfg.speechcpp.vadMode;
+        if (el('tr-sc-vad-box')) el('tr-sc-vad-box').classList.toggle('tr-hidden', cfg.speechcpp.vadMode !== 'server_vad');
+        if (el('tr-sc-vad-thresh')) el('tr-sc-vad-thresh').value = cfg.speechcpp.vadThreshold;
+        if (el('tr-sc-vad-pad')) el('tr-sc-vad-pad').value = cfg.speechcpp.vadPrefixPaddingMs;
+        if (el('tr-sc-vad-sil')) el('tr-sc-vad-sil').value = cfg.speechcpp.vadSilenceDurationMs;
+        if (el('tr-sc-tmode')) el('tr-sc-tmode').value = cfg.speechcpp.transcriptMode;
+        if (el('tr-sc-decoding')) el('tr-sc-decoding').value = cfg.speechcpp.decoding;
+        if (el('tr-sc-timestamps')) {
+            el('tr-sc-timestamps').checked = cfg.speechcpp.wordTimestamps;
+            el('tr-sc-timestamps').disabled = cfg.speechcpp.diarize;
+        }
+        if (el('tr-sc-diarize')) el('tr-sc-diarize').checked = cfg.speechcpp.diarize;
+        if (el('tr-sc-prompt')) el('tr-sc-prompt').value = cfg.speechcpp.prompt;
+        if (el('tr-sc-noise')) el('tr-sc-noise').value = cfg.speechcpp.noiseReduction;
+        if (el('tr-sc-keywords')) el('tr-sc-keywords').value = cfg.speechcpp.keywords;
+        if (el('tr-sc-keep-seg')) el('tr-sc-keep-seg').checked = cfg.speechcpp.keepSegments;
+        syncSpeechCppCommandHint();
 
         // Shared Line-Break controls in Transcribe modal
         syncLineBreakControls();
@@ -2195,10 +3299,15 @@
 
     // ── Quick Transcribe Button (Confirm Dialog) ──
     function renderQuickTranscribeConfirm() {
+        const scModel = cfg.speechcpp.model || (speechCppServerInfo.recognition && speechCppServerInfo.recognition.id) || 'auto';
         const provName = cfg.provider === 'whisperx'
             ? `WhisperX Local (${cfg.whisperx.model})`
-            : `Cohere Transcribe 2 (${String(cfg.cohere.model).split('/').pop()})`;
-        const urlStr = cfg.provider === 'whisperx' ? cfg.whisperx.url : cfg.cohere.url;
+            : (cfg.provider === 'speechcpp'
+                ? `speech.cpp (${scModel})`
+                : `Cohere Transcribe 2 (${String(cfg.cohere.model).split('/').pop()})`);
+        const urlStr = cfg.provider === 'whisperx'
+            ? cfg.whisperx.url
+            : (cfg.provider === 'speechcpp' ? cfg.speechcpp.url : cfg.cohere.url);
         const audioF = getSelectedAudioFile();
         const hasLyrics = (typeof lines !== 'undefined' && lines.length > 0) || Boolean(typeof lyricsFullname !== 'undefined' && lyricsFullname);
 
@@ -2700,11 +3809,12 @@
         quickBreakEditorLines('maxWords', n);
     }
 
-    // ── Raw JSON Import (Cohere Transcribe 2 & WhisperX Local) ──
+    // ── Raw JSON Import (Cohere Transcribe 2, WhisperX Local & speech.cpp) ──
     function unwrapRawJson(raw) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
         if (raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result) &&
-            (Array.isArray(raw.result.segments) || Array.isArray(raw.result.words) || (typeof raw.result.text === 'string' && raw.result.text.trim()))) {
+            (Array.isArray(raw.result.segments) || Array.isArray(raw.result.words) || Array.isArray(raw.result.tokens) ||
+             (typeof raw.result.text === 'string' && raw.result.text.trim()))) {
             return raw.result;
         }
         return raw;
@@ -2716,18 +3826,47 @@
 
         const hasSegments = Array.isArray(payload.segments) && payload.segments.length > 0;
         const hasWords = Array.isArray(payload.words) && payload.words.length > 0;
+        const hasTokens = Array.isArray(payload.tokens) && payload.tokens.length > 0;
         const hasText = typeof payload.text === 'string' && payload.text.trim().length > 0;
 
-        if (!hasSegments && !hasWords && !hasText) {
-            throw new Error('Could not find "segments", "words", or "text" in this JSON.');
+        if (!hasSegments && !hasWords && !hasTokens && !hasText) {
+            throw new Error('Could not find "segments", "words", "tokens", or "text" in this JSON.');
         }
 
-        const isWhisperX = hasSegments ||
-            Boolean(payload.source_file) ||
-            String(payload.model || '').toLowerCase().match(/^(tiny|base|small|medium|large|turbo)/);
+        const modelStr = String(payload.model || '');
+        const isExplicitSpeechCpp = hasTokens ||
+            typeof payload.stop === 'string' ||
+            Array.isArray(payload.languages) ||
+            typeof payload.untimed === 'string' ||
+            (isPlainObj(payload.usage) && payload.usage.type === 'duration') ||
+            (hasSegments && payload.segments.some((s) => isPlainObj(s) && (s.type === 'transcript.text.segment' || Array.isArray(s.speakers) || typeof s.speaker === 'number'))) ||
+            /(?:qwen3-asr|reazonspeech|parakeet|haas|nemotron|klab-asr|kanaria|zonos3|\.gguf)/i.test(modelStr);
+
+        const isExplicitWhisperX = Boolean(payload.source_file) ||
+            Boolean(payload.output_language || payload.source_language) ||
+            /^(tiny|base|small|medium|large|turbo)/i.test(modelStr) ||
+            (hasSegments && payload.segments.some((s) => isPlainObj(s) && (Array.isArray(s.words) || 'avg_logprob' in s || 'no_speech_prob' in s || 'seek' in s))) ||
+            (hasWords && payload.words.some((w) => isPlainObj(w) && 'score' in w));
+
+        const isExplicitCohere = payload.mode === 'align' ||
+            'alignment_error' in payload ||
+            'model_fallback' in payload ||
+            /^CohereLabs\//i.test(modelStr);
 
         const fakeFile = fileName ? { name: fileName } : null;
-        if (isWhisperX) {
+        if (isExplicitSpeechCpp) {
+            return normalizeSpeechCppResult(payload, fakeFile);
+        }
+        if (isExplicitWhisperX) {
+            return normalizeWhisperXResult(payload, fakeFile);
+        }
+        if (isExplicitCohere) {
+            return normalizeCohereResult(payload, fakeFile, payload.mode === 'align' ? 'align' : 'transcribe');
+        }
+        if (cfg.provider === 'speechcpp') {
+            return normalizeSpeechCppResult(payload, fakeFile);
+        }
+        if (hasSegments) {
             return normalizeWhisperXResult(payload, fakeFile);
         }
         return normalizeCohereResult(payload, fakeFile, payload.mode === 'align' ? 'align' : 'transcribe');
@@ -2794,7 +3933,9 @@
         // Load into Transcribe modal Preview & Raw JSON tabs (scoped to that provider tab)
         normalized.elapsed = '—';
         normalized.raw = parsed;
-        const targetProvider = normalized.provider === 'whisperx' ? 'whisperx' : 'cohere';
+        const targetProvider = normalized.provider === 'whisperx'
+            ? 'whisperx'
+            : (normalized.provider === 'speechcpp' ? 'speechcpp' : 'cohere');
         lastResults[targetProvider] = normalized;
         cfg.provider = targetProvider;
         saveCfg();
@@ -2805,7 +3946,7 @@
         syncResultViewForProvider();
         el('tr-out-tab-preview').click();
 
-        const label = targetProvider === 'whisperx' ? 'WhisperX' : 'Cohere';
+        const label = providerTag(targetProvider);
         setStatus(`Imported ${label} Raw JSON · ${normalized.words.length} words.`, 'ok');
         notify(`Imported ${label} Raw JSON into Preview. Adjust line rules if needed, then click Load into Editor.`, 'success', 3800);
         return true;
@@ -2873,20 +4014,16 @@
         if (el('tr-btn-reset')) el('tr-btn-reset').onclick = resetTranscribeSettings;
 
         // Provider switch
-        el('tr-prov-cohere').onclick = () => {
-            cfg.provider = 'cohere';
+        const switchProviderTab = (prov) => {
+            cfg.provider = prov;
             saveCfg();
             syncTranscribeFormFromState();
             syncResultViewForProvider();
             checkHealth(false);
         };
-        el('tr-prov-whisperx').onclick = () => {
-            cfg.provider = 'whisperx';
-            saveCfg();
-            syncTranscribeFormFromState();
-            syncResultViewForProvider();
-            checkHealth(false);
-        };
+        el('tr-prov-cohere').onclick = () => switchProviderTab('cohere');
+        el('tr-prov-whisperx').onclick = () => switchProviderTab('whisperx');
+        if (el('tr-prov-speechcpp')) el('tr-prov-speechcpp').onclick = () => switchProviderTab('speechcpp');
 
         // Health pill
         el('tr-health-pill').onclick = () => checkHealth(false);
@@ -2961,6 +4098,125 @@
             saveCfg();
             renderPreview();
         };
+
+        // speech.cpp connection & params (don't auto-send existing Bearer key to a newly edited URL)
+        if (el('tr-sc-url')) {
+            el('tr-sc-url').onchange = () => {
+                const newUrl = el('tr-sc-url').value.trim() || DEFAULT_CFG.speechcpp.url;
+                const changed = newUrl !== cfg.speechcpp.url;
+                cfg.speechcpp.url = newUrl;
+                speechCppServerInfo.checked = false;
+                saveCfg();
+                syncSpeechCppCommandHint();
+                if (changed && cfg.speechcpp.apiKey) {
+                    setStatus('URL changed — click the health pill to verify connection.', 'idle');
+                } else {
+                    checkHealth(false);
+                }
+            };
+        }
+        if (el('tr-sc-copy-cmd')) {
+            el('tr-sc-copy-cmd').onclick = () => copySafe(getSpeechCppServeCommand(), 'speech serve command copied.');
+        }
+        if (el('tr-sc-key')) {
+            el('tr-sc-key').onchange = () => {
+                cfg.speechcpp.apiKey = el('tr-sc-key').value.trim();
+                checkHealth(false);
+            };
+        }
+        if (el('tr-sc-model')) {
+            el('tr-sc-model').onchange = () => {
+                cfg.speechcpp.model = el('tr-sc-model').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-refresh')) {
+            el('tr-sc-refresh').onclick = () => checkHealth(true);
+        }
+        if (el('tr-sc-lang')) {
+            el('tr-sc-lang').onchange = () => {
+                cfg.speechcpp.language = el('tr-sc-lang').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-vad')) {
+            el('tr-sc-vad').onchange = () => {
+                cfg.speechcpp.vadMode = el('tr-sc-vad').value;
+                if (el('tr-sc-vad-box')) el('tr-sc-vad-box').classList.toggle('tr-hidden', cfg.speechcpp.vadMode !== 'server_vad');
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-vad-thresh')) {
+            el('tr-sc-vad-thresh').onchange = () => {
+                cfg.speechcpp.vadThreshold = clampNum(parseFloat(el('tr-sc-vad-thresh').value), 0.05, 0.95, 0.5);
+                el('tr-sc-vad-thresh').value = cfg.speechcpp.vadThreshold;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-vad-pad')) {
+            el('tr-sc-vad-pad').onchange = () => {
+                cfg.speechcpp.vadPrefixPaddingMs = Math.round(clampNum(parseInt(el('tr-sc-vad-pad').value, 10), 0, 2000, 300));
+                el('tr-sc-vad-pad').value = cfg.speechcpp.vadPrefixPaddingMs;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-vad-sil')) {
+            el('tr-sc-vad-sil').onchange = () => {
+                cfg.speechcpp.vadSilenceDurationMs = Math.round(clampNum(parseInt(el('tr-sc-vad-sil').value, 10), 100, 5000, 500));
+                el('tr-sc-vad-sil').value = cfg.speechcpp.vadSilenceDurationMs;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-tmode')) {
+            el('tr-sc-tmode').onchange = () => {
+                cfg.speechcpp.transcriptMode = el('tr-sc-tmode').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-decoding')) {
+            el('tr-sc-decoding').onchange = () => {
+                cfg.speechcpp.decoding = el('tr-sc-decoding').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-timestamps')) {
+            el('tr-sc-timestamps').onchange = () => {
+                cfg.speechcpp.wordTimestamps = el('tr-sc-timestamps').checked;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-diarize')) {
+            el('tr-sc-diarize').onchange = () => {
+                cfg.speechcpp.diarize = el('tr-sc-diarize').checked;
+                if (el('tr-sc-timestamps')) el('tr-sc-timestamps').disabled = cfg.speechcpp.diarize;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-prompt')) {
+            el('tr-sc-prompt').onchange = () => {
+                cfg.speechcpp.prompt = el('tr-sc-prompt').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-noise')) {
+            el('tr-sc-noise').onchange = () => {
+                cfg.speechcpp.noiseReduction = el('tr-sc-noise').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-keywords')) {
+            el('tr-sc-keywords').onchange = () => {
+                cfg.speechcpp.keywords = el('tr-sc-keywords').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-sc-keep-seg')) {
+            el('tr-sc-keep-seg').onchange = () => {
+                cfg.speechcpp.keepSegments = el('tr-sc-keep-seg').checked;
+                saveCfg();
+                renderPreview();
+            };
+        }
 
         // Audio dropzone inside Transcribe modal
         const dz = el('tr-dropzone');
@@ -3302,12 +4558,7 @@
                 if (irjOpen) {
                     e.preventDefault();
                     e.stopPropagation();
-                    if (isRunning && mode !== 'direct') {
-            notify('Wait for the running transcription job to finish (or abort it) before loading into Preview.', 'warning', 4000);
-            return false;
-        }
-
-        el('import-raw-json-modal').style.display = 'none';
+                    closeIrj();
                     return;
                 }
                 if (qmwOpen) {

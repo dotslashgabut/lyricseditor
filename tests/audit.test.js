@@ -293,3 +293,433 @@ test('getWordConfidence prefers 0..1 score over integer confidence and clamps bo
     assert.equal(getWordConfidence({ confidence: 150 }), 100);
     assert.equal(getWordConfidence({ confidence: -5 }), 0);
 });
+
+test('parser.js supports speech.cpp verbose_json, diarized_json, CLI tokens JSON, and untimed text', () => {
+    const p = loadParser();
+
+    // 1) speech.cpp verbose_json with segments + flat words + comma-joined multi-language tag
+    const verboseRaw = JSON.stringify({
+        task: 'transcribe',
+        language: 'ja,en',
+        duration: 5.2,
+        text: '明日 hello',
+        segments: [
+            { id: 0, start: 0.2, end: 2.4, text: '明日 hello' },
+        ],
+        words: [
+            { word: '明', start: 0.2, end: 0.6 },
+            { word: '日', start: 0.6, end: 1.1 },
+            { word: 'hello', start: 1.3, end: 2.4 },
+        ],
+    });
+    assert.equal(p.detectFormat('out.json', verboseRaw), 'json');
+    const verboseLines = p.parseJSON_(verboseRaw);
+    assert.equal(verboseLines.length, 1);
+    assert.equal(verboseLines[0].words.length, 3);
+    assert.equal(verboseLines[0].words[0].text, '明');
+    assert.equal(verboseLines[0].words[2].text, 'hello');
+    assert.equal(verboseLines[0].startMs, 200);
+    assert.equal(verboseLines[0].endMs, 2400);
+    const verboseMeta = p.parseMetadata(verboseRaw, 'json');
+    assert.equal(verboseMeta.language, 'ja');
+    assert.equal(verboseMeta.durationMs, 5200);
+
+    // 2) speech.cpp diarized_json (speakers labeled A, B + usage.seconds)
+    const diarizedRaw = JSON.stringify({
+        task: 'transcribe',
+        duration: 15.0,
+        text: 'Hello there. General Kenobi.',
+        segments: [
+            {
+                type: 'transcript.text.segment',
+                id: 'seg_0',
+                start: 1.0,
+                end: 4.5,
+                text: 'Hello there.',
+                speaker: 'A',
+                speakers: [{ speaker: 'A', start: 1.1, end: 4.4 }],
+            },
+            {
+                type: 'transcript.text.segment',
+                id: 'seg_1',
+                start: 5.0,
+                end: 8.5,
+                text: 'General Kenobi.',
+                speaker: 'B',
+                speakers: [{ speaker: 'B', start: 5.1, end: 8.4 }],
+            },
+        ],
+        usage: { type: 'duration', seconds: 15.0 },
+    });
+    const diarizedLines = p.parseJSON_(diarizedRaw);
+    assert.equal(diarizedLines.length, 2);
+    assert.equal(diarizedLines[0].text, 'A: Hello there.');
+    assert.equal(diarizedLines[1].text, 'B: General Kenobi.');
+
+    // 3) speech.cpp CLI/worker JSON (speech asr --format json) with subword tokens + integer speaker IDs + languages[]
+    const cliRaw = JSON.stringify({
+        text: 'Hello world 晴れ',
+        stop: 'complete',
+        languages: ['en', 'ja'],
+        segments: [
+            { start: 0.1, end: 2.0, text: 'Hello world 晴れ', speaker: 2 },
+        ],
+        tokens: [
+            { start: 0.1, end: 0.3, text: ' Hel' },
+            { start: 0.3, end: 0.6, text: 'lo' },
+            { start: 0.7, end: 1.2, text: ' world' },
+            { start: 1.3, end: 1.6, text: '晴' },
+            { start: 1.6, end: 2.0, text: 'れ' },
+        ],
+    });
+    assert.equal(p.isTranscriptionJSON(JSON.parse(cliRaw)), true);
+    const cliLines = p.parseJSON_(cliRaw);
+    assert.equal(cliLines.length, 1);
+    assert.equal(cliLines[0].text, 'A: Hello world 晴 れ');
+    assert.deepEqual(
+        JSON.parse(JSON.stringify(cliLines[0].words.map((w) => ({ text: w.text, startMs: w.startMs, endMs: w.endMs })))),
+        [
+            { text: 'Hello', startMs: 100, endMs: 600 },
+            { text: 'world', startMs: 700, endMs: 1200 },
+            { text: '晴', startMs: 1300, endMs: 1600 },
+            { text: 'れ', startMs: 1600, endMs: 2000 },
+        ]
+    );
+    const cliMeta = p.parseMetadata(cliRaw, 'json');
+    assert.equal(cliMeta.language, 'en');
+
+    // 4) Untimed Qwen3-ASR verbose_json distributes timestamps across duration
+    const untimedRaw = JSON.stringify({
+        task: 'transcribe',
+        language: 'en',
+        duration: 10.0,
+        text: 'Short\nShort',
+    });
+    const untimedLines = p.parseJSON_(untimedRaw);
+    assert.equal(untimedLines.length, 2);
+    assert.equal(untimedLines[0].startMs, 0);
+    assert.equal(untimedLines[0].endMs, 5000);
+    assert.equal(untimedLines[1].startMs, 5000);
+    assert.equal(untimedLines[1].endMs, 10000);
+});
+
+test('transcribe.js speech.cpp helpers: WAV validation, piece cutting, API key hygiene, and /v1/audio/transcriptions flow', async () => {
+    const trCode = fs.readFileSync(path.join(ROOT, 'transcribe.js'), 'utf8');
+
+    // Extract pure speech.cpp helper functions for direct unit testing
+    const extractFn = (name) => {
+        const re = new RegExp(`function ${name}\\([\\s\\S]*?\\n    \\}`);
+        const m = trCode.match(re);
+        assert.ok(m, `${name} should exist in transcribe.js`);
+        return m[0];
+    };
+
+    const helpers = vm.runInNewContext(`(() => {
+        const MAX_SPEECHCPP_WAV_BYTES = 24 * 1000 * 1000;
+        const SPEECH_UNSPACED_RE = /[\\u2E80-\\u2FDF\\u3000-\\u30FF\\u31F0-\\u33FF\\u3400-\\u4DBF\\u4E00-\\u9FFF\\uF900-\\uFAFF\\uFF00-\\uFFEF\\u{1AFF0}-\\u{1B16F}\\u{20000}-\\u{323AF}]/u;
+        function isPlainObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+        ${extractFn('isLocalOrPrivateHost')}
+        ${extractFn('normalizeUrl')}
+        ${extractFn('normalizeSpeechCppUrl')}
+        ${extractFn('inspectWavHeader')}
+        ${extractFn('encodePcm16MonoWavBlob')}
+        ${extractFn('cutSpeechPieces')}
+        ${extractFn('tokensToSpeechWords')}
+        ${extractFn('joinSpeechText')}
+        return { normalizeSpeechCppUrl, inspectWavHeader, encodePcm16MonoWavBlob, cutSpeechPieces, tokensToSpeechWords, joinSpeechText };
+    })()`, { Blob, DataView, ArrayBuffer, Float32Array, Uint8Array, URL, Math, Number, String, Boolean, Array });
+
+    // URL normalization strips trailing /v1 for speech.cpp
+    assert.equal(helpers.normalizeSpeechCppUrl('http://127.0.0.1:8080/v1/'), 'http://127.0.0.1:8080');
+    assert.equal(helpers.normalizeSpeechCppUrl('localhost:8080/v1'), 'http://localhost:8080');
+
+    // Encode a 16-bit mono WAV and verify inspectWavHeader accepts it and rejects non-WAV
+    const samples = new Float32Array(16000); // 1.0s at 16kHz
+    for (let i = 0; i < samples.length; i++) samples[i] = Math.sin(i * 0.05) * 0.3;
+    const wavBlob = helpers.encodePcm16MonoWavBlob(samples, 16000);
+    const wavBuf = await wavBlob.arrayBuffer();
+    const wavCheck = helpers.inspectWavHeader(wavBuf, wavBuf.byteLength);
+    assert.equal(wavCheck.valid, true);
+    assert.equal(wavCheck.channels, 1);
+    assert.equal(wavCheck.sampleRate, 16000);
+    assert.equal(wavCheck.bitsPerSample, 16);
+    assert.ok(Math.abs(wavCheck.durationSec - 1.0) < 0.001);
+
+    const fakeMp3 = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, ...new Array(60).fill(0)]).buffer;
+    assert.equal(helpers.inspectWavHeader(fakeMp3, 64).valid, false);
+
+    // Piece cutter splits oversized audio at the quietest frame in the trailing window
+    const rate = 1000;
+    const longSamples = new Float32Array(5000); // 5s at 1kHz
+    longSamples.fill(0.5);
+    // Insert silence at 2.1s..2.3s (within trailing window of maxWavBytes = 44 + 2500*2 = 5044 bytes -> maxSamples = 2500)
+    for (let i = 2100; i < 2300; i++) longSamples[i] = 0;
+    const pieces = helpers.cutSpeechPieces(longSamples, rate, 44 + 2500 * 2);
+    assert.ok(pieces.length >= 2, 'Should split into multiple pieces');
+    assert.ok(pieces[1].startSec >= 2.1 && pieces[1].startSec <= 2.3, `Expected cut in silent region, got ${pieces[1].startSec}s`);
+
+    // CJK vs Latin smart joining across pieces
+    assert.equal(helpers.joinSpeechText('Hello', 'world'), 'Hello world');
+    assert.equal(helpers.joinSpeechText('東京は', '晴れです'), '東京は晴れです');
+
+    // Full DOM + fetch integration test of transcribe.js speech.cpp flow
+    const elements = new Map();
+    const makeEl = (id) => {
+        const classes = new Set();
+        const attrs = new Map();
+        const listeners = {};
+        const node = {
+            id,
+            value: '',
+            checked: false,
+            disabled: false,
+            textContent: '',
+            innerHTML: '',
+            title: '',
+            style: { display: 'none', width: '0%', color: '' },
+            dataset: {},
+            options: [],
+            files: [],
+            className: '',
+            tagName: 'DIV',
+            classList: {
+                add: (...cs) => cs.forEach((c) => classes.add(c)),
+                remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+                toggle: (c, force) => {
+                    const add = force !== undefined ? Boolean(force) : !classes.has(c);
+                    if (add) classes.add(c); else classes.delete(c);
+                    return add;
+                },
+                contains: (c) => classes.has(c),
+            },
+            setAttribute: (k, v) => attrs.set(k, String(v)),
+            getAttribute: (k) => attrs.get(k) || null,
+            removeAttribute: (k) => attrs.delete(k),
+            appendChild: () => {},
+            replaceChildren: (...opts) => { node.options = opts; },
+            querySelector: () => ({ textContent: '', disabled: false }),
+            addEventListener: (ev, fn) => { listeners[ev] = fn; },
+            removeEventListener: () => {},
+            focus: () => {},
+            select: () => {},
+            load: () => {},
+            pause: () => {},
+            click: () => { if (typeof node.onclick === 'function') node.onclick({ preventDefault() {} }); },
+            _listeners: listeners,
+        };
+        return node;
+    };
+    const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, makeEl(id));
+        return elements.get(id);
+    };
+
+    const storage = new Map();
+    const fetchCalls = [];
+    let mockUntimedModel = false;
+
+    const mockFetch = async (url, init = {}) => {
+        fetchCalls.push({ url, init });
+        if (url.endsWith('/health')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => 'application/json' },
+                json: async () => ({ status: 'ok' }),
+            };
+        }
+        if (url.endsWith('/v1/models')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => 'application/json' },
+                json: async () => ({
+                    object: 'list',
+                    data: [
+                        {
+                            id: mockUntimedModel ? 'Qwen3-ASR-0.6B' : 'cohere-transcribe-2.1B-v2.0',
+                            object: 'model',
+                            version: '0.9.4',
+                            speech: {
+                                name: mockUntimedModel ? 'Qwen3-ASR-0.6B' : 'cohere-transcribe-2.1B-v2.0',
+                                task: 'recognition',
+                                sample_rate: 16000,
+                                weight_type: 'Q8_0',
+                                device: 'Vulkan0',
+                                languages: ['en', 'ja'],
+                                options: mockUntimedModel
+                                    ? [{ name: 'language', type: 'string' }, { name: 'prompt', type: 'string' }]
+                                    : [{ name: 'language', type: 'string' }, { name: 'timestamps', type: 'bool' }, { name: 'transcript_mode', type: 'string', choices: ['verbatim', 'clean'] }],
+                            },
+                        },
+                        {
+                            id: 'silero-vad-309K-v6.2',
+                            object: 'model',
+                            speech: { task: 'detection' },
+                        },
+                    ],
+                }),
+            };
+        }
+        if (url.endsWith('/v1/audio/transcriptions')) {
+            const fd = init.body;
+            const granularities = fd.getAll('timestamp_granularities[]');
+            const chunkStrat = fd.get('chunking_strategy');
+            assert.equal(chunkStrat, 'auto', 'Auto VAD should enable chunking_strategy=auto when silero-vad is loaded');
+            if (mockUntimedModel) {
+                assert.equal(granularities.length, 0, 'Should omit timestamp_granularities[] when model lacks timestamps option');
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: { get: (h) => (h.toLowerCase() === 'content-type' ? 'application/json' : 'complete') },
+                    json: async () => ({
+                        task: 'transcribe',
+                        language: 'en',
+                        duration: 6.0,
+                        text: 'First lyric line. Second lyric line.',
+                    }),
+                };
+            }
+            assert.deepEqual(granularities, ['segment', 'word']);
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: (h) => (h.toLowerCase() === 'content-type' ? 'application/json' : 'complete') },
+                json: async () => ({
+                    task: 'transcribe',
+                    language: 'en',
+                    duration: 4.0,
+                    text: 'Hello world',
+                    segments: [{ id: 0, start: 0.2, end: 1.8, text: 'Hello world' }],
+                    words: [
+                        { word: 'Hello', start: 0.2, end: 0.8 },
+                        { word: 'world', start: 0.9, end: 1.8 },
+                    ],
+                }),
+            };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const wavFileObj = new File([wavBuf], 'test-song.wav', { type: 'audio/wav' });
+    const toasts = [];
+    const sandbox = {
+        console,
+        Math,
+        Number,
+        String,
+        Boolean,
+        Array,
+        Object,
+        RegExp,
+        Date,
+        JSON,
+        Map,
+        Set,
+        Promise,
+        URL: Object.assign(URL, { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} }),
+        Blob,
+        File,
+        FormData,
+        AbortController,
+        DataView,
+        ArrayBuffer,
+        Float32Array,
+        Uint8Array,
+        TypeError,
+        Error,
+        Option: function (text, value) { this.textContent = text; this.text = text; this.value = value; },
+        performance: { now: () => 1000 },
+        setTimeout,
+        clearTimeout,
+        setInterval: () => 1,
+        clearInterval: () => {},
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame: () => {},
+        fetch: mockFetch,
+        localStorage: {
+            getItem: (k) => storage.get(k) || null,
+            setItem: (k, v) => storage.set(k, String(v)),
+        },
+        navigator: {},
+        document: {
+            readyState: 'complete',
+            hidden: false,
+            getElementById: getEl,
+            createElement: (tag) => makeEl(tag),
+            querySelectorAll: () => [],
+            addEventListener: () => {},
+        },
+        confirm: () => true,
+        showToast: (msg, type) => toasts.push({ msg, type }),
+        lines: [],
+        lyricsFullname: '',
+        lyricsFilename: '',
+        originalFilename: 'lyrics',
+        lastImportFormat: 'lrc',
+        duration: 0,
+        audioFilename: 'test-song.wav',
+        audioFullname: 'test-song.wav',
+        lastAudioFile: wavFileObj,
+        appMetadata: {},
+        saveAppMetadata: () => {},
+        normalizeLines: () => {},
+        updateFileUI: () => {},
+        pushHistory: () => {},
+        renderTimeline: () => {},
+        updateDisplay: () => {},
+        stopPlay: () => {},
+    };
+    sandbox.window = sandbox;
+    sandbox.window.isSecureContext = true;
+    sandbox.window.location = { protocol: 'https:', origin: 'https://dotslashgabut.github.io' };
+    sandbox.addEventListener = () => {};
+    vm.createContext(sandbox);
+    vm.runInContext(trCode, sandbox, { filename: 'transcribe.js' });
+
+    // Open modal, switch to speech.cpp tab, enter API key & verify key is NEVER persisted in localStorage
+    sandbox.LyricsTranscribe.open();
+    getEl('tr-prov-speechcpp').click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(
+        getEl('tr-sc-cmd').textContent,
+        'speech serve cohere-transcribe-2.0-nano silero-vad --cors-origin "https://dotslashgabut.github.io"'
+    );
+    assert.equal(getEl('tr-sc-https-note').classList.contains('tr-https-active'), true);
+
+    getEl('tr-sc-key').value = 'secret-proxy-token';
+    getEl('tr-sc-key').onchange();
+    getEl('tr-sc-lang').value = 'en';
+    getEl('tr-sc-lang').onchange();
+
+    const persistedCfg = JSON.parse(storage.get('lyricseditor_transcribe_cfg'));
+    assert.equal(persistedCfg.provider, 'speechcpp');
+    assert.equal(persistedCfg.speechcpp.apiKey, '', 'speech.cpp API key must never be saved to localStorage');
+
+    // Run timed speech.cpp transcription & apply to editor
+    await getEl('tr-btn-run').onclick();
+    assert.equal(getEl('tr-st-provider').textContent, 'speech.cpp');
+    assert.equal(getEl('tr-st-words').textContent, '2');
+    getEl('tr-btn-apply').onclick();
+
+    assert.equal(sandbox.lines.length, 1);
+    assert.equal(sandbox.lines[0].text, 'Hello world');
+    assert.equal(sandbox.lines[0].words.length, 2);
+    assert.equal(sandbox.lyricsFullname, 'test-song (speech.cpp).elrc');
+    assert.equal(sandbox.appMetadata.language, 'en');
+
+    // Test untimed model (Qwen3-ASR) capability detection + sentence break formatting
+    mockUntimedModel = true;
+    getEl('tr-sc-refresh').click();
+    await new Promise((r) => setTimeout(r, 30));
+    getEl('tr-lb-dot').checked = true;
+    getEl('tr-lb-dot').onchange();
+
+    await getEl('tr-btn-run').onclick();
+    getEl('tr-btn-apply').onclick();
+    assert.equal(sandbox.lines.length, 2);
+    assert.equal(sandbox.lines[0].text, 'First lyric line.');
+    assert.equal(sandbox.lines[1].text, 'Second lyric line.');
+    assert.equal(sandbox.lyricsFullname, 'test-song (speech.cpp).lrc');
+});
