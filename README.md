@@ -35,12 +35,12 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - Automatic gap filling and overlapping prevention, with an **Overlap Mode** toggle for when lines are meant to overlap (e.g. duets and background vocals).
     - Set a line's exact start/end in the Edit Line popup (`HH:MM:SS.xxx`), and optionally **Distribute Words by Letters** on apply.
 - **Local API Transcription & Line Break Tools**:
-    - Built-in **Transcribe / Align (Local API)** integration for [**Cohere Transcribe 2 Local**](https://github.com/dotslashgabut/CohereTranscribe2-Windows-Portable) (transcribe & forced align) and [**WhisperX Local**](https://github.com/dotslashgabut/WhisperX-Studio-WebUI-Windows-Portable) (v1 sync / v2 async with progress polling, abort, and optional speaker diarization), with **microphone recording**, **separate per-provider results** (Preview, Raw JSON, Stats, and Warnings stay isolated per tab), and one-click loading of audio/mic recordings + results into the editor.
+    - Built-in **Transcribe / Align (Local API)** integration for [**Cohere Transcribe 2 Local**](https://github.com/dotslashgabut/CohereTranscribe2-Windows-Portable) (transcribe & forced align), [**WhisperX Local**](https://github.com/dotslashgabut/WhisperX-Studio-WebUI-Windows-Portable) (v1 sync / v2 async with progress polling, abort, and optional speaker diarization), and [**speech.cpp**](https://github.com/nyosegawa/speech.cpp) (`speech serve` `/v1/audio/transcriptions` with live `/v1/models` capability detection, automatic in-browser 16-bit mono WAV conversion & >24 MB quiet-frame chunking, `server_vad` region chunking, `diarized_json`, prompt/keywords/noise reduction, and untimed ASR fallback), with **microphone recording**, **separate per-provider results** (Preview, Raw JSON, Stats, and Warnings stay isolated per tab), and one-click loading of audio/mic recordings + results into the editor.
     - **Quick Transcribe** toolbar button with a confirmation popup and a compact floating progress & abort widget (doesn't open the full config popup while running).
-    - **Raw JSON Import** (paste, browse, or drag-and-drop) and automatic detection for Cohere / WhisperX JSON outputs.
+    - **Raw JSON Import** (paste, browse, or drag-and-drop) and automatic detection for Cohere / WhisperX / speech.cpp JSON outputs.
     - **Line Break & Pause Formatter** (`Line Pause`, `Max Words / Line` with custom `▲`/`▼` spinner arrows, `Break at "."`, `Break at ","`) with live preview, plus **Quick Break at "."**, **Quick Break at ","**, and **Quick Break: Max Words / Line...** (custom value popup with presets and live split preview; preserves existing line breaks).
 - **Smart Tools**:
-    - **Transcription & Line Breaks**: Transcribe / Align (Local API), Import Raw JSON (Cohere / WhisperX), Line Break & Pause Formatter, Quick Break at ".", Quick Break at ",", Quick Break: Max Words / Line.
+    - **Transcription & Line Breaks**: Transcribe / Align (Local API), Import Raw JSON (Cohere / WhisperX / speech.cpp), Line Break & Pause Formatter, Quick Break at ".", Quick Break at ",", Quick Break: Max Words / Line.
     - **Global Tools**: Shift Time, Find & Replace, Sort by Time, Remove Empty Lines, Fill Gaps with Empty Lines, Fill Gap to End of Audio, Fix Overlaps (Shrink), Fix Overlaps (Shrink, Keep BG Vocals), Fix Jumps (Push Sequential), Merge/Split Selected Lines, Smart Merge (via Ref File), Sync Line to Words, Clear All.
     - **Background Vocals**: Convert BG Vocals to Main Lines, Remove Background Vocals.
     - **Word Tools**: Auto-Generate Word Timings, Fill Gaps, Convert Word Blocks to Lines (including ghost blocks to empty lines), Convert Empty Lines to Ghost Words, Convert Ghost Words to Empty Lines, Convert Ghost Words to Empty Lines (≥ 1s), Convert Ghost Words to Empty Lines (≥ ms)..., Remove Word Overlaps, Remove Empty Words, Compact Whitespace, Clear Word Timings, Merge Words in Lines, Split Words in Lines, Join Words (No Spaces), Distribute Words Evenly, Distribute Words by Letters.
@@ -99,7 +99,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 - TTML (Timed Text Markup Language / Apple iTunes / Apple Music, including `itunes:song-part` / `itunes:songPart` song parts)
 - LRCLIB & LyricsFile (`.lyricsfile`, `.lyricsfile.yaml`, `.yaml`, `.yml`)
 - Bidirectional JSON (.json with Confidence, Agents, & Song Parts)
-- Cohere Transcribe 2 & WhisperX JSON (`.json` — `verbose_json`, v2 result/job wrapper, flat `words` arrays, or text-only output)
+- Cohere Transcribe 2, WhisperX & speech.cpp JSON (`.json` — `verbose_json`, `diarized_json`, `speech asr --format json` `tokens`, v2 result/job wrapper, flat `words` arrays, or text-only output)
 - YouTube XML (SRV1, SRV2, SRV3)
 - YouTube JSON3
 - Audacity Labels (.txt)
@@ -132,6 +132,62 @@ These advanced tools are designed to fix one of the most common issues in lyric 
     - If your file contains multiple segments (e.g., an Audacity Label file with separate word and phrase tracks), the **Multiple Segments** modal will appear.
     - Choose **Smart Import** to manually select which track is the **Primary** source and which is the **Reference** source.
     - The editor will execute the merge logic using the internal data of the single file, including built-in line-count validation and text similarity checks.
+
+##  Local API Setup: speech.cpp & CORS
+
+To transcribe audio locally with [**speech.cpp**](https://github.com/nyosegawa/speech.cpp) (`Tools → Transcribe / Align (Local API)...` → **speech.cpp** tab, or **Quick Transcribe** via **`B`**):
+
+### 1. Install `speech.cpp`
+
+- **Windows x64 (PowerShell)**:
+  ```powershell
+  irm https://raw.githubusercontent.com/nyosegawa/speech.cpp/main/install.ps1 | iex
+  ```
+- **macOS (Apple Silicon) & Linux x86-64**:
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/nyosegawa/speech.cpp/main/install.sh | sh
+  ```
+
+Open a new terminal after installation. Models download automatically the first time `speech serve` names them.
+
+### 2. Run `speech serve` with `--cors-origin`
+
+By default, `speech serve` listens on `http://127.0.0.1:8080` and refuses cross-origin browser requests (`403 origin_not_allowed`). Pass `--cors-origin` so LyricsEditor can call the API from your browser:
+
+- **Allow a specific web origin (recommended)**:
+  ```sh
+  speech serve cohere-transcribe-2.0-nano silero-vad --cors-origin "https://dotslashgabut.github.io"
+  ```
+  > **Note**: An HTTP `Origin` is `scheme://host[:port]` only — **do not** include a trailing `/` or URL path (use `https://dotslashgabut.github.io`, not `https://dotslashgabut.github.io/lyricseditor/`). Repeat `--cors-origin` to allow multiple origins (the **speech.cpp** tab in LyricsEditor generates a ready-to-copy command for your current page origin).
+
+- **Allow any origin**:
+  ```sh
+  speech serve cohere-transcribe-2.0-nano silero-vad --cors-origin "*"
+  ```
+  *(Always wrap `"*"` in quotes so your shell does not expand `*` into directory filenames.)*
+
+**Common ASR & companion models**:
+| Model | Notes |
+| :--- | :--- |
+| `cohere-transcribe-2.0-nano` / `cohere-transcribe-2.0` | 14 languages, punctuation, 10 ms word & segment timestamps |
+| `parakeet-tdt-0.6b-v3` | 25 European languages, punctuation, word & segment timestamps |
+| `reazonspeech-v2` / `haas-ja-v1.5` | Japanese with punctuation, word & segment timestamps |
+| `qwen3-asr-0.6b` / `qwen3-asr-1.7b` | 30 languages (plain transcript; LyricsEditor formats lines across the audio duration) |
+| `silero-vad` | Companion VAD model enabling `chunking_strategy` (`server_vad`) for long audio (>60s) |
+| `nemotron-3-diarization` | Companion speaker diarization model (use alongside `silero-vad` for `diarized_json`) |
+| `re-use` | Companion speech enhancement model for `noise_reduction` (`near_field` / `far_field`) |
+
+> LyricsEditor automatically converts non-WAV audio (`MP3`, `FLAC`, `M4A`, `OGG`, `Opus`, `MP4`, `WebM`, `AIFF`) and files over 24 MB into 16-bit mono WAV in your browser before uploading.
+
+### 3. Accessing Local `http://` API from an `https://` Web Page
+
+When opening LyricsEditor over **HTTPS** (e.g. GitHub Pages) while `speech serve` runs locally over **HTTP**, keep **API Base URL** set to `http://127.0.0.1:8080`:
+
+- **Chrome & Edge**: `http://127.0.0.1` is exempt from Mixed Content blocking, **but** Chrome/Edge show a **Local Network Access** permission prompt on first connection — click **Allow** (or click the tune/lock icon left of the URL bar → set **Local network** / **Apps on device** to **Allow**, then reload).
+- **Firefox**: Connects directly to `http://127.0.0.1:8080` once `--cors-origin` is set.
+- **Brave**: Brave Shields blocks public HTTPS pages from reaching `127.0.0.1` by default — turn **Shields Off** for the editor page.
+- **Safari**: Strictly blocks all `http://` requests from `https://` pages as Mixed Content — either serve LyricsEditor locally over `http://127.0.0.1` (e.g. `npx serve` / `python -m http.server`) or put a local HTTPS proxy in front of `speech serve`.
+- **Another machine on your LAN (`192.168.x.x`)**: Browsers block `https://` pages from calling plain `http://192.168.x.x:8080`. Forward the port locally via SSH (`ssh -L 8080:127.0.0.1:8080 user@192.168.x.x`) and use `http://127.0.0.1:8080`, or place an HTTPS reverse proxy (Caddy, Tailscale HTTPS, Cloudflare Tunnel) in front of `speech serve`.
 
 ##  Keyboard Shortcuts
 
