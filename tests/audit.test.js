@@ -448,6 +448,31 @@ test('transcribe.js speech.cpp helpers: WAV validation, piece cutting, API key h
     const fakeMp3 = new Uint8Array([0x49, 0x44, 0x33, 0x04, 0x00, 0x00, ...new Array(60).fill(0)]).buffer;
     assert.equal(helpers.inspectWavHeader(fakeMp3, 64).valid, false);
 
+    // Reject streamed/truncated WAVs so prepareSpeechCppWavPieces re-encodes them cleanly
+    const truncBuf = wavBuf.slice(0, wavBuf.byteLength - 2);
+    assert.equal(helpers.inspectWavHeader(truncBuf, truncBuf.byteLength).valid, false, 'Should reject truncated data chunk');
+
+    const streamBuf = wavBuf.slice(0);
+    const streamView = new DataView(streamBuf);
+    streamView.setUint32(4, 0xFFFFFFFF, true);
+    streamView.setUint32(40, 0xFFFFFFFF, true);
+    assert.equal(helpers.inspectWavHeader(streamBuf, streamBuf.byteLength).valid, false, 'Should reject placeholder 0xFFFFFFFF sizes');
+
+    const partialTrailing = new Uint8Array(wavBuf.byteLength + 6);
+    partialTrailing.set(new Uint8Array(wavBuf), 0);
+    partialTrailing.set([0x4C, 0x49, 0x53, 0x54, 0x10, 0x00], wavBuf.byteLength); // truncated LIST chunk header
+    assert.equal(helpers.inspectWavHeader(partialTrailing.buffer, partialTrailing.byteLength).valid, false, 'Should reject trailing/truncated chunk after data');
+
+    const badRiffSize = wavBuf.slice(0);
+    new DataView(badRiffSize).setUint32(4, badRiffSize.byteLength + 100, true);
+    assert.equal(helpers.inspectWavHeader(badRiffSize, badRiffSize.byteLength).valid, false, 'Should reject mismatched RIFF size');
+
+    const partialFrame = wavBuf.slice(0);
+    const pfView = new DataView(partialFrame);
+    pfView.setUint32(40, pfView.getUint32(40, true) - 1, true);
+    pfView.setUint32(4, pfView.getUint32(4, true) - 1, true);
+    assert.equal(helpers.inspectWavHeader(partialFrame, partialFrame.byteLength).valid, false, 'Should reject unaligned partial PCM frame');
+
     // Piece cutter splits oversized audio at the quietest frame in the trailing window
     const rate = 1000;
     const longSamples = new Float32Array(5000); // 5s at 1kHz
@@ -684,7 +709,7 @@ test('transcribe.js speech.cpp helpers: WAV validation, piece cutting, API key h
 
     assert.equal(
         getEl('tr-sc-cmd').textContent,
-        'speech serve cohere-transcribe-2.0-nano silero-vad --cors-origin "https://dotslashgabut.github.io"'
+        'speech serve cohere-transcribe-2.0-nano silero-vad --cors-origin "*"'
     );
     assert.equal(getEl('tr-sc-https-note').classList.contains('tr-https-active'), true);
 
@@ -722,4 +747,415 @@ test('transcribe.js speech.cpp helpers: WAV validation, piece cutting, API key h
     assert.equal(sandbox.lines[0].text, 'First lyric line.');
     assert.equal(sandbox.lines[1].text, 'Second lyric line.');
     assert.equal(sandbox.lyricsFullname, 'test-song (speech.cpp).lrc');
+});
+
+test('transcribe.js audio.cpp helpers and /v1/audio/transcriptions/details flow with fallback', async () => {
+    const trCode = fs.readFileSync(path.join(ROOT, 'transcribe.js'), 'utf8');
+
+    const extractFn = (name) => {
+        const re = new RegExp(`function ${name}\\([\\s\\S]*?\\n    \\}`);
+        const m = trCode.match(re);
+        assert.ok(m, `${name} should exist in transcribe.js`);
+        return m[0];
+    };
+
+    const helpers = vm.runInNewContext(`(() => {
+        function isPlainObj(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
+        ${extractFn('isLocalOrPrivateHost')}
+        ${extractFn('normalizeUrl')}
+        ${extractFn('normalizeAudioCppUrl')}
+        ${extractFn('parseAudioCppModelsPayload')}
+        ${extractFn('audioCppSpanToSeconds')}
+        ${extractFn('buildAudioCppAlignBatches')}
+        ${extractFn('encodePcm16MonoWavBlob')}
+        return { normalizeAudioCppUrl, parseAudioCppModelsPayload, audioCppSpanToSeconds, buildAudioCppAlignBatches, encodePcm16MonoWavBlob };
+    })()`, { Blob, DataView, ArrayBuffer, Float32Array, Uint8Array, URL, Math, Number, String, Boolean, Array });
+
+    assert.equal(helpers.normalizeAudioCppUrl('http://127.0.0.1:8080/v1/'), 'http://127.0.0.1:8080');
+    assert.equal(helpers.normalizeAudioCppUrl('localhost:8080/v1'), 'http://localhost:8080');
+
+    const parsedModels = helpers.parseAudioCppModelsPayload({
+        data: [
+            { id: 'pocket-tts', family: 'pocket_tts', task: 'tts', loaded: false },
+            { id: 'qwen3-asr', family: 'qwen3_asr', task: 'asr', loaded: true, backend: 'cuda' },
+            { id: 'parakeet-tdt', family: 'parakeet_tdt', task: 'asr', loaded: false, device: 'vulkan' },
+            { id: 'qwen3-align', family: 'qwen3_forced_aligner', task: 'align', loaded: true, backend: 'cuda' },
+        ],
+    }, 'http://127.0.0.1:8080', { version: '1.2.3' });
+    assert.equal(parsedModels.version, '1.2.3');
+    assert.equal(parsedModels.models.length, 4);
+    assert.equal(parsedModels.asrModels.length, 2);
+    assert.equal(parsedModels.asrModels[0].id, 'qwen3-asr');
+    assert.equal(parsedModels.asrModels[0].loaded, true);
+    assert.equal(parsedModels.alignModels.length, 1);
+    assert.equal(parsedModels.alignModels[0].id, 'qwen3-align');
+
+    assert.deepEqual(
+        { ...helpers.audioCppSpanToSeconds({ start_sample: 3200, end_sample: 16000 }, 16000) },
+        { start: 0.2, end: 1.0 }
+    );
+    assert.deepEqual(
+        { ...helpers.audioCppSpanToSeconds({ start_ms: 250, end_ms: 1250 }, 16000) },
+        { start: 0.25, end: 1.25 }
+    );
+    assert.deepEqual(
+        { ...helpers.audioCppSpanToSeconds({ start: 1.5, end: 2.2 }, 16000) },
+        { start: 1.5, end: 2.2 }
+    );
+
+    const alignBatches = helpers.buildAudioCppAlignBatches([
+        { text: 'Verse one', startMs: 1000, endMs: 40000 },
+        { text: '  ', startMs: 40000, endMs: 41000 },
+        { text: 'Verse two', startMs: 41000, endMs: 85000 },
+        { text: 'Chorus one', startMs: 92000, endMs: 130000 },
+        { text: 'Chorus two', startMs: 131000, endMs: 165000 },
+    ], { maxWindowMs: 90000, padMs: 400, totalDurationMs: 170000 });
+    assert.equal(alignBatches.length, 2);
+    assert.equal(alignBatches[0].text, 'Verse one\nVerse two');
+    assert.equal(alignBatches[0].sliceStartMs, 600);
+    assert.equal(alignBatches[0].sliceEndMs, 85400);
+    assert.equal(alignBatches[1].text, 'Chorus one\nChorus two');
+    assert.equal(alignBatches[1].sliceStartMs, 91600);
+    assert.equal(alignBatches[1].sliceEndMs, 165400);
+
+    // Tight gap splits padding evenly so batches do not bleed into each other
+    const tightBatches = helpers.buildAudioCppAlignBatches([
+        { text: 'Line A', startMs: 0, endMs: 80000 },
+        { text: 'Line B', startMs: 80200, endMs: 120000 },
+    ], { maxWindowMs: 90000, padMs: 400, totalDurationMs: 125000 });
+    assert.equal(tightBatches.length, 2);
+    assert.equal(tightBatches[0].sliceEndMs, 80100);
+    assert.equal(tightBatches[1].sliceStartMs, 80100);
+
+    const samples = new Float32Array(16000);
+    for (let i = 0; i < samples.length; i++) samples[i] = Math.sin(i * 0.05) * 0.3;
+    const wavBuf = await helpers.encodePcm16MonoWavBlob(samples, 16000).arrayBuffer();
+    const wavFileObj = new File([wavBuf], 'ac-test.wav', { type: 'audio/wav' });
+
+    const elements = new Map();
+    const makeEl = (id) => {
+        const classes = new Set();
+        const attrs = new Map();
+        const node = {
+            id,
+            value: '',
+            checked: false,
+            disabled: false,
+            textContent: '',
+            innerHTML: '',
+            title: '',
+            style: { display: 'none', width: '0%', color: '' },
+            dataset: {},
+            options: [],
+            files: [],
+            className: '',
+            tagName: 'DIV',
+            classList: {
+                add: (...cs) => cs.forEach((c) => classes.add(c)),
+                remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+                toggle: (c, force) => {
+                    const add = force !== undefined ? Boolean(force) : !classes.has(c);
+                    if (add) classes.add(c); else classes.delete(c);
+                    return add;
+                },
+                contains: (c) => classes.has(c),
+            },
+            setAttribute: (k, v) => attrs.set(k, String(v)),
+            getAttribute: (k) => attrs.get(k) || null,
+            removeAttribute: (k) => attrs.delete(k),
+            appendChild: () => {},
+            replaceChildren: (...opts) => { node.options = opts; },
+            querySelector: () => ({ textContent: '', disabled: false }),
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            focus: () => {},
+            select: () => {},
+            load: () => {},
+            pause: () => {},
+            click: () => { if (typeof node.onclick === 'function') node.onclick({ preventDefault() {} }); },
+        };
+        return node;
+    };
+    const getEl = (id) => {
+        if (!elements.has(id)) elements.set(id, makeEl(id));
+        return elements.get(id);
+    };
+
+    const storage = new Map();
+    const fetchCalls = [];
+    let detailsMissing = false;
+
+    const mockFetch = async (url, init = {}) => {
+        fetchCalls.push({ url, init });
+        if (url.endsWith('/health')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => 'application/json' },
+                json: async () => ({ status: 'ok', version: '0.5.0' }),
+            };
+        }
+        if (url.endsWith('/v1/models')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => 'application/json' },
+                json: async () => ({
+                    object: 'list',
+                    data: [
+                        { id: 'pocket-tts', family: 'pocket_tts', task: 'tts', loaded: false },
+                        { id: 'parakeet-tdt', family: 'parakeet_tdt', task: 'asr', loaded: true, backend: 'cuda' },
+                        { id: 'qwen3-align', family: 'qwen3_forced_aligner', task: 'align', loaded: false, backend: 'cuda' },
+                    ],
+                }),
+            };
+        }
+        if (url.endsWith('/v1/audio/transcriptions/details')) {
+            if (detailsMissing) {
+                return {
+                    ok: false,
+                    status: 404,
+                    headers: { get: () => 'application/json' },
+                    json: async () => ({ error: 'Not found' }),
+                };
+            }
+            const fd = init.body;
+            assert.equal(fd.get('model'), 'parakeet-tdt');
+            assert.equal(fd.get('language'), 'en');
+            assert.equal(fd.get('options'), JSON.stringify({ beam_size: 2, return_timestamps: true }));
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => 'application/json' },
+                json: async () => ({
+                    text: 'Hello audio',
+                    language: 'en',
+                    sample_rate: 16000,
+                    words: [
+                        { word: 'Hello', start_sample: 3200, end_sample: 9600, confidence: 0.96 },
+                        { word: 'audio', start_sample: 11200, end_sample: 16000, confidence: 0.91 },
+                    ],
+                    speaker_turns: [
+                        { start_sample: 0, end_sample: 16000, speaker_id: 'speaker_0', confidence: 0.99 },
+                    ],
+                    timing: { audio_duration_ms: 1000 },
+                }),
+            };
+        }
+        if (url.endsWith('/v1/audio/transcriptions')) {
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => 'application/json' },
+                json: async () => ({ text: 'Fallback plain text.' }),
+            };
+        }
+        if (url.endsWith('/v1/audio/alignments')) {
+            const fd = init.body;
+            assert.equal(fd.get('model'), 'qwen3-align');
+            assert.equal(fd.get('language'), 'en');
+            assert.equal(fd.get('text'), 'First line\nSecond line');
+            return {
+                ok: true,
+                status: 200,
+                headers: { get: () => 'application/json' },
+                json: async () => ({
+                    sample_rate: 16000,
+                    words: [
+                        { word: 'First', start_sample: 0, end_sample: 4000 },
+                        { word: 'line', start_sample: 4000, end_sample: 8000 },
+                        { word: 'Second', start_sample: 8000, end_sample: 12000 },
+                        { word: 'line', start_sample: 12000, end_sample: 16000 },
+                    ],
+                }),
+            };
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const sandbox = {
+        console,
+        Math,
+        Number,
+        String,
+        Boolean,
+        Array,
+        Object,
+        RegExp,
+        Date,
+        JSON,
+        Map,
+        Set,
+        Promise,
+        URL: Object.assign(URL, { createObjectURL: () => 'blob:mock', revokeObjectURL: () => {} }),
+        Blob,
+        File,
+        FormData,
+        AbortController,
+        DataView,
+        ArrayBuffer,
+        Float32Array,
+        Uint8Array,
+        TypeError,
+        Error,
+        Option: function (text, value) { this.textContent = text; this.text = text; this.value = value; },
+        performance: { now: () => 1000 },
+        setTimeout,
+        clearTimeout,
+        setInterval: () => 1,
+        clearInterval: () => {},
+        requestAnimationFrame: () => 1,
+        cancelAnimationFrame: () => {},
+        fetch: mockFetch,
+        localStorage: {
+            getItem: (k) => storage.get(k) || null,
+            setItem: (k, v) => storage.set(k, String(v)),
+        },
+        navigator: {},
+        document: {
+            readyState: 'complete',
+            hidden: false,
+            getElementById: getEl,
+            createElement: (tag) => makeEl(tag),
+            querySelectorAll: () => [],
+            addEventListener: () => {},
+        },
+        confirm: () => true,
+        showToast: () => {},
+        lines: [],
+        lyricsFullname: '',
+        lyricsFilename: '',
+        originalFilename: 'lyrics',
+        lastImportFormat: 'lrc',
+        duration: 0,
+        audioFilename: 'ac-test.wav',
+        audioFullname: 'ac-test.wav',
+        lastAudioFile: wavFileObj,
+        appMetadata: {},
+        saveAppMetadata: () => {},
+        normalizeLines: () => {},
+        updateFileUI: () => {},
+        pushHistory: () => {},
+        renderTimeline: () => {},
+        updateDisplay: () => {},
+        stopPlay: () => {},
+    };
+    sandbox.window = sandbox;
+    sandbox.window.isSecureContext = true;
+    sandbox.window.location = { protocol: 'http:', origin: 'http://127.0.0.1:3000' };
+    sandbox.addEventListener = () => {};
+    vm.createContext(sandbox);
+    vm.runInContext(trCode, sandbox, { filename: 'transcribe.js' });
+
+    sandbox.LyricsTranscribe.open();
+    getEl('tr-prov-audiocpp').click();
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(getEl('tr-ac-cmd').textContent, 'audiocpp_server.exe --config server.json');
+    assert.equal(getEl('tr-ac-model').options[0].text, 'Auto (parakeet-tdt)');
+
+    getEl('tr-ac-key').value = 'secret-ac-token';
+    getEl('tr-ac-key').onchange();
+    getEl('tr-ac-lang').value = 'en';
+    getEl('tr-ac-lang').onchange();
+    getEl('tr-ac-chunk-sec').value = '25';
+    getEl('tr-ac-chunk-sec').onchange();
+    getEl('tr-ac-options-json').value = '{"beam_size": 2}';
+    getEl('tr-ac-options-json').onchange();
+
+    const persistedCfg = JSON.parse(storage.get('lyricseditor_transcribe_cfg'));
+    assert.equal(persistedCfg.provider, 'audiocpp');
+    assert.equal(persistedCfg.audiocpp.apiKey, '', 'audio.cpp API key must never be saved to localStorage');
+    assert.equal(persistedCfg.audiocpp.maxChunkSec, 25);
+    assert.equal(persistedCfg.audiocpp.optionsJson, '{"beam_size": 2}');
+
+    await getEl('tr-btn-run').onclick();
+    assert.equal(getEl('tr-st-provider').textContent, 'audio.cpp');
+    assert.equal(getEl('tr-st-words').textContent, '2');
+    getEl('tr-btn-apply').onclick();
+
+    assert.equal(sandbox.lines.length, 1);
+    assert.equal(sandbox.lines[0].text, 'speaker_0: Hello audio');
+    assert.equal(sandbox.lines[0].words.length, 2);
+    assert.equal(sandbox.lines[0].words[0].startMs, 200);
+    assert.equal(sandbox.lines[0].words[0].endMs, 600);
+    assert.equal(sandbox.lines[0].words[1].startMs, 700);
+    assert.equal(sandbox.lines[0].words[1].endMs, 1000);
+    assert.equal(sandbox.lyricsFullname, 'ac-test (audio.cpp).elrc');
+
+    // Verify 404 fallback to /v1/audio/transcriptions
+    detailsMissing = true;
+    await getEl('tr-btn-run').onclick();
+    assert.ok(fetchCalls.some((c) => c.url.endsWith('/v1/audio/transcriptions')));
+    getEl('tr-btn-apply').onclick();
+    assert.equal(sandbox.lines.length, 1);
+    assert.equal(sandbox.lines[0].text, 'Fallback plain text.');
+    assert.equal(sandbox.lyricsFullname, 'ac-test (audio.cpp).lrc');
+
+    // Verify Forced Align mode prioritizes align models, requires language, and preserves line breaks
+    getEl('tr-ac-tab-align').click();
+    assert.equal(getEl('tr-ac-model').options[0].text, 'Auto (qwen3-align)');
+    assert.equal(getEl('tr-btn-run').textContent, 'Run Forced Alignment');
+
+    getEl('tr-ac-align-text').value = 'First line\nSecond line';
+    getEl('tr-ac-align-text').oninput();
+    assert.equal(getEl('tr-ac-align-stats').textContent, '2 lines · 4 words');
+
+    // Language = auto must block forced alignment without hitting /v1/audio/alignments
+    const beforeAlignCalls = fetchCalls.length;
+    getEl('tr-ac-lang').value = 'auto';
+    getEl('tr-ac-lang').onchange();
+    await getEl('tr-btn-run').onclick();
+    assert.equal(fetchCalls.length, beforeAlignCalls, 'Should block /v1/audio/alignments when language is auto');
+
+    getEl('tr-ac-lang').value = 'en';
+    getEl('tr-ac-lang').onchange();
+    await getEl('tr-btn-run').onclick();
+    assert.ok(fetchCalls.some((c) => c.url.endsWith('/v1/audio/alignments')));
+    getEl('tr-btn-apply').onclick();
+    assert.equal(sandbox.lines.length, 2);
+    assert.equal(sandbox.lines[0].text, 'First line');
+    assert.equal(sandbox.lines[1].text, 'Second line');
+    assert.equal(sandbox.lines[1].words[0].startMs, 500);
+    assert.equal(sandbox.lines[1].words[1].endMs, 1000);
+
+    // Verify Raw JSON Import of audio.cpp sample-offset JSON with `\n`-delimited text & placeholder confidence: 0
+    const rawPasteJson = JSON.stringify({
+        text: 'sweet sweet sweet\nsweet sweet\nsweet',
+        language: 'en',
+        words: [
+            { word: 'sweet', start_sample: 227840, end_sample: 239200, confidence: 0 },
+            { word: 'sweet', start_sample: 239200, end_sample: 248320, confidence: 0 },
+            { word: 'sweet', start_sample: 248320, end_sample: 259520, confidence: 0 },
+            { word: 'sweet', start_sample: 259520, end_sample: 269120, confidence: 0 },
+            { word: 'sweet', start_sample: 269120, end_sample: 282880, confidence: 0 },
+            { word: 'sweet', start_sample: 284160, end_sample: 293120, confidence: 0 },
+        ],
+        timing: { wall_ms: 25531.5 },
+    });
+    const parserCode = fs.readFileSync(path.join(ROOT, 'parser.js'), 'utf8');
+    const parserSandbox = { console, Math, Number, String, Boolean, Array, Object, RegExp, Date, JSON, Map, Set, DOMParser: function () {} };
+    vm.createContext(parserSandbox);
+    vm.runInContext(parserCode, parserSandbox, { filename: 'parser.js' });
+    const parserCues = parserSandbox.parseTranscriptionJSON(JSON.parse(rawPasteJson));
+    assert.equal(parserCues.length, 3, 'parser.js should split audio.cpp JSON on \\n');
+    assert.equal(parserCues[0].words.length, 3);
+    assert.equal(parserCues[1].words.length, 2);
+    assert.equal(parserCues[2].words.length, 1);
+    assert.equal(parserCues[0].words[0].startMs, 14240);
+    assert.equal(parserCues[2].words[0].endMs, 18320);
+    assert.equal(parserCues[0].words[0].confidence, undefined, 'All-zero placeholder confidence should be omitted');
+    assert.equal(parserCues[0].words[0].score, undefined, 'All-zero placeholder score should be omitted');
+
+    // Verify modal Raw JSON Import detects & preserves `\n` lines immediately
+    getEl('irj-textarea').value = rawPasteJson;
+    getEl('irj-load-preview').onclick();
+    assert.equal(getEl('tr-st-provider').textContent, 'audio.cpp');
+    getEl('tr-btn-apply').onclick();
+    assert.equal(sandbox.lines.length, 3);
+    assert.equal(sandbox.lines[0].text, 'sweet sweet sweet');
+    assert.equal(sandbox.lines[1].text, 'sweet sweet');
+    assert.equal(sandbox.lines[2].text, 'sweet');
+    assert.equal(sandbox.lines[0].words[0].startMs, 14240);
+    assert.equal(sandbox.lines[2].words[0].endMs, 18320);
 });

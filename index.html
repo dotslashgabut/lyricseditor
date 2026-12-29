@@ -64,14 +64,14 @@
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Transcription & Line Breaks</div>
                     <div class="dropdown-item" id="tool-transcribe-api" style="color: var(--accent-text); font-weight: 600;" title="Transcribe or force-align audio using local Cohere Transcribe 2, WhisperX, or speech.cpp API, with live preview and line-break rules"><i class="fas fa-microphone"></i> Transcribe / Align (Local API)...</div>
-                    <div class="dropdown-item" id="tool-import-raw-json" title="Paste or load Raw JSON output from Cohere Transcribe 2, WhisperX Local, or speech.cpp to preview and format lines before loading"><i class="fas fa-file-code"></i> Import Raw JSON (Cohere / WhisperX / speech.cpp)...</div>
+                    <div class="dropdown-item" id="tool-import-raw-json" title="Paste or load Raw JSON output from Cohere Transcribe 2, WhisperX Local, speech.cpp, or audio.cpp to preview and format lines before loading"><i class="fas fa-file-code"></i> Import Raw JSON (Cohere / WhisperX / speech.cpp / audio.cpp)...</div>
                     <div class="dropdown-item" id="tool-line-break-settings" title="Re-format loaded lyrics using Line Pause, Max Words / Line, Break at &quot;.&quot;, and Break at &quot;,&quot; with optional preview"><i class="fas fa-text-height"></i> Line Break & Pause Formatter...</div>
                     <div class="dropdown-item" id="tool-break-at-dot" title="Quickly split lines after sentence-ending punctuation (. ! ? … 。！？)"><i class="fas fa-scissors"></i> Quick Break at "."</div>
                     <div class="dropdown-item" id="tool-break-at-comma" title="Quickly split lines after clause punctuation (, ; : ，、；：)"><i class="fas fa-scissors"></i> Quick Break at ","</div>
                     <div class="dropdown-item" id="tool-break-max-words" title="Split lines longer than a custom Max Words / Line value without changing existing line breaks (selected lines, or all if none are selected)"><i class="fas fa-scissors"></i> <span>Quick Break: Max Words / Line (<span id="tool-break-max-words-val">10</span>)...</span></div>
                     <div class="dropdown-divider"></div>
                     <div class="dropdown-section-title">Global Tools</div>
-                    <div class="dropdown-item" id="tool-hotfix" style="color: var(--accent-text); font-weight: 600;" title="One-click cleanup: tidy spaces, merge empty word blocks, shrink lines that overlap the next one, and make word blocks fill each line (word merging and gap filling skip lines with background vocals)"><i class="fas fa-bolt"></i> Hot Fix (Clean & Sync)</div>
+                    <div class="dropdown-item" id="tool-hotfix" style="color: var(--accent-text); font-weight: 600;" title="One-click cleanup: tidy spaces, merge empty word blocks, shrink lines that overlap the next one, and make word blocks fill each line (selected lines, or all if none are selected; word merging and gap filling skip lines with background vocals)"><i class="fas fa-bolt"></i> Hot Fix (Clean & Sync)</div>
                     <div class="dropdown-item" id="tool-shift-time" title="Move the timestamps of the selected lines (all lines if none are selected) earlier or later by a number of milliseconds"><i class="fas fa-clock"></i> Shift Time...</div>
                     <div class="dropdown-item" id="tool-find-replace" title="Find and replace text in the lyrics"><i class="fas fa-exchange-alt"></i> Find & Replace</div>
                     <div class="dropdown-item" id="tool-sort-rows" title="Sort all lines by their start time"><i class="fas fa-sort-numeric-down"></i> Sort Rows by Time</div>
@@ -142,9 +142,11 @@
             <button type="button" class="btn tool-btn" id="btn-allow-overlap" aria-pressed="false" aria-label="Overlap mode" title="Overlap mode: OFF. Lines stay within the previous/next line. Click to allow overlapping lines."><i class="fas fa-clone"></i> <span>Overlap</span></button>
 
             <!-- Hot Fix (one-click) -->
-            <button type="button" class="btn tool-btn" id="btn-hotfix" title="Hot Fix: compact whitespace + remove empty + trim overlaps + fill gaps"><i class="fas fa-bolt"></i> <span>Hot Fix</span></button>
+            <button type="button" class="btn tool-btn" id="btn-hotfix" title="Hot Fix: compact whitespace + remove empty + trim overlaps + fill gaps (selected lines, or all if none are selected)"><i class="fas fa-bolt"></i> <span>Hot Fix</span></button>
             <!-- Quick Transcribe (right of Hot Fix; text shown on screens > 1440px) -->
-            <button type="button" class="btn tool-btn" id="btn-quick-transcribe" title="Quick Transcribe (Local API: Cohere / WhisperX / speech.cpp) (B)" aria-label="Quick Transcribe"><i class="fas fa-microphone"></i> <span>Transcribe</span></button>
+            <button type="button" class="btn tool-btn" id="btn-quick-transcribe" title="Quick Transcribe (Local API: Cohere / WhisperX / speech.cpp / audio.cpp) (B)" aria-label="Quick Transcribe"><i class="fas fa-microphone"></i> <span>Transcribe</span></button>
+            <!-- Copy Plain Text (right of Quick Transcribe; text shown on screens > 1440px) -->
+            <button type="button" class="btn tool-btn" id="btn-copy-plain-text" title="Copy Plain Text (selected lines, or all if none are selected)" aria-label="Copy Plain Text"><i class="fas fa-copy"></i> <span>Copy Text</span></button>
         </div>
         <div class="toolbar-center" aria-hidden="true"></div>
         <div class="toolbar-right">
@@ -290,7 +292,7 @@
                     <a href="https://github.com/dotslashgabut/lyricseditor" target="_blank" rel="noopener noreferrer" class="github-link">
                         <i class="fab fa-github" style="font-size: 16px;"></i> github.com/dotslashgabut/lyricseditor
                     </a><br>
-                    v0.1.7
+                    v0.1.8
                 </div>
             </div>
         </div>
@@ -1250,7 +1252,7 @@
         </div>
     </div>
 
-    <!-- Local API Transcribe & Forced Align Modal (Cohere Transcribe 2, WhisperX & speech.cpp) -->
+    <!-- Local API Transcribe & Forced Align Modal (Cohere Transcribe 2, WhisperX, speech.cpp & audio.cpp) -->
     <div class="modal-overlay" id="transcribe-modal" style="display:none">
         <div class="modal-box tr-modal-box" role="dialog" aria-modal="true" aria-labelledby="tr-modal-title">
             <div class="tr-modal-head">
@@ -1260,6 +1262,7 @@
                         <button type="button" class="tr-seg-btn active" id="tr-prov-cohere" role="tab" aria-selected="true">Cohere Transcribe 2</button>
                         <button type="button" class="tr-seg-btn" id="tr-prov-whisperx" role="tab" aria-selected="false">WhisperX Local</button>
                         <button type="button" class="tr-seg-btn" id="tr-prov-speechcpp" role="tab" aria-selected="false">speech.cpp</button>
+                        <button type="button" class="tr-seg-btn" id="tr-prov-audiocpp" role="tab" aria-selected="false">audio.cpp</button>
                     </div>
                 </div>
                 <div class="tr-head-right">
@@ -1360,6 +1363,39 @@
                                     <code class="tr-cmd-code" id="tr-sc-cmd">speech serve cohere-transcribe-2.0-nano silero-vad --cors-origin "*"</code>
                                 </div>
                                 <div class="tr-hint" id="tr-sc-https-note" style="margin-top:5px;">
+                                    <b>HTTPS → local HTTP:</b> use <code class="tr-code-inline">127.0.0.1</code>, allow browser <b>Local network</b> prompt (Chrome/Edge), disable <b>Brave Shields</b> (Safari blocks HTTP on HTTPS).
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- audio.cpp Connection -->
+                        <div id="tr-conn-audiocpp" class="tr-hidden">
+                            <div class="tr-field" style="margin-bottom:8px;">
+                                <label for="tr-ac-url">API Base URL <span style="font-weight:400; opacity:0.7;">(audiocpp_server)</span></label>
+                                <input type="text" id="tr-ac-url" class="tr-input tr-mono" value="http://127.0.0.1:8080" spellcheck="false" placeholder="http://127.0.0.1:8080">
+                            </div>
+                            <div class="tr-field" style="margin-bottom:8px;">
+                                <label for="tr-ac-key">API Key <span style="font-weight:400; opacity:0.7;">(optional Bearer token)</span></label>
+                                <input type="password" id="tr-ac-key" class="tr-input tr-mono" placeholder="Leave blank if auth is disabled" autocomplete="new-password" spellcheck="false">
+                                <div class="tr-hint" style="margin-top:4px;">Key is not saved in browser storage.</div>
+                            </div>
+                            <div class="tr-field">
+                                <label for="tr-ac-model">ASR Model <span style="font-weight:400; opacity:0.7;">(GET /v1/models)</span></label>
+                                <div class="tr-row-inline">
+                                    <select id="tr-ac-model" class="tr-select">
+                                        <option value="">Auto (first ASR model)</option>
+                                    </select>
+                                    <button type="button" class="btn tr-btn-sm" id="tr-ac-refresh" title="Refresh configured models from /v1/models" aria-label="Refresh audio.cpp models"><i class="fas fa-sync-alt"></i></button>
+                                </div>
+                                <div class="tr-server-info tr-hidden" id="tr-ac-server-info"></div>
+                                <div class="tr-cmd-box" style="margin-top:6px;">
+                                    <div class="tr-cmd-head">
+                                        <span>Start server (set <code class="tr-code-inline">"cors_origins": "*"</code> in config):</span>
+                                        <button type="button" class="tr-cmd-copy" id="tr-ac-copy-cmd" title="Copy audiocpp_server command" aria-label="Copy audiocpp_server command"><i class="fas fa-copy"></i> Copy</button>
+                                    </div>
+                                    <code class="tr-cmd-code" id="tr-ac-cmd">audiocpp_server.exe --config server.json</code>
+                                </div>
+                                <div class="tr-hint" id="tr-ac-https-note" style="margin-top:5px;">
                                     <b>HTTPS → local HTTP:</b> use <code class="tr-code-inline">127.0.0.1</code>, allow browser <b>Local network</b> prompt (Chrome/Edge), disable <b>Brave Shields</b> (Safari blocks HTTP on HTTPS).
                                 </div>
                             </div>
@@ -1692,6 +1728,104 @@
                             <div class="tr-hint">Non-WAV audio (MP3, FLAC, M4A, OGG…) and files &gt;24 MB are automatically converted to 16-bit mono WAV in your browser.</div>
                         </div>
 
+                        <!-- audio.cpp Params -->
+                        <div id="tr-params-audiocpp" class="tr-hidden" style="display:flex; flex-direction:column; gap:9px;">
+                            <div class="tr-seg tr-seg-full" role="tablist">
+                                <button type="button" class="tr-seg-btn active" id="tr-ac-tab-transcribe" role="tab" aria-selected="true">Transcribe</button>
+                                <button type="button" class="tr-seg-btn" id="tr-ac-tab-align" role="tab" aria-selected="false">Forced Align</button>
+                            </div>
+                            <div class="tr-field">
+                                <label for="tr-ac-lang">Language <span id="tr-ac-lang-hint" class="tr-hidden" style="font-weight:400; opacity:0.7;">(required for align)</span></label>
+                                <select id="tr-ac-lang" class="tr-select">
+                                    <option value="auto">Auto-detect</option>
+                                    <option value="en">English (en)</option>
+                                    <option value="ja">Japanese (ja)</option>
+                                    <option value="zh">Chinese (zh)</option>
+                                    <option value="yue">Cantonese (yue)</option>
+                                    <option value="ko">Korean (ko)</option>
+                                    <option value="id">Indonesian (id)</option>
+                                    <option value="ms">Malay (ms)</option>
+                                    <option value="th">Thai (th)</option>
+                                    <option value="vi">Vietnamese (vi)</option>
+                                    <option value="fil">Filipino (fil)</option>
+                                    <option value="ar">Arabic (ar)</option>
+                                    <option value="hi">Hindi (hi)</option>
+                                    <option value="fa">Persian (fa)</option>
+                                    <option value="tr">Turkish (tr)</option>
+                                    <option value="ru">Russian (ru)</option>
+                                    <option value="uk">Ukrainian (uk)</option>
+                                    <option value="de">German (de)</option>
+                                    <option value="fr">French (fr)</option>
+                                    <option value="es">Spanish (es)</option>
+                                    <option value="pt">Portuguese (pt)</option>
+                                    <option value="it">Italian (it)</option>
+                                    <option value="nl">Dutch (nl)</option>
+                                    <option value="pl">Polish (pl)</option>
+                                    <option value="cs">Czech (cs)</option>
+                                    <option value="sv">Swedish (sv)</option>
+                                    <option value="da">Danish (da)</option>
+                                    <option value="fi">Finnish (fi)</option>
+                                    <option value="el">Greek (el)</option>
+                                    <option value="ro">Romanian (ro)</option>
+                                    <option value="hu">Hungarian (hu)</option>
+                                    <option value="bg">Bulgarian (bg)</option>
+                                    <option value="hr">Croatian (hr)</option>
+                                    <option value="sk">Slovak (sk)</option>
+                                    <option value="sl">Slovenian (sl)</option>
+                                    <option value="lt">Lithuanian (lt)</option>
+                                    <option value="lv">Latvian (lv)</option>
+                                    <option value="et">Estonian (et)</option>
+                                    <option value="mk">Macedonian (mk)</option>
+                                </select>
+                            </div>
+                            <div id="tr-ac-trans-panel" style="display:flex; flex-direction:column; gap:9px;">
+                                <div class="tr-field">
+                                    <label for="tr-ac-chunk-sec">Chunk Length <span style="font-weight:400; opacity:0.7;">(quiet-frame split)</span></label>
+                                    <select id="tr-ac-chunk-sec" class="tr-select" title="Split long audio at quiet frames before uploading to avoid encoder limits like Qwen3 max_source_positions (~110s per pass)">
+                                        <option value="0">Auto (only &gt;24 MB)</option>
+                                        <option value="25">25s</option>
+                                        <option value="30">30s</option>
+                                        <option value="60">60s</option>
+                                        <option value="90">90s (Qwen3 safe)</option>
+                                        <option value="120">120s (2 min)</option>
+                                        <option value="300">300s (5 min)</option>
+                                    </select>
+                                </div>
+                                <div class="tr-checks">
+                                    <label class="tr-check" title="Calls POST /v1/audio/transcriptions/details with options={&quot;return_timestamps&quot;:true} to preserve words, segments, and speaker_turns (falls back to /v1/audio/transcriptions if unavailable)"><input type="checkbox" id="tr-ac-timestamps" checked> Word &amp; segment timestamps</label>
+                                </div>
+                                <div class="tr-field">
+                                    <label for="tr-ac-prompt">Prompt <span style="font-weight:400; opacity:0.7;">(optional context)</span></label>
+                                    <input type="text" id="tr-ac-prompt" class="tr-input" placeholder="Names, terms, or song context...">
+                                </div>
+                                <div class="tr-hint">Uses <code class="tr-code-inline">/v1/audio/transcriptions/details</code> for word timestamps &amp; speaker turns (falls back to <code class="tr-code-inline">/v1/audio/transcriptions</code>). Non-WAV audio and files &gt;24 MB are converted to 16-bit mono WAV automatically.</div>
+                            </div>
+                            <div id="tr-ac-align-panel" class="tr-hidden">
+                                <div class="tr-checks" style="margin-bottom:8px;">
+                                    <label class="tr-check" title="Use timed editor lines (selected lines, or all if none selected) and automatically slice audio into ≤ 90s batches for POST /v1/audio/alignments (avoids Qwen3's ~110s max_source_positions limit)"><input type="checkbox" id="tr-ac-align-batched"> Align timed editor lines in ≤ 90s batches</label>
+                                </div>
+                                <div class="tr-field">
+                                    <label for="tr-ac-align-text">
+                                        <span>Reference Lyrics (line breaks kept)</span>
+                                        <span id="tr-ac-align-stats" class="tr-mono" style="font-size:10.5px;">0 lines · 0 words</span>
+                                    </label>
+                                    <textarea id="tr-ac-align-text" class="tr-textarea" placeholder="Paste exact lyrics or transcript text here..."></textarea>
+                                    <div style="display:flex; justify-content:flex-end; margin-top:4px;">
+                                        <button type="button" class="btn tr-btn-sm" id="tr-ac-btn-fill-lyrics"><i class="fas fa-copy"></i> Fill from Editor</button>
+                                    </div>
+                                </div>
+                                <div class="tr-hint" style="margin-top:6px;">Calls <code class="tr-code-inline">POST /v1/audio/alignments</code> (e.g. <code class="tr-code-inline">qwen3_forced_aligner</code>). Select a specific <b>Language</b> (not Auto-detect). Single unbatched clips on Qwen3 are capped at ~110s (<code class="tr-code-inline">max_source_positions</code>) — enable batch mode above when your editor already has line timings (e.g. from <code class="tr-code-inline">.lrc</code>).</div>
+                            </div>
+                            <details class="tr-details">
+                                <summary>Advanced Request Options (JSON)</summary>
+                                <div class="tr-field">
+                                    <label for="tr-ac-options-json">Extra <code class="tr-code-inline">options</code> JSON <span style="font-weight:400; opacity:0.7;">(model-specific, optional)</span></label>
+                                    <textarea id="tr-ac-options-json" class="tr-textarea tr-mono" rows="2" style="min-height:52px; font-size:11.5px;" spellcheck="false" placeholder='{"beam_size": 4, "temperature": 0}'></textarea>
+                                    <div class="tr-hint" style="margin-top:4px;">Merged into the multipart <code class="tr-code-inline">options</code> field for <code class="tr-code-inline">/v1/audio/transcriptions/details</code> and <code class="tr-code-inline">/v1/audio/alignments</code>.</div>
+                                </div>
+                            </details>
+                        </div>
+
                         <!-- Actions & Progress -->
                         <div class="tr-actions">
                             <button type="button" class="btn btn-run" id="tr-btn-run">Run Transcription</button>
@@ -1732,6 +1866,9 @@
                                 </label>
                                 <label class="tr-check tr-hidden" id="tr-sc-keep-seg-wrap" style="font-size:11px; text-transform:none; letter-spacing:0;">
                                     <input type="checkbox" id="tr-sc-keep-seg"> Keep speech.cpp segments
+                                </label>
+                                <label class="tr-check tr-hidden" id="tr-ac-keep-seg-wrap" style="font-size:11px; text-transform:none; letter-spacing:0;">
+                                    <input type="checkbox" id="tr-ac-keep-seg"> Keep audio.cpp segments
                                 </label>
                             </div>
                             <div class="tr-lb-controls">
@@ -1911,18 +2048,18 @@
         </div>
     </div>
 
-    <!-- Import Raw JSON Modal (Cohere Transcribe 2 / WhisperX / speech.cpp) -->
+    <!-- Import Raw JSON Modal (Cohere Transcribe 2 / WhisperX / speech.cpp / audio.cpp) -->
     <div class="modal-overlay" id="import-raw-json-modal" style="display:none">
         <div class="modal-box lb-modal-box" role="dialog" aria-modal="true" aria-labelledby="irj-modal-title">
             <div class="tr-modal-head">
                 <div class="tr-head-left">
-                    <h3 id="irj-modal-title"><i class="fas fa-file-code" style="color:var(--accent-text);"></i> Import Raw JSON (Cohere / WhisperX / speech.cpp)</h3>
+                    <h3 id="irj-modal-title"><i class="fas fa-file-code" style="color:var(--accent-text);"></i> Import Raw JSON (Cohere / WhisperX / speech.cpp / audio.cpp)</h3>
                 </div>
                 <button type="button" class="icon-btn" id="irj-close-top" title="Close"><i class="fas fa-times"></i></button>
             </div>
             <div class="lb-modal-body">
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-                    <span class="tr-hint">Supports Cohere Transcribe 2 (<code>/v2/audio/transcriptions</code>, <code>/align</code>), WhisperX (v1 <code>verbose_json</code>, v2 result), and speech.cpp (<code>/v1/audio/transcriptions</code> <code>verbose_json</code> / <code>diarized_json</code>, <code>speech asr --format json</code>).</span>
+                    <span class="tr-hint">Supports Cohere Transcribe 2 (<code>/v2/audio/transcriptions</code>, <code>/align</code>), WhisperX (v1 <code>verbose_json</code>, v2 result), speech.cpp (<code>verbose_json</code> / <code>diarized_json</code>, <code>speech asr --format json</code>), and audio.cpp (<code>start_sample</code>/<code>end_sample</code>, <code>speaker_turns</code>).</span>
                     <div>
                         <input type="file" id="irj-file-input" class="tr-hidden" accept=".json,.txt,application/json,text/plain" aria-label="Load raw JSON or text file">
                         <button type="button" class="btn tr-btn-sm" id="irj-browse-btn"><i class="fas fa-folder-open"></i> Load .json / .txt File</button>

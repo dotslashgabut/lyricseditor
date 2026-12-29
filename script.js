@@ -696,7 +696,7 @@ function renderTimeline() {
             <a href="https://github.com/dotslashgabut/lyricseditor" target="_blank" rel="noopener noreferrer" class="github-link">
                 <i class="fab fa-github" style="font-size: 16px;"></i> github.com/dotslashgabut/lyricseditor
             </a><br>
-            v0.1.7
+            v0.1.8
         </div>
       </div>`;
     statL.textContent=0;statW.textContent=0;
@@ -5402,19 +5402,27 @@ $('tool-compact-ws').onclick=()=>{
   pushHistory();renderTimeline();$('tools-menu').classList.remove('open');
 };
 
-// Hot Fix (one-click combo)
+// Hot Fix (one-click combo; applies to selected lines, or all lines if none are selected)
 function performHotFix() {
   if (!lines.length) return;
+
+  const checks = document.querySelectorAll('.line-checkbox:checked');
+  const selectedIds = new Set(Array.from(checks).map(c => Number(c.dataset.id)));
+  const hasSelection = selectedIds.size > 0;
+  const targetLines = hasSelection ? lines.filter(l => selectedIds.has(l.id)) : lines;
+  if (!targetLines.length) return;
 
   function hasLineBg(l) {
     return !!(l.isBackground || l.role === 'x-bg' || (l.words && l.words.some(w => w.isBackground || w.role === 'x-bg')));
   }
 
   const beforeSig = JSON.stringify(lines);
-  lines.sort((a, b) => a.startMs - b.startMs);
+  const orderedLines = hasSelection
+    ? [...lines].sort((a, b) => a.startMs - b.startMs)
+    : (lines.sort((a, b) => a.startMs - b.startMs), lines);
 
   // 1. Text & Basic cleanup
-  lines.forEach(l => {
+  targetLines.forEach(l => {
     l.text = (l.text || "").replace(/\s+/g,' ').trim();
     if(l.words) {
       l.words.forEach(w => w.text = (w.text || "").trim());
@@ -5426,21 +5434,24 @@ function performHotFix() {
   
   // 2. Resolve Line-Level Overlaps & Word Jumps (only shrink non-BG words inside line bounds)
   const minD = 20;
-  for (let i = 0; i < lines.length - 1; i++) {
-    if (lines[i].endMs > lines[i + 1].startMs) {
-      lines[i].endMs = Math.max(lines[i].startMs, lines[i + 1].startMs);
-      if (lines[i].words && lines[i].words.length > 0 && !hasLineBg(lines[i])) {
-        lines[i].words.sort((a, b) => a.startMs - b.startMs);
-        lines[i].words.forEach(w => {
-          if (w.startMs > lines[i].endMs) w.startMs = Math.max(lines[i].startMs, lines[i].endMs - minD);
-          if (w.endMs > lines[i].endMs) w.endMs = Math.max(w.startMs, lines[i].endMs);
+  for (let i = 0; i < orderedLines.length - 1; i++) {
+    const curr = orderedLines[i];
+    const next = orderedLines[i + 1];
+    if (hasSelection && !selectedIds.has(curr.id)) continue;
+    if (curr.endMs > next.startMs) {
+      curr.endMs = Math.max(curr.startMs, next.startMs);
+      if (curr.words && curr.words.length > 0 && !hasLineBg(curr)) {
+        curr.words.sort((a, b) => a.startMs - b.startMs);
+        curr.words.forEach(w => {
+          if (w.startMs > curr.endMs) w.startMs = Math.max(curr.startMs, curr.endMs - minD);
+          if (w.endMs > curr.endMs) w.endMs = Math.max(w.startMs, curr.endMs);
         });
-        for (let j = 0; j < lines[i].words.length - 1; j++) {
-          if (lines[i].words[j].endMs > lines[i].words[j + 1].startMs) {
-            lines[i].words[j + 1].startMs = lines[i].words[j].endMs;
-            lines[i].words[j + 1].endMs = Math.max(
-              lines[i].words[j + 1].startMs,
-              Math.min(lines[i].endMs, Math.max(lines[i].words[j + 1].endMs, lines[i].words[j + 1].startMs + minD))
+        for (let j = 0; j < curr.words.length - 1; j++) {
+          if (curr.words[j].endMs > curr.words[j + 1].startMs) {
+            curr.words[j + 1].startMs = curr.words[j].endMs;
+            curr.words[j + 1].endMs = Math.max(
+              curr.words[j + 1].startMs,
+              Math.min(curr.endMs, Math.max(curr.words[j + 1].endMs, curr.words[j + 1].startMs + minD))
             );
           }
         }
@@ -5449,7 +5460,7 @@ function performHotFix() {
   }
 
   // 3. Final monotonic gap fill within lines (ONLY for lines without background vocals)
-  lines.forEach(l => {
+  targetLines.forEach(l => {
     if (!hasLineBg(l) && l.words && l.words.length > 0) {
       l.words.sort((a, b) => a.startMs - b.startMs);
       l.words[0].startMs = Math.min(l.startMs, l.endMs);
@@ -5470,6 +5481,63 @@ function performHotFix() {
 
 $('btn-hotfix').onclick = performHotFix;
 $('tool-hotfix').onclick = () => { performHotFix(); $('tools-menu').classList.remove('open'); };
+
+let copyPlainTextResetTimer = null;
+async function copyPlainTextToClipboard() {
+  const checks = document.querySelectorAll('.line-checkbox:checked');
+  const selectedIds = new Set(Array.from(checks).map(c => Number(c.dataset.id)));
+  const targetLines = selectedIds.size ? lines.filter(l => selectedIds.has(l.id)) : lines;
+  const plainLines = targetLines.map(l => String(l.text || '').trim()).filter(Boolean);
+  if (!plainLines.length) {
+    showToast('No lyrics text to copy.', 'warning');
+    return;
+  }
+  const text = plainLines.join('\n');
+  let ok = false;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      ok = true;
+    }
+  } catch (_) {
+    ok = false;
+  }
+  if (!ok) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      ok = document.execCommand('copy');
+      document.body.removeChild(ta);
+    } catch (_) {
+      ok = false;
+    }
+  }
+  if (!ok) {
+    showToast('Could not copy to clipboard.', 'error');
+    return;
+  }
+  const btn = $('btn-copy-plain-text');
+  if (btn) {
+    btn.classList.add('is-copied');
+    const icon = btn.querySelector('i');
+    if (icon) icon.className = 'fas fa-check';
+    clearTimeout(copyPlainTextResetTimer);
+    copyPlainTextResetTimer = setTimeout(() => {
+      btn.classList.remove('is-copied');
+      if (icon) icon.className = 'fas fa-copy';
+    }, 1500);
+  }
+  const scopeLabel = selectedIds.size ? ' selected' : '';
+  showToast(`Copied ${plainLines.length}${scopeLabel} line(s) as plain text.`, 'success');
+}
+if ($('btn-copy-plain-text')) {
+  $('btn-copy-plain-text').onclick = copyPlainTextToClipboard;
+}
 
 // Shift Time Modal
 $('shift-minus-500').onclick=()=>$('shift-amount').value=parseInt($('shift-amount').value||0)-500;
@@ -9102,11 +9170,16 @@ if ($('bulk-bg-set')) $('bulk-bg-set').onclick = () => applyBulkBgVoice('bg');
 if ($('bulk-bg-clear')) $('bulk-bg-clear').onclick = () => applyBulkBgVoice('main');
 if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('toggle');
 
-// ── Quick Split Line (Hover Scissors Between Word Blocks) ──
+// ── Quick Split Line & Insert Blank Word (Hover Bubbles Between Word Blocks) ──
 (function initQuickSplitLine() {
+  const MIN_BLANK_MS = 20;
+
   const guide = document.createElement('div');
   guide.className = 'quick-split-guide';
   guide.setAttribute('aria-hidden', 'true');
+
+  const actions = document.createElement('div');
+  actions.className = 'quick-split-actions';
 
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -9114,38 +9187,51 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
   btn.setAttribute('aria-label', 'Split line here');
   btn.innerHTML = '<i class="fas fa-scissors"></i>';
 
-  document.body.appendChild(guide);
-  document.body.appendChild(btn);
+  const blankBtn = document.createElement('button');
+  blankBtn.type = 'button';
+  blankBtn.className = 'quick-split-btn quick-blank-btn';
+  blankBtn.setAttribute('aria-label', 'Add blank word here');
+  blankBtn.innerHTML = '<i class="fas fa-ghost"></i>';
 
-  let activePlan = null; // { lineId, leftWordId, rightWordId, splitMs, isMixed }
-  let activeHitRect = null; // { x, top, tcBottom } for seamless upward hover toward scissors
-  let isHoveringBtn = false;
+  actions.appendChild(btn);
+  actions.appendChild(blankBtn);
+
+  document.body.appendChild(guide);
+  document.body.appendChild(actions);
+
+  let activePlan = null; // { lineId, leftWordId, rightWordId, splitMs, splitIdx, isMixed, canInsertBlank, blankUnavailableReason, gapMs }
+  let activeHitRect = null; // { left, right, top, bottom } for seamless upward hover toward bubbles
+  let isHoveringActions = false;
 
   function hideQuickSplit() {
     activePlan = null;
     activeHitRect = null;
-    isHoveringBtn = false;
-    guide.classList.remove('visible', 'armed');
-    btn.classList.remove('visible');
+    isHoveringActions = false;
+    guide.classList.remove('visible', 'armed', 'armed-blank');
+    actions.classList.remove('visible');
   }
 
   function showQuickSplit(plan, x, tcRect, containerRect, leftLabel, rightLabel) {
     activePlan = plan;
     const isCompact = !!(document.querySelector('.editor-container.compact-mode'));
     const btnSize = isCompact ? 20 : 22;
+    const gap = 4;
+    const halfActionsW = btnSize + gap / 2;
+    actions.classList.toggle('compact', isCompact);
     btn.classList.toggle('compact', isCompact);
+    blankBtn.classList.toggle('compact', isCompact);
 
-    // Position the scissors button cleanly above the word-block boundary;
+    // Position the bubble group cleanly above the word-block boundary;
     // clamp inside the timeline viewport if the top track is flush with the header.
     let btnTop = tcRect.top - btnSize - 3;
     if (btnTop < containerRect.top + 2) {
       btnTop = Math.max(containerRect.top + 2, tcRect.top + 2);
     }
 
-    const clampedX = Math.max(containerRect.left + btnSize / 2, Math.min(containerRect.right - btnSize / 2, x));
+    const clampedX = Math.max(containerRect.left + halfActionsW, Math.min(containerRect.right - halfActionsW, x));
     activeHitRect = {
-      left: Math.min(clampedX - btnSize / 2, x) - 10,
-      right: Math.max(clampedX + btnSize / 2, x) + 10,
+      left: Math.min(clampedX - halfActionsW, x) - 10,
+      right: Math.max(clampedX + halfActionsW, x) + 10,
       top: btnTop - 4,
       bottom: tcRect.bottom
     };
@@ -9155,13 +9241,28 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
     guide.style.height = `${tcRect.height}px`;
     guide.classList.add('visible');
 
-    btn.style.left = `${clampedX}px`;
-    btn.style.top = `${btnTop}px`;
+    actions.style.left = `${clampedX}px`;
+    actions.style.top = `${btnTop}px`;
     const shortL = (leftLabel || '...').trim().slice(0, 18) || 'blank';
     const shortR = (rightLabel || '...').trim().slice(0, 18) || 'blank';
     btn.title = `Split line: "${shortL}" | "${shortR}"`;
     btn.setAttribute('aria-label', `Split line between ${shortL} and ${shortR}`);
-    btn.classList.add('visible');
+
+    if (!plan.canInsertBlank) {
+      blankBtn.classList.add('unavailable');
+      blankBtn.setAttribute('aria-disabled', 'true');
+      const reason = plan.blankUnavailableReason || 'Not enough space between these blocks to add a blank word.';
+      blankBtn.title = reason;
+      blankBtn.setAttribute('aria-label', reason);
+    } else {
+      blankBtn.classList.remove('unavailable');
+      blankBtn.removeAttribute('aria-disabled');
+      const gapInfo = plan.gapMs >= MIN_BLANK_MS ? ` (fill ${plan.gapMs}ms gap)` : '';
+      blankBtn.title = `Add blank word${gapInfo}: "${shortL}" | "${shortR}"`;
+      blankBtn.setAttribute('aria-label', `Add blank word${gapInfo} between ${shortL} and ${shortR}`);
+    }
+
+    actions.classList.add('visible');
   }
 
   function isUiBlocked() {
@@ -9210,12 +9311,43 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
     return { seq: sortWordsChrono(realWords), isMixed: false };
   }
 
+  function msToTrackX(innerLeft, innerWidth, line, ms) {
+    const ld = Math.max(1, line.endMs - line.startMs);
+    const pct = Math.max(0, Math.min(1, (ms - line.startMs) / ld));
+    return innerLeft + pct * innerWidth;
+  }
+
+  function getInsertBlankInfo(leftW, rightW) {
+    const leftStart = Number(leftW.startMs);
+    const leftEnd = Number(leftW.endMs);
+    const rightStart = Number(rightW.startMs);
+    const rightEnd = Number(rightW.endMs);
+    if (![leftStart, leftEnd, rightStart, rightEnd].every(Number.isFinite)) {
+      return { canInsertBlank: false, gapMs: 0, reason: 'Cannot add blank word: adjacent blocks have invalid timestamps.' };
+    }
+    const rawGap = rightStart - leftEnd;
+    if (rawGap < -1) {
+      return { canInsertBlank: false, gapMs: 0, reason: 'Cannot add blank word: adjacent blocks overlap.' };
+    }
+    if (rawGap >= MIN_BLANK_MS) {
+      return { canInsertBlank: true, gapMs: Math.round(rawGap), reason: '' };
+    }
+    const leftAvail = Math.max(0, (leftEnd - leftStart) - MIN_BLANK_MS);
+    const rightAvail = Math.max(0, (rightEnd - rightStart) - MIN_BLANK_MS);
+    if (rawGap + leftAvail + rightAvail < MIN_BLANK_MS) {
+      return { canInsertBlank: false, gapMs: Math.max(0, Math.round(rawGap)), reason: 'Not enough space between these blocks to add a blank word.' };
+    }
+    return { canInsertBlank: true, gapMs: Math.max(0, Math.round(rawGap)), reason: '' };
+  }
+
   function findBestBoundary(tc, line, clientX) {
     const data = getSplitCandidates(line);
     if (!data || data.seq.length < 2) return null;
 
     const { seq, isMixed } = data;
     const tcRect = tc.getBoundingClientRect();
+    const innerLeft = tcRect.left + (tc.clientLeft || 0);
+    const innerWidth = tc.clientWidth || tcRect.width;
     let best = null;
 
     const trackRef = trackEls[line.id];
@@ -9229,21 +9361,40 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
       const lRect = leftEl.getBoundingClientRect();
       const rRect = rightEl.getBoundingClientRect();
 
-      const hasGap = rRect.left > lRect.right;
-      const cutX = (lRect.right + rRect.left) / 2;
-      const minW = Math.min(lRect.width, rRect.width);
+      // Use real timestamps (matching posWord%) instead of DOM rect edges, because
+      // CSS min-width (e.g. 24px on blank-word blocks) and posWord's 1% floor stretch
+      // short/zero-duration blocks and would place the cut line in the middle of them.
+      const leftStartNum = Number(leftW.startMs);
+      const leftEndNum = Number(leftW.endMs);
+      const rightStartNum = Number(rightW.startMs);
+      const rightEndNum = Number(rightW.endMs);
+
+      const leftStartX = Number.isFinite(leftStartNum) ? msToTrackX(innerLeft, innerWidth, line, leftStartNum) : lRect.left;
+      const leftEndX = Number.isFinite(leftEndNum) ? msToTrackX(innerLeft, innerWidth, line, leftEndNum) : lRect.right;
+      const rightStartX = Number.isFinite(rightStartNum) ? msToTrackX(innerLeft, innerWidth, line, rightStartNum) : rRect.left;
+      const rightEndX = Number.isFinite(rightEndNum) ? msToTrackX(innerLeft, innerWidth, line, rightEndNum) : rRect.right;
+
+      const hasGap = rightStartX > leftEndX + 0.5;
+      const minW = Math.min(Math.max(0, leftEndX - leftStartX), Math.max(0, rightEndX - rightStartX));
       const pad = Math.max(5, Math.min(18, minW * 0.4));
 
-      const zoneLeft = (hasGap ? lRect.right : cutX) - pad;
-      const zoneRight = (hasGap ? rRect.left : cutX) + pad;
+      // When there is an empty gap between two blocks, snap the guide line to the
+      // nearer block edge (left block's end-time or right block's start-time) instead
+      // of floating in the middle of the gap.
+      const midX = (leftEndX + rightStartX) / 2;
+      const cutX = hasGap
+        ? (clientX <= midX ? leftEndX : rightStartX)
+        : midX;
+
+      const zoneLeft = (hasGap ? leftEndX : cutX) - pad;
+      const zoneRight = (hasGap ? rightStartX : cutX) + pad;
 
       if (clientX < zoneLeft || clientX > zoneRight) continue;
 
-      const dist = hasGap && clientX >= lRect.right && clientX <= rRect.left
-        ? 0
-        : Math.abs(clientX - cutX);
+      const dist = Math.abs(clientX - cutX);
 
       if (!best || dist < best.dist) {
+        const blankInfo = getInsertBlankInfo(leftW, rightW);
         best = {
           dist,
           x: Math.max(tcRect.left + 1, Math.min(tcRect.right - 1, cutX)),
@@ -9254,9 +9405,12 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
             lineId: line.id,
             leftWordId: leftW.id,
             rightWordId: rightW.id,
-            splitMs: Math.round((leftW.endMs + rightW.startMs) / 2),
+            splitMs: Math.round(((Number.isFinite(leftEndNum) ? leftEndNum : 0) + (Number.isFinite(rightStartNum) ? rightStartNum : 0)) / 2),
             splitIdx: i + 1,
-            isMixed
+            isMixed,
+            canInsertBlank: blankInfo.canInsertBlank,
+            blankUnavailableReason: blankInfo.reason,
+            gapMs: blankInfo.gapMs
           }
         };
       }
@@ -9349,21 +9503,138 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
     showToast(splitAfterLabel ? `Split line after "${splitAfterLabel}"` : 'Line split', 'success', 1800);
   }
 
+  function performInsertBlankWord(plan) {
+    if (!plan) return;
+    const l = lines.find(item => item.id === plan.lineId);
+    if (!l || !Array.isArray(l.words)) return;
+
+    const leftW = l.words.find(w => w.id === plan.leftWordId);
+    const rightW = l.words.find(w => w.id === plan.rightWordId);
+    if (!leftW || !rightW) return;
+
+    const leftStart = Number(leftW.startMs);
+    const leftEnd = Number(leftW.endMs);
+    const rightStart = Number(rightW.startMs);
+    const rightEnd = Number(rightW.endMs);
+    if (![leftStart, leftEnd, rightStart, rightEnd].every(Number.isFinite)) {
+      return showToast('Cannot add blank word: adjacent blocks have invalid timestamps.', 'warning');
+    }
+
+    const rawGap = rightStart - leftEnd;
+    if (rawGap < -1) {
+      return showToast('Cannot add blank word: adjacent blocks overlap.', 'warning');
+    }
+
+    let ghostStart;
+    let ghostEnd;
+
+    if (rawGap >= MIN_BLANK_MS) {
+      ghostStart = leftEnd;
+      ghostEnd = rightStart;
+    } else {
+      const leftDur = Math.max(0, leftEnd - leftStart);
+      const rightDur = Math.max(0, rightEnd - rightStart);
+      const leftAvail = Math.max(0, leftDur - MIN_BLANK_MS);
+      const rightAvail = Math.max(0, rightDur - MIN_BLANK_MS);
+      const totalPossible = rawGap + leftAvail + rightAvail;
+      if (totalPossible < MIN_BLANK_MS) {
+        return showToast('Not enough space between these blocks to add a blank word.', 'warning');
+      }
+
+      const targetDur = Math.min(totalPossible, Math.max(MIN_BLANK_MS, Math.min(200, Math.round(Math.min(leftDur, rightDur) * 0.4))));
+      const need = Math.max(0, targetDur - rawGap);
+
+      let takeLeft = Math.min(leftAvail, Math.floor(need / 2));
+      let takeRight = Math.min(rightAvail, need - takeLeft);
+      const rem = need - takeLeft - takeRight;
+      if (rem > 0) {
+        if (leftAvail - takeLeft >= rem) takeLeft += rem;
+        else takeRight += Math.min(rightAvail - takeRight, rem);
+      }
+
+      leftW.endMs = leftEnd - takeLeft;
+      rightW.startMs = rightStart + takeRight;
+      ghostStart = leftW.endMs;
+      ghostEnd = rightW.startMs;
+    }
+
+    const leftIsBg = !!(leftW.isBackground || leftW.role === 'x-bg');
+    const rightIsBg = !!(rightW.isBackground || rightW.role === 'x-bg');
+    const isGhostBg = leftIsBg && rightIsBg;
+    const allocWordId = wordIdAllocator();
+
+    const ghostWord = {
+      id: allocWordId(),
+      text: '',
+      startMs: ghostStart,
+      endMs: ghostEnd,
+      isBackground: isGhostBg,
+      role: isGhostBg ? 'x-bg' : null,
+      agent: (leftW.agent && leftW.agent === rightW.agent) ? leftW.agent : (l.agent || null)
+    };
+    if (isGhostBg && leftW.bgPos && leftW.bgPos === rightW.bgPos) {
+      ghostWord.bgPos = leftW.bgPos;
+    }
+
+    const leftIdx = l.words.indexOf(leftW);
+    const rightIdx = l.words.indexOf(rightW);
+    if (leftIdx !== -1 && rightIdx !== -1 && leftIdx < rightIdx) {
+      l.words.splice(rightIdx, 0, ghostWord);
+    } else if (leftIdx !== -1) {
+      l.words.splice(leftIdx + 1, 0, ghostWord);
+    } else {
+      l.words.push(ghostWord);
+    }
+
+    l.startMs = Math.min(l.startMs, ghostStart);
+    l.endMs = Math.max(l.endMs, ghostEnd);
+
+    hideQuickSplit();
+    pushHistory();
+    renderTimeline();
+
+    const leftLabel = (leftW.text || '').trim();
+    const rightLabel = (rightW.text || '').trim();
+    const betweenMsg = (leftLabel || rightLabel)
+      ? `Added blank word (${ghostEnd - ghostStart}ms) between "${leftLabel || 'blank'}" and "${rightLabel || 'blank'}"`
+      : `Added blank word (${ghostEnd - ghostStart}ms)`;
+    showToast(betweenMsg, 'success', 1800);
+  }
+
+  actions.addEventListener('pointerenter', () => {
+    isHoveringActions = true;
+  });
+
+  actions.addEventListener('pointerleave', () => {
+    isHoveringActions = false;
+    guide.classList.remove('armed', 'armed-blank');
+  });
+
   btn.addEventListener('pointerenter', () => {
-    isHoveringBtn = true;
+    guide.classList.remove('armed-blank');
     guide.classList.add('armed');
   });
 
   btn.addEventListener('pointerleave', () => {
-    isHoveringBtn = false;
     guide.classList.remove('armed');
   });
 
-  btn.addEventListener('pointerdown', (e) => {
+  blankBtn.addEventListener('pointerenter', () => {
+    guide.classList.remove('armed');
+    if (!blankBtn.classList.contains('unavailable')) {
+      guide.classList.add('armed-blank');
+    }
+  });
+
+  blankBtn.addEventListener('pointerleave', () => {
+    guide.classList.remove('armed-blank');
+  });
+
+  actions.addEventListener('pointerdown', (e) => {
     e.stopPropagation();
   });
 
-  btn.addEventListener('mousedown', (e) => {
+  actions.addEventListener('mousedown', (e) => {
     e.stopPropagation();
   });
 
@@ -9373,9 +9644,15 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
     if (activePlan) performQuickSplit(activePlan);
   });
 
+  blankBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (activePlan) performInsertBlankWord(activePlan);
+  });
+
   document.addEventListener('pointermove', (e) => {
     if (e.pointerType === 'touch') return;
-    if (isHoveringBtn || e.target === btn || btn.contains(e.target)) return;
+    if (isHoveringActions || e.target === actions || actions.contains(e.target)) return;
 
     if (isUiBlocked() || !container) {
       hideQuickSplit();
@@ -9418,7 +9695,7 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
 
   container.addEventListener('scroll', hideQuickSplit, { passive: true });
   container.addEventListener('pointerdown', (e) => {
-    if (e.target !== btn && !btn.contains(e.target)) hideQuickSplit();
+    if (e.target !== actions && !actions.contains(e.target)) hideQuickSplit();
   }, { passive: true });
   window.addEventListener('resize', hideQuickSplit, { passive: true });
   document.addEventListener('keydown', (e) => {
