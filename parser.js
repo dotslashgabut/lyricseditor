@@ -1293,22 +1293,60 @@ function parseTranscriptionJSON(raw) {
     return cues;
   }
 
-  // Case 2: Flat words / tokens array (Cohere Transcribe 2 / Forced Align / OpenAI verbose_json / speech.cpp)
+  // Case 2: Flat words / tokens array (Cohere Transcribe 2 / Forced Align / OpenAI verbose_json / speech.cpp / audio.cpp)
   if (rawFlatWords.length > 0) {
+    const audioCppSampleRate = Number.isFinite(Number(p.sample_rate)) && Number(p.sample_rate) > 0
+      ? Number(p.sample_rate)
+      : 16000;
+    const isAudioCppSamples = rawFlatWords.some(
+      (w) => w && typeof w === 'object' && ('start_sample' in w || 'end_sample' in w)
+    );
+    // audio.cpp emits confidence: 0 on all words when the model does not report confidence
+    const hasMeaningfulConf = !isAudioCppSamples || rawFlatWords.some((w) => {
+      if (!w || typeof w !== 'object') return false;
+      const c = (w.score !== undefined && w.score !== null && w.score !== '' && typeof w.score !== 'boolean' && Number.isFinite(Number(w.score)))
+        ? Number(w.score)
+        : ((w.confidence !== undefined && w.confidence !== null && w.confidence !== '' && typeof w.confidence !== 'boolean' && Number.isFinite(Number(w.confidence)))
+            ? Number(w.confidence)
+            : 0);
+      return c > 0;
+    });
+
     const flatWords = rawFlatWords.map((w) => {
       if (!w || typeof w !== 'object') return null;
       const wt = String(w.word !== undefined ? w.word : (w.text || '')).trim();
       if (!wt) return null;
-      const s = Number(w.start) || 0;
-      const e = Math.max(s, Number(w.end) || s);
+      const wSr = Number.isFinite(Number(w.sample_rate)) && Number(w.sample_rate) > 0
+        ? Number(w.sample_rate)
+        : audioCppSampleRate;
+      let s = 0;
+      let e = 0;
+      if (w.start !== undefined && w.start !== null && typeof w.start !== 'boolean' && Number.isFinite(Number(w.start))) {
+        s = Number(w.start);
+      } else if (w.start_sample !== undefined && w.start_sample !== null && typeof w.start_sample !== 'boolean' && Number.isFinite(Number(w.start_sample))) {
+        s = Number(w.start_sample) / wSr;
+      } else if (w.start_ms !== undefined && w.start_ms !== null && typeof w.start_ms !== 'boolean' && Number.isFinite(Number(w.start_ms))) {
+        s = Number(w.start_ms) / 1000;
+      }
+      if (w.end !== undefined && w.end !== null && typeof w.end !== 'boolean' && Number.isFinite(Number(w.end))) {
+        e = Math.max(s, Number(w.end));
+      } else if (w.end_sample !== undefined && w.end_sample !== null && typeof w.end_sample !== 'boolean' && Number.isFinite(Number(w.end_sample))) {
+        e = Math.max(s, Number(w.end_sample) / wSr);
+      } else if (w.end_ms !== undefined && w.end_ms !== null && typeof w.end_ms !== 'boolean' && Number.isFinite(Number(w.end_ms))) {
+        e = Math.max(s, Number(w.end_ms) / 1000);
+      } else {
+        e = s;
+      }
       const out = { word: wt, start: s, end: e };
-      const hasScore = w.score !== undefined && w.score !== null && w.score !== '' && typeof w.score !== 'boolean' && Number.isFinite(Number(w.score));
-      const hasConf = w.confidence !== undefined && w.confidence !== null && w.confidence !== '' && typeof w.confidence !== 'boolean' && Number.isFinite(Number(w.confidence));
-      if (hasScore) {
-        out.score = Number(w.score);
-        out.confidence = Math.round(Number(w.score) * 100);
-      } else if (hasConf) {
-        out.confidence = Number(w.confidence);
+      if (hasMeaningfulConf) {
+        const hasScore = w.score !== undefined && w.score !== null && w.score !== '' && typeof w.score !== 'boolean' && Number.isFinite(Number(w.score));
+        const hasConf = w.confidence !== undefined && w.confidence !== null && w.confidence !== '' && typeof w.confidence !== 'boolean' && Number.isFinite(Number(w.confidence));
+        if (hasScore) {
+          out.score = Number(w.score);
+          out.confidence = Math.round(Number(w.score) * 100);
+        } else if (hasConf) {
+          out.confidence = Number(w.confidence);
+        }
       }
       return out;
     }).filter(Boolean);
@@ -1316,8 +1354,8 @@ function parseTranscriptionJSON(raw) {
     if (!flatWords.length) return [];
 
     let groups = [];
-    // Preserve manual line breaks from Cohere Forced Alignment mode
-    if (isAlignMode && typeof p.text === 'string' && p.text.includes('\n')) {
+    // Preserve manual line breaks from Cohere Forced Alignment or audio.cpp `\n`-delimited text
+    if ((isAlignMode || isAudioCppSamples) && typeof p.text === 'string' && p.text.includes('\n')) {
       const rawLines = p.text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
       let cursor = 0;
       rawLines.forEach((rawLine) => {

@@ -766,8 +766,9 @@ test('transcribe.js audio.cpp helpers and /v1/audio/transcriptions/details flow 
         ${extractFn('normalizeAudioCppUrl')}
         ${extractFn('parseAudioCppModelsPayload')}
         ${extractFn('audioCppSpanToSeconds')}
+        ${extractFn('buildAudioCppAlignBatches')}
         ${extractFn('encodePcm16MonoWavBlob')}
-        return { normalizeAudioCppUrl, parseAudioCppModelsPayload, audioCppSpanToSeconds, encodePcm16MonoWavBlob };
+        return { normalizeAudioCppUrl, parseAudioCppModelsPayload, audioCppSpanToSeconds, buildAudioCppAlignBatches, encodePcm16MonoWavBlob };
     })()`, { Blob, DataView, ArrayBuffer, Float32Array, Uint8Array, URL, Math, Number, String, Boolean, Array });
 
     assert.equal(helpers.normalizeAudioCppUrl('http://127.0.0.1:8080/v1/'), 'http://127.0.0.1:8080');
@@ -801,6 +802,30 @@ test('transcribe.js audio.cpp helpers and /v1/audio/transcriptions/details flow 
         { ...helpers.audioCppSpanToSeconds({ start: 1.5, end: 2.2 }, 16000) },
         { start: 1.5, end: 2.2 }
     );
+
+    const alignBatches = helpers.buildAudioCppAlignBatches([
+        { text: 'Verse one', startMs: 1000, endMs: 40000 },
+        { text: '  ', startMs: 40000, endMs: 41000 },
+        { text: 'Verse two', startMs: 41000, endMs: 85000 },
+        { text: 'Chorus one', startMs: 92000, endMs: 130000 },
+        { text: 'Chorus two', startMs: 131000, endMs: 165000 },
+    ], { maxWindowMs: 90000, padMs: 400, totalDurationMs: 170000 });
+    assert.equal(alignBatches.length, 2);
+    assert.equal(alignBatches[0].text, 'Verse one\nVerse two');
+    assert.equal(alignBatches[0].sliceStartMs, 600);
+    assert.equal(alignBatches[0].sliceEndMs, 85400);
+    assert.equal(alignBatches[1].text, 'Chorus one\nChorus two');
+    assert.equal(alignBatches[1].sliceStartMs, 91600);
+    assert.equal(alignBatches[1].sliceEndMs, 165400);
+
+    // Tight gap splits padding evenly so batches do not bleed into each other
+    const tightBatches = helpers.buildAudioCppAlignBatches([
+        { text: 'Line A', startMs: 0, endMs: 80000 },
+        { text: 'Line B', startMs: 80200, endMs: 120000 },
+    ], { maxWindowMs: 90000, padMs: 400, totalDurationMs: 125000 });
+    assert.equal(tightBatches.length, 2);
+    assert.equal(tightBatches[0].sliceEndMs, 80100);
+    assert.equal(tightBatches[1].sliceStartMs, 80100);
 
     const samples = new Float32Array(16000);
     for (let i = 0; i < samples.length; i++) samples[i] = Math.sin(i * 0.05) * 0.3;
@@ -897,7 +922,7 @@ test('transcribe.js audio.cpp helpers and /v1/audio/transcriptions/details flow 
             const fd = init.body;
             assert.equal(fd.get('model'), 'parakeet-tdt');
             assert.equal(fd.get('language'), 'en');
-            assert.equal(fd.get('options'), JSON.stringify({ return_timestamps: true }));
+            assert.equal(fd.get('options'), JSON.stringify({ beam_size: 2, return_timestamps: true }));
             return {
                 ok: true,
                 status: 200,
@@ -1033,10 +1058,16 @@ test('transcribe.js audio.cpp helpers and /v1/audio/transcriptions/details flow 
     getEl('tr-ac-key').onchange();
     getEl('tr-ac-lang').value = 'en';
     getEl('tr-ac-lang').onchange();
+    getEl('tr-ac-chunk-sec').value = '25';
+    getEl('tr-ac-chunk-sec').onchange();
+    getEl('tr-ac-options-json').value = '{"beam_size": 2}';
+    getEl('tr-ac-options-json').onchange();
 
     const persistedCfg = JSON.parse(storage.get('lyricseditor_transcribe_cfg'));
     assert.equal(persistedCfg.provider, 'audiocpp');
     assert.equal(persistedCfg.audiocpp.apiKey, '', 'audio.cpp API key must never be saved to localStorage');
+    assert.equal(persistedCfg.audiocpp.maxChunkSec, 25);
+    assert.equal(persistedCfg.audiocpp.optionsJson, '{"beam_size": 2}');
 
     await getEl('tr-btn-run').onclick();
     assert.equal(getEl('tr-st-provider').textContent, 'audio.cpp');
@@ -1087,4 +1118,44 @@ test('transcribe.js audio.cpp helpers and /v1/audio/transcriptions/details flow 
     assert.equal(sandbox.lines[1].text, 'Second line');
     assert.equal(sandbox.lines[1].words[0].startMs, 500);
     assert.equal(sandbox.lines[1].words[1].endMs, 1000);
+
+    // Verify Raw JSON Import of audio.cpp sample-offset JSON with `\n`-delimited text & placeholder confidence: 0
+    const rawPasteJson = JSON.stringify({
+        text: 'sweet sweet sweet\nsweet sweet\nsweet',
+        language: 'en',
+        words: [
+            { word: 'sweet', start_sample: 227840, end_sample: 239200, confidence: 0 },
+            { word: 'sweet', start_sample: 239200, end_sample: 248320, confidence: 0 },
+            { word: 'sweet', start_sample: 248320, end_sample: 259520, confidence: 0 },
+            { word: 'sweet', start_sample: 259520, end_sample: 269120, confidence: 0 },
+            { word: 'sweet', start_sample: 269120, end_sample: 282880, confidence: 0 },
+            { word: 'sweet', start_sample: 284160, end_sample: 293120, confidence: 0 },
+        ],
+        timing: { wall_ms: 25531.5 },
+    });
+    const parserCode = fs.readFileSync(path.join(ROOT, 'parser.js'), 'utf8');
+    const parserSandbox = { console, Math, Number, String, Boolean, Array, Object, RegExp, Date, JSON, Map, Set, DOMParser: function () {} };
+    vm.createContext(parserSandbox);
+    vm.runInContext(parserCode, parserSandbox, { filename: 'parser.js' });
+    const parserCues = parserSandbox.parseTranscriptionJSON(JSON.parse(rawPasteJson));
+    assert.equal(parserCues.length, 3, 'parser.js should split audio.cpp JSON on \\n');
+    assert.equal(parserCues[0].words.length, 3);
+    assert.equal(parserCues[1].words.length, 2);
+    assert.equal(parserCues[2].words.length, 1);
+    assert.equal(parserCues[0].words[0].startMs, 14240);
+    assert.equal(parserCues[2].words[0].endMs, 18320);
+    assert.equal(parserCues[0].words[0].confidence, undefined, 'All-zero placeholder confidence should be omitted');
+    assert.equal(parserCues[0].words[0].score, undefined, 'All-zero placeholder score should be omitted');
+
+    // Verify modal Raw JSON Import detects & preserves `\n` lines immediately
+    getEl('irj-textarea').value = rawPasteJson;
+    getEl('irj-load-preview').onclick();
+    assert.equal(getEl('tr-st-provider').textContent, 'audio.cpp');
+    getEl('tr-btn-apply').onclick();
+    assert.equal(sandbox.lines.length, 3);
+    assert.equal(sandbox.lines[0].text, 'sweet sweet sweet');
+    assert.equal(sandbox.lines[1].text, 'sweet sweet');
+    assert.equal(sandbox.lines[2].text, 'sweet');
+    assert.equal(sandbox.lines[0].words[0].startMs, 14240);
+    assert.equal(sandbox.lines[2].words[0].endMs, 18320);
 });

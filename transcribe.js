@@ -1,4 +1,4 @@
-/* ── Local API Transcription (Cohere Transcribe 2, WhisperX & speech.cpp) & Line Break Tools ── */
+/* ── Local API Transcription (Cohere Transcribe 2, WhisperX, speech.cpp & audio.cpp) & Line Break Tools ── */
 (() => {
     'use strict';
 
@@ -68,6 +68,9 @@
             language: 'auto',
             prompt: '',
             returnTimestamps: true,
+            alignBatched: false,
+            maxChunkSec: 0,
+            optionsJson: '',
             keepSegments: false,
         },
         showWordTs: false,
@@ -226,6 +229,9 @@
             audiocpp.language = typeof audiocpp.language === 'string' && audiocpp.language ? audiocpp.language : 'auto';
             audiocpp.prompt = typeof audiocpp.prompt === 'string' ? audiocpp.prompt : '';
             audiocpp.returnTimestamps = audiocpp.returnTimestamps !== undefined ? Boolean(audiocpp.returnTimestamps) : true;
+            audiocpp.alignBatched = Boolean(audiocpp.alignBatched);
+            audiocpp.maxChunkSec = [0, 25, 30, 60, 90, 120, 300].includes(Number(audiocpp.maxChunkSec)) ? Number(audiocpp.maxChunkSec) : 0;
+            audiocpp.optionsJson = typeof audiocpp.optionsJson === 'string' ? audiocpp.optionsJson : '';
             audiocpp.keepSegments = Boolean(audiocpp.keepSegments);
             const provider = raw.provider === 'whisperx'
                 ? 'whisperx'
@@ -1250,7 +1256,7 @@
             quickBtn.classList.toggle('is-busy', running);
             quickBtn.title = running
                 ? 'Transcribing... click to view progress / abort'
-                : 'Quick Transcribe (Local API: Cohere / WhisperX / speech.cpp) (B)';
+                : 'Quick Transcribe (Local API: Cohere / WhisperX / speech.cpp / audio.cpp) (B)';
             quickBtn.innerHTML = running
                 ? '<i class="fas fa-spinner fa-spin"></i> <span>Transcribe</span>'
                 : '<i class="fas fa-microphone"></i> <span>Transcribe</span>';
@@ -2138,26 +2144,8 @@
         return pieces;
     }
 
-    async function prepareSpeechCppWavPieces(file, targetRate, signal) {
+    async function decodeAudioToMonoSamples(file, targetRate, signal, providerLabel = 'speech.cpp') {
         const safeRate = Math.round(clampNum(Number(targetRate), 8000, 48000, 16000));
-        const rawBase = String((file && file.name) || 'audio').replace(/\.[^/.]+$/, '').trim() || 'audio';
-
-        if (file.size <= MAX_SPEECHCPP_WAV_BYTES) {
-            try {
-                const head = await file.slice(0, 65536).arrayBuffer();
-                const wavInfo = inspectWavHeader(head, file.size);
-                if (wavInfo.valid) {
-                    return [{
-                        blob: file,
-                        filename: /\.wav$/i.test(file.name || '') ? file.name : `${rawBase}.wav`,
-                        startSec: 0,
-                        durationSec: wavInfo.durationSec,
-                        totalDurationSec: wavInfo.durationSec,
-                    }];
-                }
-            } catch (_) {}
-        }
-
         if (file.size > MAX_SPEECHCPP_INPUT_BYTES) {
             throw new Error(`Audio file (${formatBytes(file.size)}) exceeds the 250 MB browser conversion limit. Convert it to 16 kHz mono WAV first (ffmpeg -i input -ac 1 -ar 16000 out.wav).`);
         }
@@ -2167,7 +2155,7 @@
             throw new Error('This browser does not support Web Audio decoding. Provide a 16-bit PCM WAV file under 24 MB.');
         }
 
-        setStatus('Converting audio to 16-bit mono WAV for speech.cpp...');
+        setStatus(`Converting audio to 16-bit mono WAV for ${providerLabel}...`);
         const arr = await file.arrayBuffer();
         if (signal && signal.aborted) throw new Error('__ABORTED__');
 
@@ -2235,15 +2223,107 @@
         }
 
         if (signal && signal.aborted) throw new Error('__ABORTED__');
+        return { samples: monoSamples, sampleRate: outRate, totalDurationSec };
+    }
 
-        const rawPieces = cutSpeechPieces(monoSamples, outRate, MAX_SPEECHCPP_WAV_BYTES);
+    async function prepareSpeechCppWavPieces(file, targetRate, signal, opts = {}) {
+        const safeRate = Math.round(clampNum(Number(targetRate), 8000, 48000, 16000));
+        const maxChunkSec = Number.isFinite(Number(opts.maxChunkSec)) && Number(opts.maxChunkSec) > 0 ? Number(opts.maxChunkSec) : 0;
+        const maxChunkBytes = maxChunkSec > 0
+            ? Math.min(MAX_SPEECHCPP_WAV_BYTES, 44 + Math.max(1, Math.round(maxChunkSec)) * safeRate * 2)
+            : MAX_SPEECHCPP_WAV_BYTES;
+        const providerLabel = typeof opts.providerLabel === 'string' && opts.providerLabel ? opts.providerLabel : 'speech.cpp';
+        const rawBase = String((file && file.name) || 'audio').replace(/\.[^/.]+$/, '').trim() || 'audio';
+
+        if (file.size <= MAX_SPEECHCPP_WAV_BYTES) {
+            try {
+                const head = await file.slice(0, 65536).arrayBuffer();
+                const wavInfo = inspectWavHeader(head, file.size);
+                if (wavInfo.valid && (!(maxChunkSec > 0) || wavInfo.durationSec <= maxChunkSec)) {
+                    return [{
+                        blob: file,
+                        filename: /\.wav$/i.test(file.name || '') ? file.name : `${rawBase}.wav`,
+                        startSec: 0,
+                        durationSec: wavInfo.durationSec,
+                        totalDurationSec: wavInfo.durationSec,
+                    }];
+                }
+            } catch (_) {}
+        }
+
+        const decoded = await decodeAudioToMonoSamples(file, safeRate, signal, providerLabel);
+        const rawPieces = cutSpeechPieces(decoded.samples, decoded.sampleRate, maxChunkBytes);
         return rawPieces.map((p, idx) => ({
-            blob: encodePcm16MonoWavBlob(p.samples, outRate),
+            blob: encodePcm16MonoWavBlob(p.samples, decoded.sampleRate),
             filename: rawPieces.length > 1 ? `${rawBase}-part${idx + 1}.wav` : `${rawBase}.wav`,
             startSec: p.startSec,
-            durationSec: p.samples.length / outRate,
-            totalDurationSec,
+            durationSec: p.samples.length / decoded.sampleRate,
+            totalDurationSec: decoded.totalDurationSec,
         }));
+    }
+
+    function getSelectedOrAllEditorLines() {
+        const allLines = typeof lines !== 'undefined' && Array.isArray(lines) ? lines : [];
+        if (!allLines.length) return [];
+        const checks = (typeof document !== 'undefined' && document.querySelectorAll)
+            ? document.querySelectorAll('.line-checkbox:checked')
+            : [];
+        const selectedIds = new Set(Array.from(checks || []).map((c) => Number(c.dataset && c.dataset.id)));
+        return selectedIds.size ? allLines.filter((l) => selectedIds.has(l.id)) : allLines;
+    }
+
+    function buildAudioCppAlignBatches(editorLines, opts = {}) {
+        const maxWindowMs = Number(opts.maxWindowMs) > 0 ? Number(opts.maxWindowMs) : 90000;
+        const padMs = Number(opts.padMs) >= 0 ? Number(opts.padMs) : 400;
+        const totalDurationMs = Number(opts.totalDurationMs) > 0 ? Number(opts.totalDurationMs) : 0;
+
+        const valid = (Array.isArray(editorLines) ? editorLines : [])
+            .map((l) => {
+                if (!l) return null;
+                const text = String(l.text || '').trim();
+                const startMs = Number(l.startMs);
+                const endMs = Number(l.endMs);
+                if (!text || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) return null;
+                return { text, startMs: Math.max(0, startMs), endMs: Math.max(0, endMs) };
+            })
+            .filter(Boolean)
+            .sort((a, b) => a.startMs - b.startMs);
+
+        if (!valid.length) return [];
+
+        const groups = [];
+        for (const item of valid) {
+            const cur = groups[groups.length - 1];
+            if (!cur) {
+                groups.push({ lines: [item], startMs: item.startMs, endMs: item.endMs });
+                continue;
+            }
+            const newEnd = Math.max(cur.endMs, item.endMs);
+            if (newEnd - cur.startMs <= maxWindowMs) {
+                cur.lines.push(item);
+                cur.endMs = newEnd;
+            } else {
+                groups.push({ lines: [item], startMs: item.startMs, endMs: item.endMs });
+            }
+        }
+
+        return groups.map((g, idx) => {
+            const prev = idx > 0 ? groups[idx - 1] : null;
+            const next = idx < groups.length - 1 ? groups[idx + 1] : null;
+            const prevPad = prev ? Math.max(0, Math.min(padMs, (g.startMs - prev.endMs) / 2)) : padMs;
+            const nextPad = next ? Math.max(0, Math.min(padMs, (next.startMs - g.endMs) / 2)) : padMs;
+            const sliceStartMs = Math.max(0, Math.floor(g.startMs - prevPad));
+            const rawSliceEndMs = Math.ceil(g.endMs + nextPad);
+            const sliceEndMs = totalDurationMs > 0 ? Math.min(totalDurationMs, rawSliceEndMs) : rawSliceEndMs;
+            return {
+                lines: g.lines,
+                text: g.lines.map((l) => l.text).join('\n'),
+                startMs: g.startMs,
+                endMs: g.endMs,
+                sliceStartMs,
+                sliceEndMs: Math.max(sliceStartMs + 20, sliceEndMs),
+            };
+        });
     }
 
     function normalizeSpeechCppResult(data, file, extra = {}) {
@@ -2435,6 +2515,13 @@
             : (Array.isArray(safe.alignment)
                 ? safe.alignment.filter(isPlainObj)
                 : (Array.isArray(safe.alignments) ? safe.alignments.filter(isPlainObj) : []));
+        // audio.cpp emits confidence: 0 as a placeholder when the model does not report word confidence
+        const hasMeaningfulConf = rawWords.some((w) => {
+            const c = typeof w.confidence === 'number' && Number.isFinite(w.confidence)
+                ? w.confidence
+                : (typeof w.score === 'number' && Number.isFinite(w.score) ? w.score : 0);
+            return c > 0;
+        });
         const flatWords = [];
         for (const w of rawWords) {
             const text = typeof w.word === 'string' ? w.word.trim() : (typeof w.text === 'string' ? w.text.trim() : '');
@@ -2442,12 +2529,12 @@
             const span = audioCppSpanToSeconds(w, w.sample_rate || sr);
             const start = span.start + offsetSec;
             const end = span.end + offsetSec;
-            const score = typeof w.confidence === 'number' && Number.isFinite(w.confidence)
+            const rawScore = typeof w.confidence === 'number' && Number.isFinite(w.confidence)
                 ? w.confidence
                 : (typeof w.score === 'number' && Number.isFinite(w.score) ? w.score : null);
             const spk = String(w.speaker_id || w.speaker || '').trim() || findTurnSpeaker(start, end);
             const obj = { word: text, start, end };
-            if (score !== null) obj.score = score;
+            if (hasMeaningfulConf && rawScore !== null) obj.score = rawScore;
             if (spk) obj.speaker = spk;
             flatWords.push(obj);
         }
@@ -2500,6 +2587,13 @@
                 ? safe.text
                 : (normSegments.length ? normSegments.map((s) => s.text).join('\n') : flatWords.map((w) => w.word).join(' ')));
 
+        // When audio.cpp omits `segments` and encodes line/segment breaks with `\n` in `text`,
+        // materialize segments so "Keep audio.cpp segments" and Raw JSON Import preserve them.
+        if (!normSegments.length && flatWords.length && typeof resolvedText === 'string' && resolvedText.includes('\n')) {
+            const built = buildLinesFromAlignedText(resolvedText, flatWords);
+            if (built && built.length) normSegments.push(...built);
+        }
+
         return {
             provider: 'audiocpp',
             mode: resolvedMode,
@@ -2548,57 +2642,151 @@
             ? ((audioCppServerInfo.models.find((m) => m.id === explicitModel) || {}).device || '')
             : '';
 
-        const pieces = await prepareSpeechCppWavPieces(file, 16000, signal);
+        const maxChunkSec = !isAlign && Number(ac.maxChunkSec) > 0 ? Number(ac.maxChunkSec) : 0;
+        const pieces = await prepareSpeechCppWavPieces(file, 16000, signal, {
+            maxChunkSec,
+            providerLabel: 'audio.cpp',
+        });
         if (signal && signal.aborted) throw new Error('__ABORTED__');
 
         const warnings = [];
         const langTag = ac.language && ac.language !== 'auto' ? ac.language : '';
+        let extraOptionsObj = null;
+        const rawOptsJson = String(ac.optionsJson || '').trim();
+        if (rawOptsJson) {
+            let parsedOpts;
+            try {
+                parsedOpts = JSON.parse(rawOptsJson);
+            } catch (err) {
+                throw new Error(`Invalid audio.cpp Advanced options JSON: ${err.message}`);
+            }
+            if (!isPlainObj(parsedOpts)) {
+                throw new Error('audio.cpp Advanced options JSON must be a JSON object (e.g. {"beam_size": 4}).');
+            }
+            extraOptionsObj = parsedOpts;
+        }
 
         if (isAlign) {
+            if (!langTag) {
+                throw new Error('Select a specific Language (not Auto-detect) for audio.cpp Forced Alignment.');
+            }
+
+            const postAlignRequest = async (blob, filename, textToAlign) => {
+                const fd = new FormData();
+                fd.append('file', blob, filename);
+                if (explicitModel) fd.append('model', explicitModel);
+                fd.append('language', langTag);
+                fd.append('text', textToAlign);
+                if (extraOptionsObj && Object.keys(extraOptionsObj).length) {
+                    fd.append('options', JSON.stringify(extraOptionsObj));
+                }
+
+                let res;
+                try {
+                    res = await fetch(`${base}/v1/audio/alignments`, {
+                        method: 'POST',
+                        headers: audioCppHeaders(),
+                        body: fd,
+                        signal,
+                    });
+                } catch (fetchErr) {
+                    if (fetchErr && fetchErr.name === 'AbortError') throw fetchErr;
+                    if (fetchErr instanceof TypeError) {
+                        throw new Error(buildAudioCppConnectError(base));
+                    }
+                    throw fetchErr;
+                }
+
+                const ct = res.headers.get('content-type') || '';
+                const payload = ct.includes('json')
+                    ? await res.json().catch(() => null)
+                    : await res.text().catch(() => '');
+                if (!res.ok) {
+                    const errMsg = extractApiError(payload, res.status);
+                    if (/max_source_positions/i.test(errMsg)) {
+                        throw new Error(`${errMsg} — Qwen3 in audio.cpp caps each clip at ~110s (1500 encoder positions). Enable "Align timed editor lines in ≤ 90s batches", trim the clip to ~90–100s, or use Cohere Transcribe 2 (Forced Align).`);
+                    }
+                    throw new Error(errMsg);
+                }
+                return isPlainObj(payload) ? payload : {};
+            };
+
+            if (ac.alignBatched) {
+                const editorTargets = getSelectedOrAllEditorLines();
+                const rawBatches = buildAudioCppAlignBatches(editorTargets, { maxWindowMs: 90000 });
+                if (!rawBatches.length) {
+                    throw new Error('No timed lyrics lines found in the editor for batched alignment. Load timed lyrics (.lrc/.srt) first or disable batch mode.');
+                }
+
+                const decoded = await decodeAudioToMonoSamples(file, 16000, signal, 'audio.cpp');
+                const batches = buildAudioCppAlignBatches(editorTargets, {
+                    maxWindowMs: 90000,
+                    totalDurationMs: Math.round(decoded.totalDurationSec * 1000),
+                });
+                const rawBase = String((file && file.name) || 'audio').replace(/\.[^/.]+$/, '').trim() || 'audio';
+
+                const mergedWords = [];
+                const mergedSegments = [];
+                const mergedTexts = [];
+                let lastData = {};
+
+                for (let i = 0; i < batches.length; i++) {
+                    if (signal && signal.aborted) throw new Error('__ABORTED__');
+                    const b = batches[i];
+                    const startSample = Math.max(0, Math.min(decoded.samples.length - 1, Math.floor((b.sliceStartMs / 1000) * decoded.sampleRate)));
+                    const endSample = Math.max(startSample + 1, Math.min(decoded.samples.length, Math.ceil((b.sliceEndMs / 1000) * decoded.sampleRate)));
+                    const sliceSamples = decoded.samples.subarray(startSample, endSample);
+                    const sliceStartSec = startSample / decoded.sampleRate;
+                    const blob = encodePcm16MonoWavBlob(sliceSamples, decoded.sampleRate);
+                    const fname = batches.length > 1 ? `${rawBase}-align${i + 1}.wav` : `${rawBase}.wav`;
+
+                    const pct = Math.round((i / batches.length) * 100);
+                    setProgress(pct, i === 0, true);
+                    setStatus(`Aligning with audio.cpp (batch ${i + 1}/${batches.length} · ${fmtClock(b.sliceStartMs / 1000)}–${fmtClock(b.sliceEndMs / 1000)})...`);
+
+                    const data = await postAlignRequest(blob, fname, b.text);
+                    lastData = data;
+                    const normBatch = normalizeAudioCppResult(data, file, {
+                        mode: 'align',
+                        text: b.text,
+                        offsetSec: sliceStartSec,
+                        duration: sliceSamples.length / decoded.sampleRate,
+                        model: explicitModel,
+                        device: resolvedDevice,
+                    });
+                    mergedTexts.push(b.text);
+                    mergedWords.push(...normBatch.words);
+                    mergedSegments.push(...normBatch.segments);
+                }
+
+                return {
+                    provider: 'audiocpp',
+                    mode: 'align',
+                    model: explicitModel || 'audio.cpp',
+                    device: resolvedDevice,
+                    filename: (file && file.name) || 'audio',
+                    language: langTag,
+                    duration: decoded.totalDurationSec,
+                    text: mergedTexts.join('\n'),
+                    words: mergedWords,
+                    segments: mergedSegments,
+                    warnings,
+                    raw: lastData,
+                };
+            }
+
             const alignText = el('tr-ac-align-text') ? el('tr-ac-align-text').value.trim() : '';
             if (!alignText) {
                 throw new Error('Enter reference lyrics/transcript for Forced Alignment.');
             }
-            if (!langTag) {
-                throw new Error('Select a specific Language (not Auto-detect) for audio.cpp Forced Alignment.');
-            }
             if (pieces.length > 1) {
-                throw new Error('Audio exceeds 24 MB after WAV conversion. Trim or compress the audio below 24 MB for Forced Alignment.');
+                throw new Error('Audio exceeds 24 MB after WAV conversion. Enable "Align timed editor lines in ≤ 90s batches" or trim the audio below 24 MB.');
             }
 
             setStatus(`Uploading & aligning with audio.cpp${explicitModel ? ` (${explicitModel})` : ''}...`);
             setProgress(0, true, true);
 
-            const fd = new FormData();
-            fd.append('file', pieces[0].blob, pieces[0].filename);
-            if (explicitModel) fd.append('model', explicitModel);
-            fd.append('language', langTag);
-            fd.append('text', alignText);
-
-            let res;
-            try {
-                res = await fetch(`${base}/v1/audio/alignments`, {
-                    method: 'POST',
-                    headers: audioCppHeaders(),
-                    body: fd,
-                    signal,
-                });
-            } catch (fetchErr) {
-                if (fetchErr && fetchErr.name === 'AbortError') throw fetchErr;
-                if (fetchErr instanceof TypeError) {
-                    throw new Error(buildAudioCppConnectError(base));
-                }
-                throw fetchErr;
-            }
-
-            const ct = res.headers.get('content-type') || '';
-            const payload = ct.includes('json')
-                ? await res.json().catch(() => null)
-                : await res.text().catch(() => '');
-            if (!res.ok) {
-                throw new Error(extractApiError(payload, res.status));
-            }
-            const data = isPlainObj(payload) ? payload : {};
+            const data = await postAlignRequest(pieces[0].blob, pieces[0].filename, alignText);
             return normalizeAudioCppResult(data, file, {
                 mode: 'align',
                 text: alignText,
@@ -2619,8 +2807,14 @@
             if (explicitModel) fd.append('model', explicitModel);
             if (langTag) fd.append('language', langTag);
             if (promptText) fd.append('prompt', promptText);
-            if (includeOptions && sendReturnTs) {
-                fd.append('options', JSON.stringify({ return_timestamps: true }));
+            if (includeOptions) {
+                const mergedOpts = extraOptionsObj ? { ...extraOptionsObj } : {};
+                if (sendReturnTs && mergedOpts.return_timestamps === undefined) {
+                    mergedOpts.return_timestamps = true;
+                }
+                if (Object.keys(mergedOpts).length) {
+                    fd.append('options', JSON.stringify(mergedOpts));
+                }
             }
             return fd;
         };
@@ -2664,6 +2858,12 @@
                     sendReturnTs = false;
                     warnings.push('Model rejected options={"return_timestamps":true}; retried without it.');
                     return postPiece(piece, { ...retryState, retriedOpts: true });
+                }
+                if (/max_source_positions/i.test(errMsg)) {
+                    const tip = maxChunkSec > 0
+                        ? `Try a smaller Chunk Length (e.g. 25s) in audio.cpp options.`
+                        : `Set Chunk Length to 25s or 30s in audio.cpp options to auto-split long audio at quiet frames.`;
+                    throw new Error(`${errMsg} — ${tip}`);
                 }
                 throw new Error(errMsg);
             }
@@ -2744,7 +2944,13 @@
             return;
         }
         if (cfg.provider === 'audiocpp' && cfg.audiocpp.mode === 'align') {
-            if (el('tr-ac-align-text') && !el('tr-ac-align-text').value.trim()) {
+            if (cfg.audiocpp.alignBatched) {
+                const batchCount = buildAudioCppAlignBatches(getSelectedOrAllEditorLines(), { maxWindowMs: 90000 }).length;
+                if (!batchCount) {
+                    notify('No timed lyrics lines found in editor for batched alignment. Load timed lyrics (.lrc/.srt) first.', 'warning');
+                    return;
+                }
+            } else if (el('tr-ac-align-text') && !el('tr-ac-align-text').value.trim()) {
                 notify('Enter reference lyrics/transcript for Forced Alignment.', 'warning');
                 el('tr-ac-align-text').focus();
                 return;
@@ -3854,8 +4060,13 @@
         if (el('tr-ac-key')) el('tr-ac-key').value = cfg.audiocpp.apiKey;
         updateAudioCppServerUI(audioCppServerInfo.checked ? audioCppServerInfo : null);
         if (el('tr-ac-lang')) el('tr-ac-lang').value = cfg.audiocpp.language;
+        if (el('tr-ac-align-batched')) el('tr-ac-align-batched').checked = Boolean(cfg.audiocpp.alignBatched);
+        if (el('tr-ac-align-text')) el('tr-ac-align-text').disabled = Boolean(cfg.audiocpp.alignBatched);
+        if (el('tr-ac-btn-fill-lyrics')) el('tr-ac-btn-fill-lyrics').disabled = Boolean(cfg.audiocpp.alignBatched);
+        if (el('tr-ac-chunk-sec')) el('tr-ac-chunk-sec').value = String(cfg.audiocpp.maxChunkSec || 0);
         if (el('tr-ac-timestamps')) el('tr-ac-timestamps').checked = cfg.audiocpp.returnTimestamps;
         if (el('tr-ac-prompt')) el('tr-ac-prompt').value = cfg.audiocpp.prompt;
+        if (el('tr-ac-options-json')) el('tr-ac-options-json').value = cfg.audiocpp.optionsJson;
         if (el('tr-ac-keep-seg')) el('tr-ac-keep-seg').checked = cfg.audiocpp.keepSegments;
         syncAudioCppCommandHint();
         updateAudioCppAlignStats();
@@ -4484,7 +4695,7 @@
         quickBreakEditorLines('maxWords', n);
     }
 
-    // ── Raw JSON Import (Cohere Transcribe 2, WhisperX Local & speech.cpp) ──
+    // ── Raw JSON Import (Cohere Transcribe 2, WhisperX Local, speech.cpp & audio.cpp) ──
     function unwrapRawJson(raw) {
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
         if (raw.result && typeof raw.result === 'object' && !Array.isArray(raw.result) &&
@@ -4531,11 +4742,13 @@
         const isExplicitAudioCpp = Array.isArray(payload.speaker_turns) ||
             (hasWords && payload.words.some((w) => isPlainObj(w) && ('start_sample' in w || 'end_sample' in w))) ||
             (hasSegments && payload.segments.some((s) => isPlainObj(s) && ('start_sample' in s || 'end_sample' in s))) ||
-            (isPlainObj(payload.timing) && 'audio_duration_ms' in payload.timing);
+            (isPlainObj(payload.timing) && ('audio_duration_ms' in payload.timing || 'wall_ms' in payload.timing));
 
         const fakeFile = fileName ? { name: fileName } : null;
         if (isExplicitAudioCpp) {
-            return normalizeAudioCppResult(payload, fakeFile);
+            // Preserve `\n`-delimited lines immediately when importing audio.cpp JSON without `segments`
+            const preserveNewlines = !hasSegments && hasWords && typeof payload.text === 'string' && payload.text.includes('\n');
+            return normalizeAudioCppResult(payload, fakeFile, preserveNewlines ? { mode: 'align', text: payload.text } : {});
         }
         if (isExplicitSpeechCpp) {
             return normalizeSpeechCppResult(payload, fakeFile);
@@ -4979,6 +5192,21 @@
                 saveCfg();
             };
         }
+        if (el('tr-ac-align-batched')) {
+            el('tr-ac-align-batched').onchange = () => {
+                cfg.audiocpp.alignBatched = el('tr-ac-align-batched').checked;
+                saveCfg();
+                if (el('tr-ac-align-text')) el('tr-ac-align-text').disabled = cfg.audiocpp.alignBatched;
+                if (el('tr-ac-btn-fill-lyrics')) el('tr-ac-btn-fill-lyrics').disabled = cfg.audiocpp.alignBatched;
+            };
+        }
+        if (el('tr-ac-chunk-sec')) {
+            el('tr-ac-chunk-sec').onchange = () => {
+                const v = Number(el('tr-ac-chunk-sec').value);
+                cfg.audiocpp.maxChunkSec = [0, 25, 30, 60, 90, 120, 300].includes(v) ? v : 0;
+                saveCfg();
+            };
+        }
         if (el('tr-ac-timestamps')) {
             el('tr-ac-timestamps').onchange = () => {
                 cfg.audiocpp.returnTimestamps = el('tr-ac-timestamps').checked;
@@ -4988,6 +5216,12 @@
         if (el('tr-ac-prompt')) {
             el('tr-ac-prompt').onchange = () => {
                 cfg.audiocpp.prompt = el('tr-ac-prompt').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-ac-options-json')) {
+            el('tr-ac-options-json').onchange = () => {
+                cfg.audiocpp.optionsJson = el('tr-ac-options-json').value;
                 saveCfg();
             };
         }
