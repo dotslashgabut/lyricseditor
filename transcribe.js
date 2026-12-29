@@ -10,7 +10,7 @@
 
     const DEFAULT_COHERE_MODEL = 'CohereLabs/cohere-transcribe-2.0-nano';
     const DEFAULT_CFG = {
-        provider: 'cohere', // 'cohere' | 'whisperx' | 'speechcpp'
+        provider: 'cohere', // 'cohere' | 'whisperx' | 'speechcpp' | 'audiocpp'
         cohere: {
             url: 'http://127.0.0.1:8000',
             apiKey: '',
@@ -60,6 +60,16 @@
             keywords: '',
             keepSegments: false,
         },
+        audiocpp: {
+            url: 'http://127.0.0.1:8080',
+            apiKey: '',
+            model: '',
+            mode: 'transcribe', // 'transcribe' | 'align'
+            language: 'auto',
+            prompt: '',
+            returnTimestamps: true,
+            keepSegments: false,
+        },
         showWordTs: false,
         showLineTs: true,
         autoScroll: true,
@@ -88,8 +98,17 @@
     let micChunks = [];
     let micTimer = null;
     let micStartedAt = 0;
-    const lastResults = { cohere: null, whisperx: null, speechcpp: null }; // per-provider normalized results
+    const lastResults = { cohere: null, whisperx: null, speechcpp: null, audiocpp: null }; // per-provider normalized results
     const getCurrentResult = () => lastResults[cfg.provider] || null;
+    let audioCppServerInfo = {
+        checked: false,
+        baseUrl: '',
+        version: '',
+        models: [],
+        asrModels: [],
+        alignModels: [],
+        modelsError: '',
+    };
     let speechCppServerInfo = {
         checked: false,
         baseUrl: '',
@@ -144,18 +163,21 @@
     function providerTag(p) {
         if (p === 'whisperx') return 'WhisperX';
         if (p === 'speechcpp') return 'speech.cpp';
+        if (p === 'audiocpp') return 'audio.cpp';
         return 'Cohere';
     }
 
     function providerFullName(p) {
         if (p === 'whisperx') return 'WhisperX Local';
         if (p === 'speechcpp') return 'speech.cpp';
+        if (p === 'audiocpp') return 'audio.cpp';
         return 'Cohere Transcribe 2';
     }
 
     function getKeepSegmentsForProvider(p) {
         if (p === 'whisperx') return Boolean(cfg.whisperx.keepSegments);
         if (p === 'speechcpp') return Boolean(cfg.speechcpp.keepSegments);
+        if (p === 'audiocpp') return Boolean(cfg.audiocpp.keepSegments);
         return false;
     }
 
@@ -166,12 +188,15 @@
             const rawCohere = isPlainObj(raw.cohere) ? raw.cohere : {};
             const rawWx = isPlainObj(raw.whisperx) ? raw.whisperx : {};
             const rawSc = isPlainObj(raw.speechcpp) ? raw.speechcpp : {};
+            const rawAc = isPlainObj(raw.audiocpp) ? raw.audiocpp : {};
             const cohere = { ...DEFAULT_CFG.cohere, ...rawCohere };
             const whisperx = { ...DEFAULT_CFG.whisperx, ...rawWx };
             const speechcpp = { ...DEFAULT_CFG.speechcpp, ...rawSc };
+            const audiocpp = { ...DEFAULT_CFG.audiocpp, ...rawAc };
             // Never load/persist API keys from localStorage (matches HF token security policy)
             cohere.apiKey = '';
             speechcpp.apiKey = '';
+            audiocpp.apiKey = '';
             cohere.maxTokens = Math.round(clampNum(Number(cohere.maxTokens), 32, 4096, DEFAULT_CFG.cohere.maxTokens));
             cohere.numBeams = Math.round(clampNum(Number(cohere.numBeams), 1, 8, DEFAULT_CFG.cohere.numBeams));
             cohere.temperature = clampNum(Number(cohere.temperature), 0, 1.5, DEFAULT_CFG.cohere.temperature);
@@ -195,12 +220,22 @@
             speechcpp.keepSegments = Boolean(speechcpp.keepSegments);
             speechcpp.prompt = typeof speechcpp.prompt === 'string' ? speechcpp.prompt : '';
             speechcpp.keywords = typeof speechcpp.keywords === 'string' ? speechcpp.keywords : '';
-            const provider = raw.provider === 'whisperx' ? 'whisperx' : (raw.provider === 'speechcpp' ? 'speechcpp' : 'cohere');
+            audiocpp.url = typeof audiocpp.url === 'string' && audiocpp.url.trim() ? audiocpp.url.trim() : DEFAULT_CFG.audiocpp.url;
+            audiocpp.model = typeof audiocpp.model === 'string' ? audiocpp.model : '';
+            if (audiocpp.mode !== 'transcribe' && audiocpp.mode !== 'align') audiocpp.mode = 'transcribe';
+            audiocpp.language = typeof audiocpp.language === 'string' && audiocpp.language ? audiocpp.language : 'auto';
+            audiocpp.prompt = typeof audiocpp.prompt === 'string' ? audiocpp.prompt : '';
+            audiocpp.returnTimestamps = audiocpp.returnTimestamps !== undefined ? Boolean(audiocpp.returnTimestamps) : true;
+            audiocpp.keepSegments = Boolean(audiocpp.keepSegments);
+            const provider = raw.provider === 'whisperx'
+                ? 'whisperx'
+                : (raw.provider === 'speechcpp' ? 'speechcpp' : (raw.provider === 'audiocpp' ? 'audiocpp' : 'cohere'));
             return {
                 provider,
                 cohere,
                 whisperx,
                 speechcpp,
+                audiocpp,
                 showWordTs: Boolean(raw.showWordTs),
                 showLineTs: raw.showLineTs !== undefined ? Boolean(raw.showLineTs) : true,
                 autoScroll: raw.autoScroll !== undefined ? Boolean(raw.autoScroll) : true,
@@ -217,6 +252,7 @@
                 ...cfg,
                 cohere: { ...cfg.cohere, apiKey: '' },
                 speechcpp: { ...cfg.speechcpp, apiKey: '' },
+                audiocpp: { ...cfg.audiocpp, apiKey: '' },
             };
             localStorage.setItem(CFG_KEY, JSON.stringify(safe));
         } catch (_) {}
@@ -309,18 +345,8 @@
         return { ...extra, Authorization: /^Bearer\s+/i.test(k) ? k : `Bearer ${k}` };
     }
 
-    function getSpeechCppCorsOriginArg() {
-        try {
-            const loc = typeof window !== 'undefined' ? window.location : null;
-            if (loc && (loc.protocol === 'http:' || loc.protocol === 'https:') && loc.origin && loc.origin !== 'null') {
-                return loc.origin;
-            }
-        } catch (_) {}
-        return '*';
-    }
-
     function getSpeechCppServeCommand(modelsArg = 'cohere-transcribe-2.0-nano silero-vad') {
-        return `speech serve ${modelsArg} --cors-origin "${getSpeechCppCorsOriginArg()}"`;
+        return `speech serve ${modelsArg} --cors-origin "*"`;
     }
 
     function isHttpsToHttpMix(targetUrl) {
@@ -346,6 +372,37 @@
         const noteEl = el('tr-sc-https-note');
         if (noteEl) {
             noteEl.classList.toggle('tr-https-active', isHttpsToHttpMix(normalizeSpeechCppUrl(cfg.speechcpp.url)));
+        }
+    }
+
+    function normalizeAudioCppUrl(raw) {
+        return normalizeUrl(raw, 'http://127.0.0.1:8080').replace(/\/v1$/i, '');
+    }
+
+    function audioCppHeaders(extra = {}) {
+        const k = String(cfg.audiocpp.apiKey || '').trim();
+        if (!k) return { ...extra };
+        return { ...extra, Authorization: /^Bearer\s+/i.test(k) ? k : `Bearer ${k}` };
+    }
+
+    function getAudioCppServeCommand() {
+        return 'audiocpp_server.exe --config server.json';
+    }
+
+    function buildAudioCppConnectError(targetUrl) {
+        const cmd = getAudioCppServeCommand();
+        if (isHttpsToHttpMix(targetUrl)) {
+            return `Cannot reach audio.cpp or blocked by CORS / HTTPS rules. Set "cors_origins": "*" in server.json, run ${cmd}, and allow browser "Local network" prompt (Chrome/Edge) or disable Brave Shields (Safari blocks HTTP on HTTPS).`;
+        }
+        return `Cannot reach audio.cpp or blocked by CORS. Set "cors_origins": "*" in server.json and run: ${cmd}`;
+    }
+
+    function syncAudioCppCommandHint() {
+        const cmdEl = el('tr-ac-cmd');
+        if (cmdEl) cmdEl.textContent = getAudioCppServeCommand();
+        const noteEl = el('tr-ac-https-note');
+        if (noteEl) {
+            noteEl.classList.toggle('tr-https-active', isHttpsToHttpMix(normalizeAudioCppUrl(cfg.audiocpp.url)));
         }
     }
 
@@ -557,8 +614,8 @@
             if (aligned) return aligned;
         }
 
-        // WhisperX / speech.cpp keep original segment breaks
-        if ((result.provider === 'whisperx' || result.provider === 'speechcpp') && keepSegments && Array.isArray(result.segments) && result.segments.length) {
+        // WhisperX / speech.cpp / audio.cpp keep original segment breaks
+        if ((result.provider === 'whisperx' || result.provider === 'speechcpp' || result.provider === 'audiocpp') && keepSegments && Array.isArray(result.segments) && result.segments.length) {
             return result.segments.map((seg) => ({
                 start: Number(seg.start) || 0,
                 end: Math.max(Number(seg.start) || 0, Number(seg.end) || 0),
@@ -1168,7 +1225,7 @@
         const quickBtn = el('btn-quick-transcribe');
         if (runBtn) runBtn.disabled = running;
         if (resetBtn) resetBtn.disabled = running;
-        ['tr-prov-cohere', 'tr-prov-whisperx', 'tr-prov-speechcpp', 'tr-cohere-url', 'tr-cohere-switch', 'tr-wx-url', 'tr-wx-apimode', 'tr-sc-url', 'tr-sc-model', 'tr-sc-refresh'].forEach((id) => {
+        ['tr-prov-cohere', 'tr-prov-whisperx', 'tr-prov-speechcpp', 'tr-prov-audiocpp', 'tr-cohere-url', 'tr-cohere-switch', 'tr-wx-url', 'tr-wx-apimode', 'tr-sc-url', 'tr-sc-model', 'tr-sc-refresh', 'tr-ac-url', 'tr-ac-model', 'tr-ac-refresh'].forEach((id) => {
             if (el(id)) el(id).disabled = running;
         });
         if (runTopBtn) {
@@ -1207,6 +1264,8 @@
             label = cfg.cohere.mode === 'align' ? 'Run Forced Alignment' : 'Run Transcription';
         } else if (cfg.provider === 'whisperx') {
             label = cfg.whisperx.task === 'translate' ? 'Run Translation' : 'Run Transcription';
+        } else if (cfg.provider === 'audiocpp') {
+            label = cfg.audiocpp.mode === 'align' ? 'Run Forced Alignment' : 'Run Transcription';
         } else {
             label = 'Run Transcription';
         }
@@ -1368,6 +1427,157 @@
         return parseSpeechCppModelsPayload(mData, base);
     }
 
+    function parseAudioCppModelsPayload(mData, baseUrl, hData = null) {
+        const info = {
+            checked: true,
+            baseUrl,
+            version: isPlainObj(hData) && typeof hData.version === 'string' ? hData.version : '',
+            models: [],
+            asrModels: [],
+            alignModels: [],
+            modelsError: '',
+        };
+        const items = isPlainObj(mData) && Array.isArray(mData.data) ? mData.data : [];
+        for (const item of items) {
+            if (!isPlainObj(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
+            const id = item.id.trim();
+            const task = typeof item.task === 'string' ? item.task.trim().toLowerCase() : '';
+            const family = typeof item.family === 'string' ? item.family.trim() : '';
+            const device = typeof item.device === 'string' ? item.device.trim() : (typeof item.backend === 'string' ? item.backend.trim() : '');
+            const loaded = item.loaded !== undefined ? Boolean(item.loaded) : (item.status === 'loaded');
+            const entry = { id, task, family, device, loaded };
+            info.models.push(entry);
+            const isAlign = task === 'align' || task === 'alignment' || task === 'forced_align' || task === 'forced_alignment' ||
+                (!task && /align/i.test(`${id} ${family}`));
+            const isAsr = !isAlign && (task === 'asr' || task === 'transcription' || task === 'transcribe' || task === 'stt' ||
+                (!task && /asr|whisper|parakeet|nemotron|cohere|gigaam|sensevoice|moonshine|vibevoice/i.test(`${id} ${family}`)));
+            if (isAlign) info.alignModels.push(entry);
+            if (isAsr) info.asrModels.push(entry);
+        }
+        return info;
+    }
+
+    function getAudioCppModeModels(info) {
+        if (!info) return [];
+        const isAlign = cfg.audiocpp.mode === 'align';
+        const specific = isAlign ? info.alignModels : info.asrModels;
+        if (Array.isArray(specific) && specific.length) return specific;
+        return Array.isArray(info.models) ? info.models : [];
+    }
+
+    function updateAudioCppServerUI(info) {
+        const isAlign = cfg.audiocpp.mode === 'align';
+        const lbl = el('tr-ac-model-label');
+        if (lbl) lbl.innerHTML = `${isAlign ? 'Align Model' : 'ASR Model'} <span style="font-weight:400; opacity:0.7;">(GET /v1/models)</span>`;
+
+        const sel = el('tr-ac-model');
+        if (sel) {
+            const prev = cfg.audiocpp.model || '';
+            const primaryList = getAudioCppModeModels(info);
+            const firstAuto = primaryList.length ? primaryList[0].id : '';
+            const autoLabel = firstAuto
+                ? `Auto (${firstAuto})`
+                : (isAlign ? 'Auto (first align model)' : 'Auto (first ASR model)');
+            const opts = [new Option(autoLabel, '')];
+            const seen = new Set(['']);
+            for (const m of primaryList) {
+                if (seen.has(m.id)) continue;
+                seen.add(m.id);
+                const meta = [m.family || m.task, m.loaded ? 'loaded' : ''].filter(Boolean).join(' · ');
+                opts.push(new Option(meta ? `${m.id} (${meta})` : m.id, m.id));
+            }
+            // Show remaining models at the bottom so custom task names stay selectable
+            if (info && Array.isArray(info.models)) {
+                for (const m of info.models) {
+                    if (seen.has(m.id)) continue;
+                    seen.add(m.id);
+                    const tag = m.task || m.family || 'other';
+                    opts.push(new Option(`${m.id} (${tag})`, m.id));
+                }
+            }
+            if (prev && !seen.has(prev)) {
+                opts.push(new Option(`${prev} (saved)`, prev));
+            }
+            sel.replaceChildren(...opts);
+            sel.value = prev;
+        }
+
+        const box = el('tr-ac-server-info');
+        if (!box) return;
+        if (!info || !info.checked) {
+            box.classList.add('tr-hidden');
+            box.innerHTML = '';
+            return;
+        }
+        box.classList.remove('tr-hidden');
+        if (info.modelsError) {
+            box.innerHTML = `<span style="color:#fde68a;">/v1/models error: ${esc(info.modelsError)}</span>`;
+            return;
+        }
+        const specificList = isAlign ? (info.alignModels || []) : (info.asrModels || []);
+        if (specificList.length) {
+            const first = specificList.find((m) => m.id === cfg.audiocpp.model) || specificList[0];
+            const metaParts = [first.family, first.device].filter(Boolean).join(' · ');
+            const countLabel = isAlign ? `${specificList.length} Align` : `${specificList.length} ASR`;
+            const tags = [
+                `<span class="tr-server-tag">${countLabel}</span>`,
+                `<span class="tr-server-tag${first.loaded ? '' : ' muted'}">${first.loaded ? 'Loaded' : 'Lazy'}</span>`,
+            ];
+            box.innerHTML = `<span class="tr-mono" style="font-weight:600;">${esc(first.id)}</span>` +
+                (metaParts ? `<span style="color:var(--text-muted);">(${esc(metaParts)})</span>` : '') +
+                tags.join('');
+        } else if (info.models && info.models.length) {
+            const wantedTask = isAlign ? 'align' : 'asr';
+            box.innerHTML = `<span>${info.models.length} model${info.models.length === 1 ? '' : 's'} configured (none tagged <code class="tr-code-inline">task: "${wantedTask}"</code>).</span>`;
+        } else {
+            box.innerHTML = `<span style="color:#fde68a;">No models listed by <code class="tr-code-inline">${esc(info.baseUrl)}/v1/models</code>. Configure models in <code class="tr-code-inline">server.json</code>.</span>`;
+        }
+    }
+
+    async function probeAudioCppServer(base, signal) {
+        const headers = audioCppHeaders();
+        const [mOutcome, hOutcome] = await Promise.allSettled([
+            fetch(`${base}/v1/models`, { headers, signal, cache: 'no-store' }),
+            fetch(`${base}/health`, { headers, signal, cache: 'no-store' }),
+        ]);
+
+        if (mOutcome.status === 'rejected' && hOutcome.status === 'rejected') {
+            throw mOutcome.reason || hOutcome.reason;
+        }
+
+        const mRes = mOutcome.status === 'fulfilled' ? mOutcome.value : null;
+        const hRes = hOutcome.status === 'fulfilled' ? hOutcome.value : null;
+        let hData = null;
+        if (hRes && hRes.ok) {
+            const hCt = hRes.headers.get('content-type') || '';
+            if (hCt.includes('json')) hData = await hRes.json().catch(() => null);
+        }
+
+        if (mRes) {
+            const mCt = mRes.headers.get('content-type') || '';
+            const body = mCt.includes('json') ? await mRes.json().catch(() => null) : await mRes.text().catch(() => '');
+            if (!mRes.ok) {
+                if (hRes && hRes.ok) {
+                    const info = parseAudioCppModelsPayload({ data: [] }, base, hData);
+                    info.modelsError = extractApiError(body, mRes.status);
+                    return info;
+                }
+                throw new Error(extractApiError(body, mRes.status));
+            }
+            if (!isPlainObj(body)) {
+                throw new Error(`Not audio.cpp /v1/models JSON (HTTP ${mRes.status})`);
+            }
+            return parseAudioCppModelsPayload(body, base, hData);
+        }
+
+        if (hRes && hRes.ok) {
+            const info = parseAudioCppModelsPayload({ data: [] }, base, hData);
+            info.modelsError = mOutcome.reason ? String(mOutcome.reason.message || mOutcome.reason) : 'Request failed';
+            return info;
+        }
+        throw (mOutcome.reason || new Error('audio.cpp health check failed'));
+    }
+
     async function fetchCohereHealth(base, signal) {
         const res = await fetch(`${base}/health`, { headers: cohereHeaders(), signal });
         const ct = res.headers.get('content-type') || '';
@@ -1513,6 +1723,43 @@
                     pill.title = `speech.cpp is running without a recognition model. Run: ${getSpeechCppServeCommand()}`;
                     return false;
                 }
+            } else if (cfg.provider === 'audiocpp') {
+                const base = normalizeAudioCppUrl(cfg.audiocpp.url);
+                const info = await probeAudioCppServer(base, ctrl.signal);
+                if (seq !== healthSeq) return false;
+                audioCppServerInfo = info;
+                updateAudioCppServerUI(info);
+
+                if (info.modelsError) {
+                    dot.className = 'tr-dot busy';
+                    pill.className = 'tr-health-pill';
+                    label.textContent = 'Connected · /v1/models error';
+                    pill.title = info.modelsError;
+                    return false;
+                }
+                const modeModels = getAudioCppModeModels(info);
+                const picked = (modeModels.find((m) => m.id === cfg.audiocpp.model))
+                    || (info.models && info.models.find((m) => m.id === cfg.audiocpp.model))
+                    || modeModels[0]
+                    || null;
+                if (picked) {
+                    dot.className = 'tr-dot ok';
+                    pill.className = 'tr-health-pill ok';
+                    const devPart = picked.device ? ` (${picked.device})` : '';
+                    label.textContent = `Online · ${picked.id}${devPart}`;
+                    const extras = ['audio.cpp'];
+                    if (info.version) extras.push(`v${info.version}`);
+                    if (picked.family) extras.push(picked.family);
+                    extras.push(`${info.models.length} model(s)`);
+                    pill.title = extras.join(' · ');
+                    return true;
+                } else {
+                    dot.className = 'tr-dot busy';
+                    pill.className = 'tr-health-pill';
+                    label.textContent = 'Connected · no models';
+                    pill.title = `audio.cpp is running with no models listed. Configure models in server.json and run: ${getAudioCppServeCommand()}`;
+                    return false;
+                }
             }
         } catch (e) {
             if (seq !== healthSeq) return false;
@@ -1525,7 +1772,9 @@
             } else if (e instanceof TypeError) {
                 msg = cfg.provider === 'speechcpp'
                     ? buildSpeechCppConnectError(normalizeSpeechCppUrl(cfg.speechcpp.url))
-                    : 'Cannot reach server or blocked by CORS.';
+                    : (cfg.provider === 'audiocpp'
+                        ? buildAudioCppConnectError(normalizeAudioCppUrl(cfg.audiocpp.url))
+                        : 'Cannot reach server or blocked by CORS.');
             } else {
                 msg = String(e.message || e);
             }
@@ -1780,10 +2029,19 @@
         );
         if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') return { valid: false };
 
+        const totalBytes = Number.isFinite(totalFileSize) && totalFileSize > 0 ? totalFileSize : view.byteLength;
+        const riffSize = view.getUint32(4, true);
+        if (riffSize < 36 || 8 + riffSize !== totalBytes) return { valid: false };
+
         let fmt = null;
         for (let at = 12; at + 8 <= view.byteLength; ) {
             const id = tag(at);
             const size = view.getUint32(at + 4, true);
+            const pad = size & 1;
+            const step = 8 + size + pad;
+            // Reject truncated/placeholder chunks (e.g. streamed TTS WAVs) so we re-encode cleanly
+            if (step <= 0 || at + step > totalBytes) return { valid: false };
+
             if (id === 'fmt ' && size >= 16 && at + 24 <= view.byteLength) {
                 const rawCode = view.getUint16(at + 8, true);
                 const channels = view.getUint16(at + 10, true);
@@ -1800,15 +2058,14 @@
                 }
                 fmt = { channels, sampleRate, bitsPerSample };
             } else if (id === 'data') {
-                if (!fmt) return { valid: false };
-                const totalBytes = Number.isFinite(totalFileSize) && totalFileSize > 0 ? totalFileSize : view.byteLength;
-                const dataBytes = Math.max(0, Math.min(size, totalBytes - (at + 8)));
+                if (!fmt || size === 0) return { valid: false };
+                // Only pass raw WAV through when `data` ends cleanly at EOF (no uninspected trailing chunk)
+                if (at + step !== totalBytes) return { valid: false };
                 const bytesPerFrame = fmt.channels * (fmt.bitsPerSample / 8);
-                const durationSec = bytesPerFrame > 0 ? dataBytes / (bytesPerFrame * fmt.sampleRate) : 0;
-                return { valid: dataBytes > 0, ...fmt, durationSec };
+                if (bytesPerFrame <= 0 || size % bytesPerFrame !== 0) return { valid: false };
+                const durationSec = size / (bytesPerFrame * fmt.sampleRate);
+                return { valid: true, ...fmt, durationSec };
             }
-            const step = 8 + size + (size & 1);
-            if (step <= 0) break;
             at += step;
         }
         return { valid: false };
@@ -2124,6 +2381,355 @@
         };
     }
 
+    // ── audio.cpp Payload Helpers & Runner ──
+    function audioCppSpanToSeconds(item, sampleRate) {
+        const sr = Number(sampleRate) > 0 ? Number(sampleRate) : 16000;
+        let s = NaN;
+        let e = NaN;
+        if (item.start !== undefined && Number.isFinite(Number(item.start))) {
+            s = Number(item.start);
+        } else if (item.start_sample !== undefined && Number.isFinite(Number(item.start_sample))) {
+            s = Number(item.start_sample) / sr;
+        } else if (item.start_ms !== undefined && Number.isFinite(Number(item.start_ms))) {
+            s = Number(item.start_ms) / 1000;
+        }
+        if (item.end !== undefined && Number.isFinite(Number(item.end))) {
+            e = Number(item.end);
+        } else if (item.end_sample !== undefined && Number.isFinite(Number(item.end_sample))) {
+            e = Number(item.end_sample) / sr;
+        } else if (item.end_ms !== undefined && Number.isFinite(Number(item.end_ms))) {
+            e = Number(item.end_ms) / 1000;
+        }
+        if (!Number.isFinite(s)) s = 0;
+        if (!Number.isFinite(e)) e = s;
+        return { start: Math.max(0, s), end: Math.max(Math.max(0, s), e) };
+    }
+
+    function normalizeAudioCppResult(data, file, extra = {}) {
+        const safe = isPlainObj(data) ? data : {};
+        const sr = Number.isFinite(Number(safe.sample_rate)) && Number(safe.sample_rate) > 0
+            ? Number(safe.sample_rate)
+            : 16000;
+        const offsetSec = Number(extra.offsetSec) || 0;
+
+        // Parse speaker_turns (used to attribute speaker labels to words/segments when available)
+        const speakerTurns = Array.isArray(safe.speaker_turns)
+            ? safe.speaker_turns.filter(isPlainObj).map((t) => {
+                const span = audioCppSpanToSeconds(t, t.sample_rate || sr);
+                return {
+                    start: span.start + offsetSec,
+                    end: span.end + offsetSec,
+                    speaker: String(t.speaker_id || t.speaker || '').trim(),
+                };
+            }).filter((t) => t.speaker)
+            : [];
+        const findTurnSpeaker = (startSec, endSec) => {
+            if (!speakerTurns.length) return '';
+            const mid = (startSec + endSec) / 2;
+            const hit = speakerTurns.find((t) => mid >= t.start && mid <= t.end);
+            return hit ? hit.speaker : '';
+        };
+
+        const rawWords = Array.isArray(safe.words)
+            ? safe.words.filter(isPlainObj)
+            : (Array.isArray(safe.alignment)
+                ? safe.alignment.filter(isPlainObj)
+                : (Array.isArray(safe.alignments) ? safe.alignments.filter(isPlainObj) : []));
+        const flatWords = [];
+        for (const w of rawWords) {
+            const text = typeof w.word === 'string' ? w.word.trim() : (typeof w.text === 'string' ? w.text.trim() : '');
+            if (!text) continue;
+            const span = audioCppSpanToSeconds(w, w.sample_rate || sr);
+            const start = span.start + offsetSec;
+            const end = span.end + offsetSec;
+            const score = typeof w.confidence === 'number' && Number.isFinite(w.confidence)
+                ? w.confidence
+                : (typeof w.score === 'number' && Number.isFinite(w.score) ? w.score : null);
+            const spk = String(w.speaker_id || w.speaker || '').trim() || findTurnSpeaker(start, end);
+            const obj = { word: text, start, end };
+            if (score !== null) obj.score = score;
+            if (spk) obj.speaker = spk;
+            flatWords.push(obj);
+        }
+
+        const rawSegments = Array.isArray(safe.segments) ? safe.segments.filter(isPlainObj) : [];
+        const normSegments = [];
+        for (const seg of rawSegments) {
+            const span = audioCppSpanToSeconds(seg, seg.sample_rate || sr);
+            const start = span.start + offsetSec;
+            const end = span.end + offsetSec;
+            const segWords = Array.isArray(seg.words)
+                ? seg.words.filter(isPlainObj).map((w) => {
+                    const text = typeof w.word === 'string' ? w.word.trim() : (typeof w.text === 'string' ? w.text.trim() : '');
+                    if (!text) return null;
+                    const ws = audioCppSpanToSeconds(w, w.sample_rate || seg.sample_rate || sr);
+                    const obj = { word: text, start: ws.start + offsetSec, end: ws.end + offsetSec };
+                    const spk = String(w.speaker_id || w.speaker || '').trim() || findTurnSpeaker(obj.start, obj.end);
+                    if (spk) obj.speaker = spk;
+                    if (typeof w.confidence === 'number' && Number.isFinite(w.confidence)) obj.score = w.confidence;
+                    return obj;
+                }).filter(Boolean)
+                : [];
+            const text = typeof seg.text === 'string' ? seg.text.trim() : segWords.map((w) => w.word).join(' ');
+            const spk = String(seg.speaker_id || seg.speaker || '').trim() || findTurnSpeaker(start, end);
+            normSegments.push({ start, end, text, words: segWords, speaker: spk });
+            if (!flatWords.length && segWords.length) {
+                flatWords.push(...segWords);
+            }
+        }
+
+        let dur = 0;
+        if (Number.isFinite(Number(safe.duration)) && Number(safe.duration) > 0) {
+            dur = Number(safe.duration);
+        } else if (isPlainObj(safe.timing) && Number.isFinite(Number(safe.timing.audio_duration_ms)) && Number(safe.timing.audio_duration_ms) > 0) {
+            dur = Number(safe.timing.audio_duration_ms) / 1000;
+        } else if (Number.isFinite(Number(extra.duration)) && Number(extra.duration) > 0) {
+            dur = Number(extra.duration);
+        }
+
+        const warnings = Array.isArray(extra.warnings) ? [...extra.warnings] : [];
+        const lang = (typeof safe.language === 'string' && safe.language.trim())
+            ? safe.language.trim()
+            : (cfg.audiocpp.language || 'auto');
+        const resolvedMode = extra.mode === 'align' ? 'align' : 'transcribe';
+        const resolvedModel = safe.model || extra.model || cfg.audiocpp.model || 'audio.cpp';
+        const resolvedDevice = safe.device || extra.device || '';
+        const resolvedText = (resolvedMode === 'align' && typeof extra.text === 'string' && extra.text.trim())
+            ? extra.text
+            : (typeof safe.text === 'string'
+                ? safe.text
+                : (normSegments.length ? normSegments.map((s) => s.text).join('\n') : flatWords.map((w) => w.word).join(' ')));
+
+        return {
+            provider: 'audiocpp',
+            mode: resolvedMode,
+            model: resolvedModel,
+            device: resolvedDevice,
+            filename: safe.filename || (file && file.name) || 'audio',
+            language: lang,
+            duration: dur,
+            text: resolvedText,
+            words: flatWords,
+            segments: normSegments,
+            warnings,
+            raw: safe,
+        };
+    }
+
+    async function runAudioCpp(file, signal) {
+        const base = activeJobUrl || normalizeAudioCppUrl(cfg.audiocpp.url);
+        const ac = cfg.audiocpp;
+        const isAlign = ac.mode === 'align';
+
+        // Lightweight /v1/models probe if not yet checked for this base URL
+        if (!audioCppServerInfo.checked || audioCppServerInfo.baseUrl !== base) {
+            const probeCtrl = new AbortController();
+            const probeTimer = setTimeout(() => probeCtrl.abort(), 4000);
+            const onOuterAbort = () => probeCtrl.abort();
+            if (signal) signal.addEventListener('abort', onOuterAbort, { once: true });
+            try {
+                const info = await probeAudioCppServer(base, probeCtrl.signal);
+                audioCppServerInfo = info;
+                updateAudioCppServerUI(info);
+            } catch (_) {
+                // Continue even if /v1/models is unavailable on a custom proxy
+            } finally {
+                clearTimeout(probeTimer);
+                if (signal) signal.removeEventListener('abort', onOuterAbort);
+            }
+        }
+        if (signal && signal.aborted) throw new Error('__ABORTED__');
+
+        const serverMatched = audioCppServerInfo.checked && audioCppServerInfo.baseUrl === base;
+        const modeList = serverMatched ? getAudioCppModeModels(audioCppServerInfo) : [];
+        const autoModel = modeList[0] || null;
+        const explicitModel = String(ac.model || '').trim() || (autoModel ? autoModel.id : '');
+        const resolvedDevice = (serverMatched && audioCppServerInfo.models)
+            ? ((audioCppServerInfo.models.find((m) => m.id === explicitModel) || {}).device || '')
+            : '';
+
+        const pieces = await prepareSpeechCppWavPieces(file, 16000, signal);
+        if (signal && signal.aborted) throw new Error('__ABORTED__');
+
+        const warnings = [];
+        const langTag = ac.language && ac.language !== 'auto' ? ac.language : '';
+
+        if (isAlign) {
+            const alignText = el('tr-ac-align-text') ? el('tr-ac-align-text').value.trim() : '';
+            if (!alignText) {
+                throw new Error('Enter reference lyrics/transcript for Forced Alignment.');
+            }
+            if (!langTag) {
+                throw new Error('Select a specific Language (not Auto-detect) for audio.cpp Forced Alignment.');
+            }
+            if (pieces.length > 1) {
+                throw new Error('Audio exceeds 24 MB after WAV conversion. Trim or compress the audio below 24 MB for Forced Alignment.');
+            }
+
+            setStatus(`Uploading & aligning with audio.cpp${explicitModel ? ` (${explicitModel})` : ''}...`);
+            setProgress(0, true, true);
+
+            const fd = new FormData();
+            fd.append('file', pieces[0].blob, pieces[0].filename);
+            if (explicitModel) fd.append('model', explicitModel);
+            fd.append('language', langTag);
+            fd.append('text', alignText);
+
+            let res;
+            try {
+                res = await fetch(`${base}/v1/audio/alignments`, {
+                    method: 'POST',
+                    headers: audioCppHeaders(),
+                    body: fd,
+                    signal,
+                });
+            } catch (fetchErr) {
+                if (fetchErr && fetchErr.name === 'AbortError') throw fetchErr;
+                if (fetchErr instanceof TypeError) {
+                    throw new Error(buildAudioCppConnectError(base));
+                }
+                throw fetchErr;
+            }
+
+            const ct = res.headers.get('content-type') || '';
+            const payload = ct.includes('json')
+                ? await res.json().catch(() => null)
+                : await res.text().catch(() => '');
+            if (!res.ok) {
+                throw new Error(extractApiError(payload, res.status));
+            }
+            const data = isPlainObj(payload) ? payload : {};
+            return normalizeAudioCppResult(data, file, {
+                mode: 'align',
+                text: alignText,
+                warnings,
+                duration: pieces[0].totalDurationSec,
+                model: explicitModel,
+                device: resolvedDevice,
+            });
+        }
+
+        const promptText = String(ac.prompt || '').trim();
+        let useDetailsEndpoint = true;
+        let sendReturnTs = Boolean(ac.returnTimestamps);
+
+        const buildForm = (piece, includeOptions) => {
+            const fd = new FormData();
+            fd.append('file', piece.blob, piece.filename);
+            if (explicitModel) fd.append('model', explicitModel);
+            if (langTag) fd.append('language', langTag);
+            if (promptText) fd.append('prompt', promptText);
+            if (includeOptions && sendReturnTs) {
+                fd.append('options', JSON.stringify({ return_timestamps: true }));
+            }
+            return fd;
+        };
+
+        const postPiece = async (piece, retryState = {}) => {
+            const endpoint = useDetailsEndpoint
+                ? `${base}/v1/audio/transcriptions/details`
+                : `${base}/v1/audio/transcriptions`;
+            let res;
+            try {
+                res = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: audioCppHeaders(),
+                    body: buildForm(piece, useDetailsEndpoint),
+                    signal,
+                });
+            } catch (fetchErr) {
+                if (fetchErr && fetchErr.name === 'AbortError') throw fetchErr;
+                if (fetchErr instanceof TypeError) {
+                    throw new Error(buildAudioCppConnectError(base));
+                }
+                throw fetchErr;
+            }
+
+            // Fallback to /v1/audio/transcriptions if server does not expose /details
+            if ((res.status === 404 || res.status === 405) && useDetailsEndpoint && !retryState.retriedEndpoint) {
+                useDetailsEndpoint = false;
+                warnings.push('Server did not expose /v1/audio/transcriptions/details; fell back to /v1/audio/transcriptions (may omit word timestamps).');
+                return postPiece(piece, { ...retryState, retriedEndpoint: true });
+            }
+
+            const ct = res.headers.get('content-type') || '';
+            const payload = ct.includes('json')
+                ? await res.json().catch(() => null)
+                : await res.text().catch(() => '');
+
+            if (!res.ok) {
+                const errMsg = extractApiError(payload, res.status);
+                if (res.status === 400 && useDetailsEndpoint && sendReturnTs && !retryState.retriedOpts &&
+                    /return_timestamps|options/i.test(errMsg)) {
+                    sendReturnTs = false;
+                    warnings.push('Model rejected options={"return_timestamps":true}; retried without it.');
+                    return postPiece(piece, { ...retryState, retriedOpts: true });
+                }
+                throw new Error(errMsg);
+            }
+
+            return isPlainObj(payload) ? payload : { text: String(payload || '') };
+        };
+
+        if (pieces.length === 1) {
+            setStatus(`Uploading & transcribing with audio.cpp${explicitModel ? ` (${explicitModel})` : ''}...`);
+            setProgress(0, true, true);
+            const data = await postPiece(pieces[0]);
+            return normalizeAudioCppResult(data, file, {
+                warnings,
+                duration: pieces[0].totalDurationSec,
+                model: explicitModel,
+                device: resolvedDevice,
+            });
+        }
+
+        let mergedText = '';
+        const mergedWords = [];
+        const mergedSegments = [];
+        const mergedLangs = [];
+        let totalDur = 0;
+        let lastData = {};
+
+        for (let i = 0; i < pieces.length; i++) {
+            if (signal && signal.aborted) throw new Error('__ABORTED__');
+            const p = pieces[i];
+            const pct = Math.round((i / pieces.length) * 100);
+            setProgress(pct, i === 0, true);
+            setStatus(`Transcribing with audio.cpp (part ${i + 1}/${pieces.length} · ${fmtClock(p.startSec)})...`);
+
+            const data = await postPiece(p);
+            lastData = data;
+            const normPiece = normalizeAudioCppResult(data, file, {
+                offsetSec: p.startSec,
+                duration: p.durationSec,
+                model: explicitModel,
+                device: resolvedDevice,
+            });
+            mergedText = joinSpeechText(mergedText, normPiece.text || '');
+            mergedWords.push(...normPiece.words);
+            mergedSegments.push(...normPiece.segments);
+            if (normPiece.language && normPiece.language !== 'auto' && mergedLangs[mergedLangs.length - 1] !== normPiece.language) {
+                mergedLangs.push(normPiece.language);
+            }
+            totalDur = Math.max(totalDur, p.startSec + (normPiece.duration || p.durationSec || 0));
+        }
+
+        return {
+            provider: 'audiocpp',
+            mode: 'transcribe',
+            model: explicitModel || 'audio.cpp',
+            device: resolvedDevice,
+            filename: (file && file.name) || 'audio',
+            language: mergedLangs.length ? mergedLangs.join(',') : (cfg.audiocpp.language || 'auto'),
+            duration: totalDur,
+            text: mergedText,
+            words: mergedWords,
+            segments: mergedSegments,
+            warnings,
+            raw: lastData,
+        };
+    }
+
     // ── Execution ──
     async function runRequest(options = {}) {
         if (isRunning) return;
@@ -2136,6 +2742,18 @@
             notify('Enter reference lyrics/transcript for Forced Alignment.', 'warning');
             el('tr-align-text').focus();
             return;
+        }
+        if (cfg.provider === 'audiocpp' && cfg.audiocpp.mode === 'align') {
+            if (el('tr-ac-align-text') && !el('tr-ac-align-text').value.trim()) {
+                notify('Enter reference lyrics/transcript for Forced Alignment.', 'warning');
+                el('tr-ac-align-text').focus();
+                return;
+            }
+            if (!cfg.audiocpp.language || cfg.audiocpp.language === 'auto') {
+                notify('Select a specific Language (not Auto-detect) for audio.cpp Forced Alignment.', 'warning');
+                if (el('tr-ac-lang')) el('tr-ac-lang').focus();
+                return;
+            }
         }
         if (cfg.provider === 'whisperx' && cfg.whisperx.diarize && !el('tr-wx-hftoken').value.trim()) {
             notify('Enter a Hugging Face read token to enable diarization.', 'warning');
@@ -2152,7 +2770,9 @@
             ? normalizeUrl(cfg.whisperx.url, 'http://127.0.0.1:8765')
             : (jobProvider === 'speechcpp'
                 ? normalizeSpeechCppUrl(cfg.speechcpp.url)
-                : normalizeUrl(cfg.cohere.url, 'http://127.0.0.1:8000'));
+                : (jobProvider === 'audiocpp'
+                    ? normalizeAudioCppUrl(cfg.audiocpp.url)
+                    : normalizeUrl(cfg.cohere.url, 'http://127.0.0.1:8000')));
         activeJobApiMode = jobProvider === 'whisperx' ? cfg.whisperx.apiMode : 'v2';
         const initialLyricsSig = (typeof lines !== 'undefined' && Array.isArray(lines)) ? JSON.stringify(lines) : '[]';
         const initialAudioName = typeof audioFilename !== 'undefined' ? String(audioFilename || '') : '';
@@ -2162,14 +2782,21 @@
         clearTimeout(quickHideTimer);
 
         const scModelLabel = cfg.speechcpp.model || (speechCppServerInfo.recognition && speechCppServerInfo.recognition.id) || 'auto';
+        const acModeList = getAudioCppModeModels(audioCppServerInfo);
+        const acModelLabel = cfg.audiocpp.model || (acModeList[0] && acModeList[0].id) || 'auto';
         const provShort = cfg.provider === 'whisperx'
             ? `WhisperX (${cfg.whisperx.model})`
             : (cfg.provider === 'speechcpp'
                 ? `speech.cpp (${scModelLabel})`
-                : `Cohere (${String(cfg.cohere.model).split('/').pop()})`);
-        if (el('qt-prog-title')) el('qt-prog-title').textContent = `Transcribing · ${provShort}`;
+                : (cfg.provider === 'audiocpp'
+                    ? `audio.cpp (${acModelLabel})`
+                    : `Cohere (${String(cfg.cohere.model).split('/').pop()})`));
+        const actVerb = ((cfg.provider === 'cohere' && cfg.cohere.mode === 'align') || (cfg.provider === 'audiocpp' && cfg.audiocpp.mode === 'align'))
+            ? 'Aligning'
+            : 'Transcribing';
+        if (el('qt-prog-title')) el('qt-prog-title').textContent = `${actVerb} · ${provShort}`;
         if (quickWidgetMode) {
-            setQuickWidgetVisible(true, 'busy', `Transcribing · ${provShort}`);
+            setQuickWidgetVisible(true, 'busy', `${actVerb} · ${provShort}`);
         }
 
         setRunningUI(true);
@@ -2183,8 +2810,10 @@
                 normalized = await runCohere(file, abortCtrl.signal);
             } else if (cfg.provider === 'whisperx') {
                 normalized = await runWhisperX(file, abortCtrl.signal);
-            } else {
+            } else if (cfg.provider === 'speechcpp') {
                 normalized = await runSpeechCpp(file, abortCtrl.signal);
+            } else {
+                normalized = await runAudioCpp(file, abortCtrl.signal);
             }
 
             if (!normalized) {
@@ -3104,29 +3733,45 @@
         out.textContent = `${l} lines · ${w} words`;
     }
 
+    function updateAudioCppAlignStats() {
+        const ta = el('tr-ac-align-text');
+        const out = el('tr-ac-align-stats');
+        if (!ta || !out) return;
+        const v = ta.value;
+        const l = v.split(/\r?\n/).filter((x) => x.trim().length > 0).length;
+        const w = v.trim() ? v.trim().split(/\s+/).length : 0;
+        out.textContent = `${l} lines · ${w} words`;
+    }
+
     // ── Sync UI <-> Config ──
     function syncTranscribeFormFromState() {
         const isCohere = cfg.provider === 'cohere';
         const isWx = cfg.provider === 'whisperx';
         const isSc = cfg.provider === 'speechcpp';
+        const isAc = cfg.provider === 'audiocpp';
 
         el('tr-prov-cohere').classList.toggle('active', isCohere);
         el('tr-prov-whisperx').classList.toggle('active', isWx);
         if (el('tr-prov-speechcpp')) el('tr-prov-speechcpp').classList.toggle('active', isSc);
+        if (el('tr-prov-audiocpp')) el('tr-prov-audiocpp').classList.toggle('active', isAc);
         el('tr-prov-cohere').setAttribute('aria-selected', String(isCohere));
         el('tr-prov-whisperx').setAttribute('aria-selected', String(isWx));
         if (el('tr-prov-speechcpp')) el('tr-prov-speechcpp').setAttribute('aria-selected', String(isSc));
+        if (el('tr-prov-audiocpp')) el('tr-prov-audiocpp').setAttribute('aria-selected', String(isAc));
 
         el('tr-conn-cohere').classList.toggle('tr-hidden', !isCohere);
         el('tr-conn-whisperx').classList.toggle('tr-hidden', !isWx);
         if (el('tr-conn-speechcpp')) el('tr-conn-speechcpp').classList.toggle('tr-hidden', !isSc);
+        if (el('tr-conn-audiocpp')) el('tr-conn-audiocpp').classList.toggle('tr-hidden', !isAc);
 
         el('tr-params-cohere').classList.toggle('tr-hidden', !isCohere);
         el('tr-params-whisperx').classList.toggle('tr-hidden', !isWx);
         if (el('tr-params-speechcpp')) el('tr-params-speechcpp').classList.toggle('tr-hidden', !isSc);
+        if (el('tr-params-audiocpp')) el('tr-params-audiocpp').classList.toggle('tr-hidden', !isAc);
 
         el('tr-wx-keep-seg-wrap').classList.toggle('tr-hidden', !isWx);
         if (el('tr-sc-keep-seg-wrap')) el('tr-sc-keep-seg-wrap').classList.toggle('tr-hidden', !isSc);
+        if (el('tr-ac-keep-seg-wrap')) el('tr-ac-keep-seg-wrap').classList.toggle('tr-hidden', !isAc);
 
         // Cohere fields
         el('tr-cohere-url').value = cfg.cohere.url;
@@ -3190,6 +3835,30 @@
         if (el('tr-sc-keywords')) el('tr-sc-keywords').value = cfg.speechcpp.keywords;
         if (el('tr-sc-keep-seg')) el('tr-sc-keep-seg').checked = cfg.speechcpp.keepSegments;
         syncSpeechCppCommandHint();
+
+        // audio.cpp fields
+        const isAcAlign = cfg.audiocpp.mode === 'align';
+        if (el('tr-ac-tab-transcribe')) {
+            el('tr-ac-tab-transcribe').classList.toggle('active', !isAcAlign);
+            el('tr-ac-tab-transcribe').setAttribute('aria-selected', String(!isAcAlign));
+        }
+        if (el('tr-ac-tab-align')) {
+            el('tr-ac-tab-align').classList.toggle('active', isAcAlign);
+            el('tr-ac-tab-align').setAttribute('aria-selected', String(isAcAlign));
+        }
+        if (el('tr-ac-trans-panel')) el('tr-ac-trans-panel').classList.toggle('tr-hidden', isAcAlign);
+        if (el('tr-ac-align-panel')) el('tr-ac-align-panel').classList.toggle('tr-hidden', !isAcAlign);
+        if (el('tr-ac-lang-hint')) el('tr-ac-lang-hint').classList.toggle('tr-hidden', !isAcAlign);
+        if (el('tr-ac-keep-seg-wrap')) el('tr-ac-keep-seg-wrap').classList.toggle('tr-hidden', !isAc || isAcAlign);
+        if (el('tr-ac-url')) el('tr-ac-url').value = cfg.audiocpp.url;
+        if (el('tr-ac-key')) el('tr-ac-key').value = cfg.audiocpp.apiKey;
+        updateAudioCppServerUI(audioCppServerInfo.checked ? audioCppServerInfo : null);
+        if (el('tr-ac-lang')) el('tr-ac-lang').value = cfg.audiocpp.language;
+        if (el('tr-ac-timestamps')) el('tr-ac-timestamps').checked = cfg.audiocpp.returnTimestamps;
+        if (el('tr-ac-prompt')) el('tr-ac-prompt').value = cfg.audiocpp.prompt;
+        if (el('tr-ac-keep-seg')) el('tr-ac-keep-seg').checked = cfg.audiocpp.keepSegments;
+        syncAudioCppCommandHint();
+        updateAudioCppAlignStats();
 
         // Shared Line-Break controls in Transcribe modal
         syncLineBreakControls();
@@ -3300,14 +3969,20 @@
     // ── Quick Transcribe Button (Confirm Dialog) ──
     function renderQuickTranscribeConfirm() {
         const scModel = cfg.speechcpp.model || (speechCppServerInfo.recognition && speechCppServerInfo.recognition.id) || 'auto';
+        const acModeList = getAudioCppModeModels(audioCppServerInfo);
+        const acModel = cfg.audiocpp.model || (acModeList[0] && acModeList[0].id) || 'auto';
         const provName = cfg.provider === 'whisperx'
             ? `WhisperX Local (${cfg.whisperx.model})`
             : (cfg.provider === 'speechcpp'
                 ? `speech.cpp (${scModel})`
-                : `Cohere Transcribe 2 (${String(cfg.cohere.model).split('/').pop()})`);
+                : (cfg.provider === 'audiocpp'
+                    ? `audio.cpp (${acModel})`
+                    : `Cohere Transcribe 2 (${String(cfg.cohere.model).split('/').pop()})`));
         const urlStr = cfg.provider === 'whisperx'
             ? cfg.whisperx.url
-            : (cfg.provider === 'speechcpp' ? cfg.speechcpp.url : cfg.cohere.url);
+            : (cfg.provider === 'speechcpp'
+                ? cfg.speechcpp.url
+                : (cfg.provider === 'audiocpp' ? cfg.audiocpp.url : cfg.cohere.url));
         const audioF = getSelectedAudioFile();
         const hasLyrics = (typeof lines !== 'undefined' && lines.length > 0) || Boolean(typeof lyricsFullname !== 'undefined' && lyricsFullname);
 
@@ -3853,7 +4528,15 @@
             'model_fallback' in payload ||
             /^CohereLabs\//i.test(modelStr);
 
+        const isExplicitAudioCpp = Array.isArray(payload.speaker_turns) ||
+            (hasWords && payload.words.some((w) => isPlainObj(w) && ('start_sample' in w || 'end_sample' in w))) ||
+            (hasSegments && payload.segments.some((s) => isPlainObj(s) && ('start_sample' in s || 'end_sample' in s))) ||
+            (isPlainObj(payload.timing) && 'audio_duration_ms' in payload.timing);
+
         const fakeFile = fileName ? { name: fileName } : null;
+        if (isExplicitAudioCpp) {
+            return normalizeAudioCppResult(payload, fakeFile);
+        }
         if (isExplicitSpeechCpp) {
             return normalizeSpeechCppResult(payload, fakeFile);
         }
@@ -3862,6 +4545,9 @@
         }
         if (isExplicitCohere) {
             return normalizeCohereResult(payload, fakeFile, payload.mode === 'align' ? 'align' : 'transcribe');
+        }
+        if (cfg.provider === 'audiocpp') {
+            return normalizeAudioCppResult(payload, fakeFile);
         }
         if (cfg.provider === 'speechcpp') {
             return normalizeSpeechCppResult(payload, fakeFile);
@@ -3935,7 +4621,9 @@
         normalized.raw = parsed;
         const targetProvider = normalized.provider === 'whisperx'
             ? 'whisperx'
-            : (normalized.provider === 'speechcpp' ? 'speechcpp' : 'cohere');
+            : (normalized.provider === 'speechcpp'
+                ? 'speechcpp'
+                : (normalized.provider === 'audiocpp' ? 'audiocpp' : 'cohere'));
         lastResults[targetProvider] = normalized;
         cfg.provider = targetProvider;
         saveCfg();
@@ -4024,6 +4712,7 @@
         el('tr-prov-cohere').onclick = () => switchProviderTab('cohere');
         el('tr-prov-whisperx').onclick = () => switchProviderTab('whisperx');
         if (el('tr-prov-speechcpp')) el('tr-prov-speechcpp').onclick = () => switchProviderTab('speechcpp');
+        if (el('tr-prov-audiocpp')) el('tr-prov-audiocpp').onclick = () => switchProviderTab('audiocpp');
 
         // Health pill
         el('tr-health-pill').onclick = () => checkHealth(false);
@@ -4213,6 +4902,98 @@
         if (el('tr-sc-keep-seg')) {
             el('tr-sc-keep-seg').onchange = () => {
                 cfg.speechcpp.keepSegments = el('tr-sc-keep-seg').checked;
+                saveCfg();
+                renderPreview();
+            };
+        }
+
+        // audio.cpp connection & params (don't auto-send existing Bearer key to a newly edited URL)
+        if (el('tr-ac-url')) {
+            el('tr-ac-url').onchange = () => {
+                const newUrl = el('tr-ac-url').value.trim() || DEFAULT_CFG.audiocpp.url;
+                const changed = newUrl !== cfg.audiocpp.url;
+                cfg.audiocpp.url = newUrl;
+                audioCppServerInfo.checked = false;
+                saveCfg();
+                syncAudioCppCommandHint();
+                if (changed && cfg.audiocpp.apiKey) {
+                    setStatus('URL changed — click the health pill to verify connection.', 'idle');
+                } else {
+                    checkHealth(false);
+                }
+            };
+        }
+        if (el('tr-ac-copy-cmd')) {
+            el('tr-ac-copy-cmd').onclick = () => copySafe(getAudioCppServeCommand(), 'audiocpp_server command copied.');
+        }
+        if (el('tr-ac-key')) {
+            el('tr-ac-key').onchange = () => {
+                cfg.audiocpp.apiKey = el('tr-ac-key').value.trim();
+                checkHealth(false);
+            };
+        }
+        if (el('tr-ac-model')) {
+            el('tr-ac-model').onchange = () => {
+                cfg.audiocpp.model = el('tr-ac-model').value;
+                saveCfg();
+                updateAudioCppServerUI(audioCppServerInfo.checked ? audioCppServerInfo : null);
+            };
+        }
+        if (el('tr-ac-refresh')) {
+            el('tr-ac-refresh').onclick = () => checkHealth(true);
+        }
+        if (el('tr-ac-tab-transcribe')) {
+            el('tr-ac-tab-transcribe').onclick = () => {
+                cfg.audiocpp.mode = 'transcribe';
+                saveCfg();
+                syncTranscribeFormFromState();
+            };
+        }
+        if (el('tr-ac-tab-align')) {
+            el('tr-ac-tab-align').onclick = () => {
+                cfg.audiocpp.mode = 'align';
+                saveCfg();
+                syncTranscribeFormFromState();
+            };
+        }
+        if (el('tr-ac-align-text')) {
+            el('tr-ac-align-text').oninput = updateAudioCppAlignStats;
+        }
+        if (el('tr-ac-btn-fill-lyrics')) {
+            el('tr-ac-btn-fill-lyrics').onclick = () => {
+                const allLines = typeof lines !== 'undefined' ? lines : [];
+                if (!allLines.length) {
+                    notify('No lyrics currently loaded in the editor.', 'info', 2500);
+                    return;
+                }
+                if (el('tr-ac-align-text')) {
+                    el('tr-ac-align-text').value = allLines.map((l) => String(l.text || '').trim()).filter(Boolean).join('\n');
+                }
+                updateAudioCppAlignStats();
+                notify(`Copied ${allLines.length} lines from editor.`, 'success', 2000);
+            };
+        }
+        if (el('tr-ac-lang')) {
+            el('tr-ac-lang').onchange = () => {
+                cfg.audiocpp.language = el('tr-ac-lang').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-ac-timestamps')) {
+            el('tr-ac-timestamps').onchange = () => {
+                cfg.audiocpp.returnTimestamps = el('tr-ac-timestamps').checked;
+                saveCfg();
+            };
+        }
+        if (el('tr-ac-prompt')) {
+            el('tr-ac-prompt').onchange = () => {
+                cfg.audiocpp.prompt = el('tr-ac-prompt').value;
+                saveCfg();
+            };
+        }
+        if (el('tr-ac-keep-seg')) {
+            el('tr-ac-keep-seg').onchange = () => {
+                cfg.audiocpp.keepSegments = el('tr-ac-keep-seg').checked;
                 saveCfg();
                 renderPreview();
             };

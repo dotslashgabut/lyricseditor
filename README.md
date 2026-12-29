@@ -35,9 +35,9 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - Automatic gap filling and overlapping prevention, with an **Overlap Mode** toggle for when lines are meant to overlap (e.g. duets and background vocals).
     - Set a line's exact start/end in the Edit Line popup (`HH:MM:SS.xxx`), and optionally **Distribute Words by Letters** on apply.
 - **Local API Transcription & Line Break Tools**:
-    - Built-in **Transcribe / Align (Local API)** integration for [**Cohere Transcribe 2 Local**](https://github.com/dotslashgabut/CohereTranscribe2-Windows-Portable) (transcribe & forced align), [**WhisperX Local**](https://github.com/dotslashgabut/WhisperX-Studio-WebUI-Windows-Portable) (v1 sync / v2 async with progress polling, abort, and optional speaker diarization), and [**speech.cpp**](https://github.com/nyosegawa/speech.cpp) (`speech serve` `/v1/audio/transcriptions` with live `/v1/models` capability detection, automatic in-browser 16-bit mono WAV conversion & >24 MB quiet-frame chunking, `server_vad` region chunking, `diarized_json`, prompt/keywords/noise reduction, and untimed ASR fallback), with **microphone recording**, **separate per-provider results** (Preview, Raw JSON, Stats, and Warnings stay isolated per tab), and one-click loading of audio/mic recordings + results into the editor.
+    - Built-in **Transcribe / Align (Local API)** integration for [**Cohere Transcribe 2 Local**](https://github.com/dotslashgabut/CohereTranscribe2-Windows-Portable) (transcribe & forced align), [**WhisperX Local**](https://github.com/dotslashgabut/WhisperX-Studio-WebUI-Windows-Portable) (v1 sync / v2 async with progress polling, abort, and optional speaker diarization), [**speech.cpp**](https://github.com/nyosegawa/speech.cpp) (`speech serve` `/v1/audio/transcriptions` with live `/v1/models` capability detection, automatic in-browser 16-bit mono WAV conversion & >24 MB quiet-frame chunking, `server_vad` region chunking, `diarized_json`, prompt/keywords/noise reduction, and untimed ASR fallback), and [**audio.cpp**](https://github.com/0xShug0/audio.cpp) (`audiocpp_server` `/v1/audio/transcriptions/details` with automatic fallback to `/v1/audio/transcriptions`, `POST /v1/audio/alignments` forced alignment for models like `qwen3_forced_aligner`, `options={"return_timestamps":true}`, multi-model `/v1/models` listing, sample-offset timestamp conversion, `speaker_turns` attribution, and automatic WAV conversion/chunking), with **microphone recording**, **separate per-provider results** (Preview, Raw JSON, Stats, and Warnings stay isolated per tab), and one-click loading of audio/mic recordings + results into the editor.
     - **Quick Transcribe** toolbar button with a confirmation popup and a compact floating progress & abort widget (doesn't open the full config popup while running).
-    - **Raw JSON Import** (paste, browse, or drag-and-drop) and automatic detection for Cohere / WhisperX / speech.cpp JSON outputs.
+    - **Raw JSON Import** (paste, browse, or drag-and-drop) and automatic detection for Cohere / WhisperX / speech.cpp / audio.cpp JSON outputs.
     - **Line Break & Pause Formatter** (`Line Pause`, `Max Words / Line` with custom `▲`/`▼` spinner arrows, `Break at "."`, `Break at ","`) with live preview, plus **Quick Break at "."**, **Quick Break at ","**, and **Quick Break: Max Words / Line...** (custom value popup with presets and live split preview; preserves existing line breaks).
 - **Smart Tools**:
     - **Transcription & Line Breaks**: Transcribe / Align (Local API), Import Raw JSON (Cohere / WhisperX / speech.cpp), Line Break & Pause Formatter, Quick Break at ".", Quick Break at ",", Quick Break: Max Words / Line.
@@ -99,7 +99,7 @@ https://github.com/user-attachments/assets/d695af6c-2de2-4083-954b-ee181cbc72d0
 - TTML (Timed Text Markup Language / Apple iTunes / Apple Music, including `itunes:song-part` / `itunes:songPart` song parts)
 - LRCLIB & LyricsFile (`.lyricsfile`, `.lyricsfile.yaml`, `.yaml`, `.yml`)
 - Bidirectional JSON (.json with Confidence, Agents, & Song Parts)
-- Cohere Transcribe 2, WhisperX & speech.cpp JSON (`.json` — `verbose_json`, `diarized_json`, `speech asr --format json` `tokens`, v2 result/job wrapper, flat `words` arrays, or text-only output)
+- Cohere Transcribe 2, WhisperX, speech.cpp & audio.cpp JSON (`.json` — `verbose_json`, `diarized_json`, `speech asr --format json` `tokens`, `audio.cpp` `start_sample`/`end_sample` & `speaker_turns`, v2 result/job wrapper, flat `words` arrays, or text-only output)
 - YouTube XML (SRV1, SRV2, SRV3)
 - YouTube JSON3
 - Audacity Labels (.txt)
@@ -158,7 +158,7 @@ By default, `speech serve` listens on `http://127.0.0.1:8080` and refuses cross-
   ```sh
   speech serve cohere-transcribe-2.0-nano silero-vad --cors-origin "https://dotslashgabut.github.io"
   ```
-  > **Note**: An HTTP `Origin` is `scheme://host[:port]` only — **do not** include a trailing `/` or URL path (use `https://dotslashgabut.github.io`, not `https://dotslashgabut.github.io/lyricseditor/`). Repeat `--cors-origin` to allow multiple origins (the **speech.cpp** tab in LyricsEditor generates a ready-to-copy command for your current page origin).
+  > **Note**: An HTTP `Origin` is `scheme://host[:port]` only — **do not** include a trailing `/` or URL path (use `https://dotslashgabut.github.io`, not `https://dotslashgabut.github.io/lyricseditor/`). Repeat `--cors-origin` to allow multiple origins (the **speech.cpp** tab in LyricsEditor provides a ready-to-copy command using `--cors-origin "*"`).
 
 - **Allow any origin**:
   ```sh
@@ -188,6 +188,52 @@ When opening LyricsEditor over **HTTPS** (e.g. GitHub Pages) while `speech serve
 - **Brave**: Brave Shields blocks public HTTPS pages from reaching `127.0.0.1` by default — turn **Shields Off** for the editor page.
 - **Safari**: Strictly blocks all `http://` requests from `https://` pages as Mixed Content — either serve LyricsEditor locally over `http://127.0.0.1` (e.g. `npx serve` / `python -m http.server`) or put a local HTTPS proxy in front of `speech serve`.
 - **Another machine on your LAN (`192.168.x.x`)**: Browsers block `https://` pages from calling plain `http://192.168.x.x:8080`. Forward the port locally via SSH (`ssh -L 8080:127.0.0.1:8080 user@192.168.x.x`) and use `http://127.0.0.1:8080`, or place an HTTPS reverse proxy (Caddy, Tailscale HTTPS, Cloudflare Tunnel) in front of `speech serve`.
+
+##  Local API Setup: audio.cpp & CORS
+
+To transcribe or force-align audio locally with [**audio.cpp**](https://github.com/0xShug0/audio.cpp) (`Tools → Transcribe / Align (Local API)...` → **audio.cpp** tab, or **Quick Transcribe** via **`B`**):
+
+### 1. Configure `server.json` with CORS
+
+Set `"cors_origins": "*"` (or an explicit allowlist array of origins without trailing slashes) and list your ASR and/or align GGUF model(s) in `server.json`:
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "backend": "cuda",
+  "lazy_load": true,
+  "cors_origins": "*",
+  "models": [
+    {
+      "id": "parakeet-tdt",
+      "family": "parakeet_tdt",
+      "path": "models/parakeet-tdt/model.gguf",
+      "task": "asr"
+    },
+    {
+      "id": "qwen3-align",
+      "family": "qwen3_forced_aligner",
+      "path": "models/Qwen3-ForcedAligner-0.6B-Q8_0/model.gguf",
+      "task": "align"
+    }
+  ]
+}
+```
+
+### 2. Run `audiocpp_server`
+
+```powershell
+audiocpp_server.exe --config server.json
+```
+
+- LyricsEditor fetches configured models from `GET /v1/models` (prioritizing `task: "asr"` models in **Transcribe** mode and `task: "align"` models in **Forced Align** mode, showing `Loaded` / `Lazy` status).
+- **Transcribe** posts to `POST /v1/audio/transcriptions/details` with `options={"return_timestamps":true}` to preserve `words`, `segments`, and `speaker_turns` (automatically falling back to `POST /v1/audio/transcriptions` if `/details` returns `404`/`405`, and retrying without `options` if the model rejects `return_timestamps`).
+- **Forced Align** posts `file`, `model`, `language` (required — choose a specific language from the 39-language dropdown; LyricsEditor blocks submission if left on `Auto-detect` to avoid missing-language errors on models like `qwen3-align`), and `text` (with **Fill from Editor** support) to `POST /v1/audio/alignments` while preserving your manual line breaks (max 24 MB audio after WAV conversion).
+- Sample-offset timestamps (`start_sample` / `end_sample` using `sample_rate`), millisecond spans (`start_ms` / `end_ms`), and second spans (`start` / `end`) are normalized automatically.
+- Non-WAV audio, malformed/streaming WAV headers, and files over 24 MB are automatically converted to clean 16-bit mono WAV in your browser before uploading.
+- When opening LyricsEditor over **HTTPS**, keep **API Base URL** set to `http://127.0.0.1:8080` and follow the same browser **Local Network Access** / **Brave Shields** notes from the `speech.cpp` section above.
+- Optional Bearer **API Key** is kept in memory only and never saved to browser storage.
 
 ##  Keyboard Shortcuts
 
@@ -254,6 +300,23 @@ When opening LyricsEditor over **HTTPS** (e.g. GitHub Pages) while `speech serve
 > While the preview is open it takes over the keyboard, so editor shortcuts cannot change your lyrics behind it.
 
 ##  What's New
+
+### v0.1.8
+
+- **Local API Transcribe — `speech.cpp` Integration**:
+  - Added **speech.cpp** (`speech serve`) tab with live `/v1/models` capability detection, optional Bearer API key (never saved to `localStorage`), copyable `--cors-origin "*"` command hint, and HTTPS → local HTTP guidance.
+  - Supports automatic in-browser 16-bit mono WAV conversion & >24 MB quiet-frame chunking, `server_vad` chunking, `transcript_mode`, `decoding`, `prompt`, `noise_reduction`, `keywords[]`, `diarized_json`, untimed ASR fallback (e.g. Qwen3-ASR), and Raw JSON auto-detection (`verbose_json`, `diarized_json`, `speech asr --format json` `tokens`).
+  - Hardened `inspectWavHeader()` so WAV files with mismatched `RIFF` size, truncated/placeholder chunks (e.g. `0xFFFFFFFF` from streamed TTS outputs), trailing uninspected chunks, or unaligned PCM frames are automatically re-encoded into clean 16-bit mono WAV instead of failing with `ends inside a chunk`.
+- **Local API Transcribe — `audio.cpp` Integration (Transcribe & Forced Align)**:
+  - Added **audio.cpp** (`audiocpp_server`) tab supporting both **Transcribe** (`POST /v1/audio/transcriptions/details` with `options={"return_timestamps":true}` and automatic fallback to `/v1/audio/transcriptions`) and **Forced Align** (`POST /v1/audio/alignments` for models like `qwen3_forced_aligner`).
+  - Multi-model `/v1/models` listing prioritizing `task: "asr"` in Transcribe mode and `task: "align"` in Forced Align mode (showing `Loaded` / `Lazy` status and surfacing `/v1/models` errors), sample-offset (`start_sample`/`end_sample`) & ms/sec timestamp normalization, `speaker_turns` attribution, optional Bearer API key (memory-only), **Fill from Editor**, line-break preservation, and Raw JSON auto-detection.
+  - Required 39-language **Language** selection in Forced Align mode (blocks submission while left on `Auto-detect` to prevent missing-language errors on models like `qwen3-align`).
+- **Header & Timeline Improvements**:
+  - Added **Copy Text** button (`#btn-copy-plain-text`) in the header to the right of the mic (**Transcribe**) button to copy plain lyrics text (selected lines if any are checked, otherwise all lines) with clipboard fallback and checkmark feedback.
+  - **Hot Fix** now scopes to selected lines when checkboxes are checked (or all lines if none are selected), with updated toolbar and menu tooltips.
+  - **Quick Split & Insert Blank Word**: added inline **Add blank word** hover bubble alongside the scissors button between word blocks (`performInsertBlankWord`), with timestamp-based guide positioning and edge snapping.
+- **Automated Regression Tests**:
+  - Expanded `tests/audit.test.js` with `speech.cpp` parser/WAV/helper/flow tests (including malformed/streaming WAV header rejection) and `audio.cpp` multi-model, span conversion, `/v1/audio/transcriptions/details` + `404` fallback, and `/v1/audio/alignments` forced alignment tests.
 
 ### v0.1.7
 
