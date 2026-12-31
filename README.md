@@ -301,6 +301,21 @@ audiocpp_server.exe --config server.json
 
 ##  What's New
 
+### v0.1.9
+
+- **Timeline Waveform & Duration Alignment Fixes**:
+  - Fixed timeline waveform stretching/misalignment when a line's `endMs` extends past the audio duration (e.g. ELRC files without trailing end timestamps or `[length:...]` tags): `drawWaveformForLine` now maintains exact 1:1 time-to-pixel mapping across `[line.startMs, line.endMs]` and leaves out-of-audio regions empty.
+  - Marked synthesized fallback end durations (`+3000ms` / `+2000ms`) in `parseLRC`, `parseTTML`, `parseLyricsFile`, and `parseContent` (`_estimatedEnd`) and automatically clamped them to the actual audio duration when audio is already loaded or finishes loading (`loadedmetadata`, `durationchange`, and `decodeAudioForWaveform`), while leaving explicit end timestamps and manual edits untouched.
+  - Added `[length:...]` header parsing in `parseLRCAndExtractMetadata` to extract `durationMs`.
+  - Fixed `parseLRC` handling of simultaneous duet / background lines sharing the same `startMs` (including terminal duet lines at the end of a file) so earlier simultaneous cues look ahead to the next distinct `startMs` instead of collapsing their last word to `0ms`.
+- **Playback, Looping & Display Guards**:
+  - Fixed **Line Repeat** and **Word Repeat** when a line or word's `endMs` exceeds the audio duration: capped the effective loop boundary at `duration` in `repeatJumpTarget` and handled repeat looping on the audio `ended` event.
+  - Clamped progress bar and track playhead percentages to `0–100%` and guarded against zero/negative line spans.
+- **Local API Transcribe — `audio.cpp` Improvements**:
+  - Improved `audio.cpp` `/v1/audio/transcriptions/details` parsing in `transcribe.js` and `parser.js` to assign top-level `words` (`start_sample`/`end_sample` using `sample_rate`) onto segments that omit inline `seg.words`, hardened numeric span checks, and suppressed placeholder `confidence: 0` values when a model does not report real confidence scores.
+- **Automated Regression Tests**:
+  - Added tests in `tests/audit.test.js` covering ELRC without end/duration tags, `[length:...]` metadata extraction, terminal simultaneous duet lines, 1:1 waveform rendering past audio end, out-of-bounds waveform clearing, `repeatJumpTarget` looping when `endMs > duration`, and `audio.cpp` top-level word + segment preservation.
+
 ### v0.1.8
 
 - **Local API Transcribe — `speech.cpp` Integration**:

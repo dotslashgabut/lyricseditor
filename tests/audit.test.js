@@ -1158,4 +1158,196 @@ test('transcribe.js audio.cpp helpers and /v1/audio/transcriptions/details flow 
     assert.equal(sandbox.lines[2].text, 'sweet');
     assert.equal(sandbox.lines[0].words[0].startMs, 14240);
     assert.equal(sandbox.lines[2].words[0].endMs, 18320);
+
+    // Verify audio.cpp JSON with `segments` (no nested seg.words) + top-level `words` + `sample_rate: 44100`
+    const audioCppSegsAndWords = {
+        text: 'Tutorial ini sangat cocok untuk Anda.',
+        language: 'id',
+        segments: [
+            {
+                start_sample: 0,
+                end_sample: 127008,
+                confidence: 0,
+                text: 'Tutorial ini sangat cocok untuk Anda.',
+            },
+        ],
+        words: [
+            { word: 'Tutorial', start_sample: 14112, end_sample: 49392, confidence: 0 },
+            { word: 'ini', start_sample: 49392, end_sample: 56448, confidence: 0 },
+            { word: 'sangat', start_sample: 63504, end_sample: 70560, confidence: 0 },
+            { word: 'cocok', start_sample: 70560, end_sample: 91728, confidence: 0 },
+            { word: 'untuk', start_sample: 98784, end_sample: 105840, confidence: 0 },
+            { word: 'Anda.', start_sample: 105840, end_sample: 127008, confidence: 0 },
+        ],
+        sample_rate: 44100,
+        timing: { wall_ms: 1388.17, audio_duration_ms: 2880, rtf: 0.11 },
+    };
+
+    // parser.js should recognize and preserve exact word-level timestamps using sample_rate=44100
+    assert.equal(parserSandbox.isTranscriptionJSON(audioCppSegsAndWords), true);
+    const parsedSegWords = parserSandbox.parseTranscriptionJSON(audioCppSegsAndWords);
+    assert.equal(parsedSegWords.length, 1);
+    assert.equal(parsedSegWords[0].words.length, 6);
+    assert.equal(parsedSegWords[0].words[0].text, 'Tutorial');
+    assert.equal(parsedSegWords[0].words[0].startMs, 320);
+    assert.equal(parsedSegWords[0].words[0].endMs, 1120);
+    assert.equal(parsedSegWords[0].words[5].text, 'Anda.');
+    assert.equal(parsedSegWords[0].words[5].startMs, 2400);
+    assert.equal(parsedSegWords[0].words[5].endMs, 2880);
+    assert.equal(parsedSegWords[0].words[0].confidence, undefined);
+
+    // transcribe.js should preserve word-level timestamps even when "Keep audio.cpp segments" is enabled
+    getEl('irj-textarea').value = JSON.stringify(audioCppSegsAndWords);
+    getEl('irj-load-preview').onclick();
+    assert.equal(getEl('tr-st-provider').textContent, 'audio.cpp');
+    assert.equal(getEl('tr-st-words').textContent, '6');
+
+    getEl('tr-ac-keep-seg').checked = true;
+    getEl('tr-ac-keep-seg').onchange();
+    getEl('tr-btn-apply').onclick();
+    assert.equal(sandbox.lines.length, 1);
+    assert.equal(sandbox.lines[0].words.length, 6);
+    assert.equal(sandbox.lines[0].words[0].text, 'Tutorial');
+    assert.equal(sandbox.lines[0].words[0].startMs, 320);
+    assert.equal(sandbox.lines[0].words[0].endMs, 1120);
+    assert.equal(sandbox.lines[0].words[5].text, 'Anda.');
+    assert.equal(sandbox.lines[0].words[5].startMs, 2400);
+    assert.equal(sandbox.lines[0].words[5].endMs, 2880);
+    assert.equal(sandbox.lines[0].words[0].score, undefined);
+    assert.equal(sandbox.lines[0].words[0].confidence, undefined);
+});
+
+test('ELRC without end duration tag clamps estimated endMs and drawWaveformForLine does not stretch past audio end', () => {
+    const p = loadParser();
+    const elrcNoEnd = [
+        '[00:00.04]<00:00.04>Wait, <00:00.49>did <00:00.57>you <00:00.72>hear <00:00.95>that?',
+        '[00:01.60]<00:01.60>I <00:01.77>thought <00:01.91>it <00:02.00>was <00:02.20>the <00:02.29>rain.',
+        '[00:03.04]<00:03.04>Then, <00:03.48>just <00:03.80>for <00:03.87>a <00:03.92>second, <00:04.56>the <00:04.72>whole <00:04.87>room <00:05.06>went <00:05.22>quiet.',
+    ].join('\n');
+
+    const cues = p.parseLRC(elrcNoEnd);
+    assert.equal(cues.length, 3);
+    assert.equal(cues[0]._estimatedEnd, undefined);
+    assert.equal(cues[1]._estimatedEnd, undefined);
+    assert.equal(cues[2]._estimatedEnd, true);
+    assert.equal(cues[2].endMs, 8220);
+
+    // Explicit trailing end timestamp should NOT be marked as estimated
+    const elrcWithEnd = '[00:03.04]<00:03.04>Then, <00:05.22>quiet. <00:05.75>';
+    const explicitCues = p.parseLRC(elrcWithEnd);
+    assert.equal(explicitCues[0]._estimatedEnd, undefined);
+    assert.equal(explicitCues[0].endMs, 5750);
+
+    // [length:...] metadata header should extract durationMs
+    const metaWithLen = p.parseMetadata('[length:00:06]\n' + elrcNoEnd, 'lrc');
+    assert.equal(metaWithLen.durationMs, 6000);
+
+    // Load clampEstimatedEndToAudioDuration and drawWaveformForLine from script.js
+    const scriptCode = fs.readFileSync(path.join(ROOT, 'script.js'), 'utf8');
+    const clampMatch = scriptCode.match(/function clampEstimatedEndToAudioDuration\([\s\S]*?\n\}/);
+    const drawMatch = scriptCode.match(/function drawWaveformForLine\([\s\S]*?\n\}/);
+    assert.ok(clampMatch, 'clampEstimatedEndToAudioDuration should exist in script.js');
+    assert.ok(drawMatch, 'drawWaveformForLine should exist in script.js');
+
+    const rects = [];
+    const sampleRate = 1000;
+    const audioLenSec = 6.0;
+    const pcm = new Float32Array(sampleRate * audioLenSec);
+    // Put a clear impulse only at 5.0s..5.1s (sample 5000..5100)
+    for (let i = 5000; i < 5100; i++) pcm[i] = 1.0;
+
+    const wfSandbox = {
+        Math,
+        Number,
+        Array,
+        Map,
+        isWaveformEnabled: true,
+        waveformCache: new Map(),
+        audioBuffer: {
+            sampleRate,
+            duration: audioLenSec,
+            getChannelData: () => pcm,
+        },
+        document: {
+            createElement: () => ({
+                width: 0,
+                height: 0,
+                getContext: () => ({
+                    fillStyle: '',
+                    fillRect: (x, y, w, h) => rects.push({ x, y, w, h }),
+                }),
+                toDataURL: () => 'data:image/png;base64,ok',
+            }),
+        },
+    };
+    vm.createContext(wfSandbox);
+    vm.runInContext(clampMatch[0] + '\n' + drawMatch[0], wfSandbox);
+
+    // Even BEFORE clamping (line spans 3.04s..8.22s while audio ends at 6.0s),
+    // waveform must align 1:1 with time and NOT stretch 3.04s..6.0s across 100% width.
+    const fakeContainer = { clientWidth: 1000, clientHeight: 40, style: {} };
+    const ok = wfSandbox.drawWaveformForLine(fakeContainer, { id: 3, startMs: 3040, endMs: 8220 });
+    assert.equal(ok, true);
+
+    // Exclude the 1px center line (y=20, w=1000, h=1)
+    const bars = rects.filter(r => r.w === 2);
+    // Audio ends at 6.0s -> expected x = (6000 - 3040) / (8220 - 3040) * 1000 = 571.4px
+    const maxBarX = Math.max(...bars.map(b => b.x));
+    assert.ok(maxBarX <= 576, `Waveform bars must stop at audio end (~571px), got maxBarX=${maxBarX}`);
+    // Impulse at 5.0s..5.1s -> expected x = (5000 - 3040) / 5180 * 1000 = 378px..398px
+    const tallBars = bars.filter(b => b.h > 20);
+    assert.ok(tallBars.length > 0, 'Should render tall bars at impulse position');
+    assert.ok(tallBars.every(b => b.x >= 374 && b.x <= 402), `Impulse bars should align at ~378..398px, got ${tallBars.map(b => b.x)}`);
+
+    // Clamping estimated end to audio duration (5800ms) trims line & last word cleanly
+    const clamped = wfSandbox.clampEstimatedEndToAudioDuration(cues, 5800);
+    assert.equal(clamped, true);
+    assert.equal(cues[2].endMs, 5800);
+    assert.equal(cues[2].words[cues[2].words.length - 1].endMs, 5800);
+    assert.equal(cues[2]._estimatedEnd, undefined);
+
+    // Explicit end timestamp must never be altered by clampEstimatedEndToAudioDuration
+    const clampedExplicit = wfSandbox.clampEstimatedEndToAudioDuration(explicitCues, 5500);
+    assert.equal(clampedExplicit, false);
+    assert.equal(explicitCues[0].endMs, 5750);
+
+    // Out-of-bounds line starting after audio end should clear background and return true
+    const oobContainer = { clientWidth: 500, clientHeight: 40, style: { backgroundImage: 'url(old)' } };
+    assert.equal(wfSandbox.drawWaveformForLine(oobContainer, { id: 9, startMs: 7000, endMs: 9000 }), true);
+    assert.equal(oobContainer.style.backgroundImage, 'none');
+
+    // Simultaneous duet lines at the end of an ELRC must both keep positive word duration and clamp cleanly
+    const duetEndElrc = [
+        '[00:03.04]<00:03.04>Main <00:05.22>quiet.',
+        '[00:03.04]<00:03.04>(Ooh <00:05.00>ah)',
+    ].join('\n');
+    const duetCues = p.parseLRC(duetEndElrc);
+    assert.equal(duetCues.length, 2);
+    assert.ok(duetCues[0].words[1].endMs > duetCues[0].words[1].startMs, 'First terminal duet line must not collapse last word to 0ms');
+    assert.equal(duetCues[0]._estimatedEnd, true);
+    assert.equal(duetCues[1]._estimatedEnd, true);
+    assert.equal(wfSandbox.clampEstimatedEndToAudioDuration(duetCues, 5800), true);
+    assert.equal(duetCues[0].endMs, 5800);
+    assert.equal(duetCues[1].endMs, 5800);
+
+    // repeatJumpTarget should loop at audio duration when line/word endMs extends past audio duration
+    const pickLineMatch = scriptCode.match(/function pickLineAt\([\s\S]*?\n\}/);
+    const repeatMatch = scriptCode.match(/function repeatJumpTarget\([\s\S]*?\n\}/);
+    assert.ok(pickLineMatch && repeatMatch);
+    const loopSandbox = {
+        Math,
+        lines: [{ id: 1, startMs: 3000, endMs: 9000, words: [{ id: 1, startMs: 5000, endMs: 9000 }] }],
+        duration: 6000,
+        focusLineId: 1,
+        lockedWord: null,
+        isRepeat: true,
+        isWordRepeat: false,
+    };
+    vm.createContext(loopSandbox);
+    vm.runInContext(pickLineMatch[0] + '\n' + repeatMatch[0], loopSandbox);
+    assert.equal(loopSandbox.repeatJumpTarget(5990), 3000, 'Line repeat should loop at audio duration when line.endMs > duration');
+    loopSandbox.isRepeat = false;
+    loopSandbox.isWordRepeat = true;
+    loopSandbox.lockedWord = loopSandbox.lines[0].words[0];
+    assert.equal(loopSandbox.repeatJumpTarget(5990), 5000, 'Word repeat should loop at audio duration when word.endMs > duration');
 });
