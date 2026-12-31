@@ -1402,6 +1402,9 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
         if (endTimeEl) endTimeEl.textContent = fmt(line.endMs/1000);
       }
     }
+
+    // Keep timeline red-line playback indicator and active highlights synced with currentTime while resizing/dragging
+    updateDisplay(false);
   }
 
   function onUp(){
@@ -1420,6 +1423,7 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
       if(hasDragged){
         delete line._estimatedEnd;
         pushHistory();
+        updateDisplay(false);
       }else if(endedMode){
         seekMs(word.startMs, line.id, word);
         if(!isPlaying)togglePlay();

@@ -1458,3 +1458,184 @@ test('splitLineAtAudioEnd and snapLineToAudioEnd handle overflow words, straddli
     assert.equal(linesD[0].words.length, 3);
     assert.ok(linesD[0].words.every(w => w.startMs >= 3000 && w.endMs <= 6000 && w.endMs > w.startMs));
 });
+
+test('timeline playback indicator moves in sync with seek bar when resizing word-blocks and lines', () => {
+    const code = fs.readFileSync(path.join(ROOT, 'script.js'), 'utf8');
+    const extractFn = (name) => {
+        const startIdx = code.indexOf(`function ${name}(`);
+        assert.ok(startIdx !== -1, `function ${name} should exist in script.js`);
+        let depth = 0;
+        let inBody = false;
+        for (let i = startIdx; i < code.length; i++) {
+            const ch = code[i];
+            if (ch === '{') { depth++; inBody = true; }
+            else if (ch === '}') {
+                depth--;
+                if (inBody && depth === 0) return code.slice(startIdx, i + 1);
+            }
+        }
+        throw new Error(`Could not find end of function ${name}`);
+    };
+
+    const fnSrc = [
+        extractFn('posWord'),
+        extractFn('bindDrag'),
+        extractFn('pickLineAt'),
+        extractFn('pickWordAt'),
+        extractFn('updateDisplay'),
+    ].join('\n\n');
+
+    const makeClassList = () => {
+        const set = new Set();
+        return {
+            add: (...c) => c.forEach(x => set.add(x)),
+            remove: (...c) => c.forEach(x => set.delete(x)),
+            contains: (c) => set.has(c),
+        };
+    };
+
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const addListener = (map, ev, fn) => {
+        if (!map.has(ev)) map.set(ev, new Set());
+        map.get(ev).add(fn);
+    };
+    const removeListener = (map, ev, fn) => {
+        if (map.has(ev)) map.get(ev).delete(fn);
+    };
+
+    const line = {
+        id: 1,
+        startMs: 1000,
+        endMs: 5000,
+        text: 'Hello',
+        words: [{ id: 10, text: 'Hello', startMs: 1000, endMs: 5000 }],
+    };
+
+    const pi = { style: { display: 'none', left: '0%' } };
+    const progFill = { style: { width: '0%' } };
+    const progKnob = { style: { left: '0%' } };
+    const timeDisp = { textContent: '' };
+    const timeStartDiv = { textContent: '' };
+    const timeEndDiv = { textContent: '' };
+    const lh = { onpointerdown: null };
+    const rh = { onpointerdown: null };
+    const durEl = { textContent: '' };
+    const tr = {
+        id: 'tc-1',
+        classList: makeClassList(),
+        querySelector: (sel) => {
+            if (sel === '.track-info > div:first-child') return timeStartDiv;
+            if (sel === '.track-end-time > div:first-child') return timeEndDiv;
+            return null;
+        },
+    };
+    const wordEl = {
+        id: 'w-10',
+        style: { left: '0%', width: '100%' },
+        classList: makeClassList(),
+        setPointerCapture: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        closest: (sel) => (sel === '.timeline-track' ? tr : null),
+        querySelector: (sel) => {
+            if (sel === '.resize-handle.left') return lh;
+            if (sel === '.resize-handle.right') return rh;
+            if (sel === '.word-duration') return durEl;
+            return null;
+        },
+    };
+    const tc = {
+        getBoundingClientRect: () => ({ width: 400 }),
+    };
+
+    let historyPushed = 0;
+    const sandbox = {
+        Math,
+        Number,
+        String,
+        Boolean,
+        Array,
+        Object,
+        Set,
+        Map,
+        performance: { now: () => 0 },
+        requestAnimationFrame: (cb) => cb(),
+        lines: [line],
+        currentTime: 3000, // Seek bar is at 3.0s (50% of [1000, 5000])
+        duration: 10000,
+        isPlaying: false,
+        activeLineId: null,
+        focusLineId: null,
+        isWordHighlightEnabled: true,
+        allowLineOverlap: false,
+        timelineWidthScale: 1,
+        isTimelineHBarDragging: false,
+        activeDragPointers: new Set(),
+        manualHScrollUntil: 0,
+        lastRenderedActiveId: null,
+        lastRenderedPlaying: false,
+        audioBuffer: null,
+        timeDisp,
+        progFill,
+        container: null,
+        trackEls: { 1: { tr, tc, pi, wordEls: { 10: wordEl } } },
+        $: (id) => (id === 'progress-knob' ? progKnob : null),
+        fmt: (s) => s.toFixed(2),
+        getAudioEndMs: () => 10000,
+        updateTrackAudioEndMarker: () => {},
+        drawWaveformForLine: () => {},
+        pushHistory: () => { historyPushed++; },
+        seekMs: () => {},
+        togglePlay: () => {},
+        document: {
+            getElementById: (id) => (id === 'tc-1' ? tr : id === 'w-10' ? wordEl : null),
+            addEventListener: (ev, fn) => addListener(docListeners, ev, fn),
+            removeEventListener: (ev, fn) => removeListener(docListeners, ev, fn),
+        },
+        window: {
+            addEventListener: (ev, fn) => addListener(winListeners, ev, fn),
+            removeEventListener: (ev, fn) => removeListener(winListeners, ev, fn),
+        },
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(fnSrc, sandbox, { filename: 'script-drag-indicator.js' });
+
+    const fireDoc = (ev, payload) => {
+        for (const fn of [...(docListeners.get(ev) || [])]) fn(payload);
+    };
+
+    // Initial state at currentTime = 3000ms inside [1000, 5000] -> 50%
+    sandbox.updateDisplay(false);
+    assert.equal(pi.style.display, 'block');
+    assert.equal(pi.style.left, '50%');
+    assert.equal(progFill.style.width, '30%');
+
+    // Bind drag/resize handlers to the word-block
+    sandbox.bindDrag(wordEl, line.words[0], line, tc, false, new Map([[line.words[0], wordEl]]));
+
+    // 1) Resize right edge from 5000ms -> 9000ms (+400px on a 400px track of 4000ms span)
+    rh.onpointerdown({ button: 0, isPrimary: true, clientX: 400, pointerId: 1, stopPropagation: () => {} });
+    fireDoc('pointermove', { clientX: 800 });
+    assert.equal(line.endMs, 9000);
+    // 3000ms in [1000, 9000] is 25% — indicator must move live during resize
+    assert.equal(pi.style.display, 'block');
+    assert.equal(pi.style.left, '25%');
+
+    // 2) Shrink right edge down to 2500ms (-250px from start) so currentTime (3000ms) is outside the line
+    fireDoc('pointermove', { clientX: 150 });
+    assert.equal(line.endMs, 2500);
+    assert.equal(pi.style.display, 'none');
+    assert.equal(tr.classList.contains('active'), false);
+
+    // 3) Extend right edge back to 5000ms — indicator must reappear at 50%
+    fireDoc('pointermove', { clientX: 400 });
+    assert.equal(line.endMs, 5000);
+    assert.equal(pi.style.display, 'block');
+    assert.equal(pi.style.left, '50%');
+
+    fireDoc('pointerup', {});
+    assert.equal(historyPushed, 1);
+    assert.equal(pi.style.display, 'block');
+    assert.equal(pi.style.left, '50%');
+});

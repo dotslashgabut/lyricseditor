@@ -315,11 +315,12 @@ audiocpp_server.exe --config server.json
   - Added magnetic snapping to the audio end time when dragging or resizing word blocks / line edges (`bindDrag`).
 - **Playback, Looping & Display Guards**:
   - Fixed **Line Repeat** and **Word Repeat** when a line or word's `endMs` exceeds the audio duration: capped the effective loop boundary at `duration` in `repeatJumpTarget` and handled repeat looping on the audio `ended` event.
+  - Fixed the timeline red-line playback indicator (`.playback-indicator`) and active line/word highlights staying frozen when resizing or dragging word blocks/lines while paused: `bindDrag` (`onMove` / `onUp`) now calls `updateDisplay(false)` so the playhead indicator updates live to match the seek bar player.
   - Clamped progress bar and track playhead percentages to `0–100%` and guarded against zero/negative line spans.
 - **Local API Transcribe — `audio.cpp` Improvements**:
   - Improved `audio.cpp` `/v1/audio/transcriptions/details` parsing in `transcribe.js` and `parser.js` to assign top-level `words` (`start_sample`/`end_sample` using `sample_rate`) onto segments that omit inline `seg.words`, hardened numeric span checks, and suppressed placeholder `confidence: 0` values when a model does not report real confidence scores.
 - **Automated Regression Tests**:
-  - Added tests in `tests/audit.test.js` covering ELRC without end/duration tags, `[length:...]` metadata extraction, millisecond duration export across LRC/ELRC/ASS/VTT/TTML/JSON, terminal simultaneous duet lines, 1:1 waveform rendering past audio end, out-of-bounds waveform clearing, `splitLineAtAudioEnd` / `snapLineToAudioEnd`, `repeatJumpTarget` looping when `endMs > duration`, and `audio.cpp` top-level word + segment preservation.
+  - Added tests in `tests/audit.test.js` covering ELRC without end/duration tags, `[length:...]` metadata extraction, millisecond duration export across LRC/ELRC/ASS/VTT/TTML/JSON, terminal simultaneous duet lines, 1:1 waveform rendering past audio end, out-of-bounds waveform clearing, `splitLineAtAudioEnd` / `snapLineToAudioEnd`, `repeatJumpTarget` looping when `endMs > duration`, `audio.cpp` top-level word + segment preservation, and live timeline playback indicator syncing during word-block/line resizing.
 
 ### v0.1.8
 
