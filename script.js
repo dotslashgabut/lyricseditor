@@ -168,6 +168,178 @@ function revokeAudioObjectUrl() {
   }
 }
 
+function getAudioEndMs() {
+  if (audioBuffer && Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0) {
+    return Math.round(audioBuffer.duration * 1000);
+  }
+  if (audio && audio.src && Number.isFinite(audio.duration) && audio.duration > 0) {
+    return Math.round(audio.duration * 1000);
+  }
+  return 0;
+}
+
+function updateTrackAudioEndMarker(tc, line) {
+  if (!tc || !line) return;
+  const audioEndMs = getAudioEndMs();
+  let marker = tc.querySelector('.audio-end-marker');
+  if (audioEndMs > 0 && line.endMs > audioEndMs) {
+    if (!marker) {
+      marker = document.createElement('div');
+      marker.className = 'audio-end-marker';
+      tc.appendChild(marker);
+    }
+    if (line.startMs >= audioEndMs) {
+      marker.classList.add('full-overflow');
+      marker.style.left = '0%';
+    } else {
+      marker.classList.remove('full-overflow');
+      const span = Math.max(1, line.endMs - line.startMs);
+      const pct = Math.max(0, Math.min(100, ((audioEndMs - line.startMs) / span) * 100));
+      marker.style.left = pct + '%';
+    }
+  } else if (marker) {
+    marker.remove();
+  }
+}
+
+function splitLineAtAudioEnd(targetLines, lineId, audioEndMs) {
+  if (!Array.isArray(targetLines)) return null;
+  const lineIdx = targetLines.findIndex(l => l.id === lineId);
+  if (lineIdx === -1) return null;
+  const l = targetLines[lineIdx];
+  const cutMs = Math.round(Number(audioEndMs));
+  if (!Number.isFinite(cutMs) || cutMs <= l.startMs || cutMs >= l.endMs) return null;
+
+  const maxId = Math.floor(targetLines.reduce((m, item) => {
+    const idNum = Number(item && item.id);
+    return Number.isFinite(idNum) ? Math.max(m, idNum) : m;
+  }, 0));
+  let nextWid = targetLines.reduce((m, item) => {
+    if (!item || !Array.isArray(item.words)) return m;
+    return item.words.reduce((wm, w) => {
+      const idNum = Number(w && w.id);
+      return Number.isFinite(idNum) ? Math.max(wm, idNum) : wm;
+    }, m);
+  }, 0) + 1;
+
+  const realWords = Array.isArray(l.words) ? l.words.filter(w => w && !w.isPl) : [];
+  let line1, line2;
+
+  if (realWords.length > 0) {
+    const words1 = [];
+    const words2 = [];
+    realWords.forEach(w => {
+      if (w.startMs >= cutMs) {
+        words2.push({ ...w });
+      } else if (w.endMs <= cutMs) {
+        words1.push({ ...w });
+      } else {
+        // Word straddles audio end: clamp its end cleanly to cutMs in line1
+        words1.push({ ...w, endMs: cutMs });
+      }
+    });
+
+    const lineIsBg = !!(l.isBackground || l.role === 'x-bg');
+    if (words1.length === 0) {
+      words1.push({
+        id: nextWid++,
+        text: '',
+        startMs: l.startMs,
+        endMs: cutMs,
+        isBackground: lineIsBg,
+        role: lineIsBg ? 'x-bg' : null,
+        agent: l.agent || null
+      });
+    }
+    if (words2.length === 0) {
+      words2.push({
+        id: nextWid++,
+        text: '',
+        startMs: cutMs,
+        endMs: l.endMs,
+        isBackground: lineIsBg,
+        role: lineIsBg ? 'x-bg' : null,
+        agent: l.agent || null
+      });
+    }
+
+    const isBg1 = words1.every(w => !!(w.isBackground || w.role === 'x-bg'));
+    const isBg2 = words2.every(w => !!(w.isBackground || w.role === 'x-bg'));
+    const text1 = typeof formatLineDisplayText === 'function'
+      ? formatLineDisplayText(words1, isBg1)
+      : words1.map(w => w.text).join(' ').replace(/\s+/g, ' ').trim();
+    const text2 = typeof formatLineDisplayText === 'function'
+      ? formatLineDisplayText(words2, isBg2)
+      : words2.map(w => w.text).join(' ').replace(/\s+/g, ' ').trim();
+
+    const start2 = Math.min(cutMs, ...words2.map(w => w.startMs));
+    const end2 = Math.max(l.endMs, ...words2.map(w => w.endMs));
+
+    line1 = {
+      ...l,
+      id: l.id,
+      startMs: l.startMs,
+      endMs: cutMs,
+      text: text1,
+      words: words1,
+      isBackground: isBg1,
+      role: isBg1 ? 'x-bg' : null
+    };
+    line2 = {
+      ...l,
+      id: maxId + 1,
+      startMs: start2,
+      endMs: Math.max(start2, end2),
+      text: text2,
+      words: words2,
+      isBackground: isBg2,
+      role: isBg2 ? 'x-bg' : null
+    };
+  } else {
+    line1 = { ...l, id: l.id, startMs: l.startMs, endMs: cutMs, words: [] };
+    line2 = { ...l, id: maxId + 1, startMs: cutMs, endMs: l.endMs, text: '', words: [] };
+  }
+
+  delete line1._estimatedEnd;
+  delete line2._estimatedEnd;
+  targetLines.splice(lineIdx, 1, line1, line2);
+  return { line1, line2, cutMs };
+}
+
+function snapLineToAudioEnd(targetLines, lineId, audioEndMs) {
+  if (!Array.isArray(targetLines)) return false;
+  const l = targetLines.find(item => item.id === lineId);
+  if (!l) return false;
+  const targetMs = Math.round(Number(audioEndMs));
+  if (!Number.isFinite(targetMs) || targetMs <= l.startMs || l.endMs <= targetMs) return false;
+
+  if (Array.isArray(l.words) && l.words.length > 0) {
+    const hasPostAudioWords = l.words.some(w => w && !w.isPl && w.startMs >= targetMs);
+    if (hasPostAudioWords) {
+      const oldSpan = Math.max(1, l.endMs - l.startMs);
+      const newSpan = Math.max(1, targetMs - l.startMs);
+      const scale = newSpan / oldSpan;
+      l.words.forEach(w => {
+        if (!w || w.isPl) return;
+        w.startMs = Math.round(l.startMs + (w.startMs - l.startMs) * scale);
+        w.endMs = Math.round(l.startMs + (w.endMs - l.startMs) * scale);
+        if (w.startMs >= targetMs) w.startMs = Math.max(l.startMs, targetMs - 20);
+        if (w.endMs <= w.startMs) w.endMs = Math.min(targetMs, w.startMs + 20);
+        if (w.endMs > targetMs) w.endMs = targetMs;
+      });
+    } else {
+      l.words.forEach(w => {
+        if (!w || w.isPl) return;
+        if (w.endMs > targetMs) w.endMs = targetMs;
+      });
+    }
+  }
+
+  l.endMs = targetMs;
+  delete l._estimatedEnd;
+  return true;
+}
+
 function getFallbackDurationFromLines() {
   if (!lines.length) return 0;
   let maxEnd = 0;
@@ -755,6 +927,7 @@ function renderTimeline() {
     // Observer for lazy-loading waveforms
     const tc = tr.querySelector('.track-content');
     tc.dataset.lineId = line.id;
+    updateTrackAudioEndMarker(tc, line);
 
     const ws = (line.words && line.words.length > 0) ? line.words : [{ id: `pl-${line.id}`, text: (line.text || "").trim() || "[Empty]", startMs: line.startMs, endMs: line.endMs, isPl: true }];
     const lineWordElMap = new Map();
@@ -1130,13 +1303,24 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
     const prevLine = lineIdx > 0 ? lines[lineIdx - 1] : null;
     const nextLine = (lineIdx >= 0 && lineIdx < lines.length - 1) ? lines[lineIdx + 1] : null;
 
-    // Snapping: Find snap target times from the opposite channel words in the same line
-    const oppositeWords = line.words.filter(w => !w.isPl && (!!(w.isBackground || w.role === 'x-bg') !== isBg));
+    // Snapping: Find snap target times from opposite channel words and audio end-time
+    const oppositeWords = isPl ? [] : line.words.filter(w => !w.isPl && (!!(w.isBackground || w.role === 'x-bg') !== isBg));
     const snapTargets = [];
     oppositeWords.forEach(w => {
       snapTargets.push(w.startMs);
       snapTargets.push(w.endMs);
     });
+    const audioEndMs = getAudioEndMs();
+    const audioSnapTol = Math.max(30, Math.min(150, Math.round((10 / tw) * ld)));
+    const snapToTargets = (val, base) => {
+      for (let target of snapTargets) {
+        if (Math.abs(val - target) < 30) return target - base;
+      }
+      if (audioEndMs > 0 && Math.abs(val - audioEndMs) <= audioSnapTol) {
+        return audioEndMs - base;
+      }
+      return null;
+    };
 
     const sameBgGroup = (a, b) => !isBg || !a.bgPos || !b.bgPos || a.bgPos === b.bgPos;
     const isPrevAdjacent = prev && Math.abs(snap.s - snap.pe) <= 1 && sameBgGroup(prev, word);
@@ -1147,23 +1331,12 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
       let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : Math.max(0, snap.ns - snap.e)) : Math.max(0, nextLine && !allowLineOverlap ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
       dt=Math.max(mxL,Math.min(mxR,dt));
 
-      let tempStart = snap.s + dt;
-      let snapped = false;
-      for (let target of snapTargets) {
-        if (Math.abs(tempStart - target) < 30) {
-          dt = target - snap.s;
-          snapped = true;
-          break;
-        }
-      }
-      if (!snapped) {
-        let tempEnd = snap.e + dt;
-        for (let target of snapTargets) {
-          if (Math.abs(tempEnd - target) < 30) {
-            dt = target - snap.e;
-            break;
-          }
-        }
+      const snappedStart = snapToTargets(snap.s + dt, snap.s);
+      if (snappedStart !== null) {
+        dt = snappedStart;
+      } else {
+        const snappedEnd = snapToTargets(snap.e + dt, snap.e);
+        if (snappedEnd !== null) dt = snappedEnd;
       }
       dt=Math.max(mxL,Math.min(mxR,dt));
 
@@ -1175,13 +1348,8 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
       let mxR = next ? (isNextAdjacent ? (snap.ne - snap.ns) - MIN : Math.max(0, snap.ns - snap.e)) : Math.max(0, nextLine && !allowLineOverlap ? nextLine.startMs - snap.e : (duration > 0 ? duration - snap.e : 9999999));
       dt=Math.max(mxL,Math.min(mxR,dt));
 
-      let tempEnd = snap.e + dt;
-      for (let target of snapTargets) {
-        if (Math.abs(tempEnd - target) < 30) {
-          dt = target - snap.e;
-          break;
-        }
-      }
+      const snappedEnd = snapToTargets(snap.e + dt, snap.e);
+      if (snappedEnd !== null) dt = snappedEnd;
       dt=Math.max(mxL,Math.min(mxR,dt));
 
       word.endMs=snap.e+dt;
@@ -1191,13 +1359,8 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
       let mxR = (snap.e - snap.s) - MIN;
       dt=Math.max(mxL,Math.min(mxR,dt));
 
-      let tempStart = snap.s + dt;
-      for (let target of snapTargets) {
-        if (Math.abs(tempStart - target) < 30) {
-          dt = target - snap.s;
-          break;
-        }
-      }
+      const snappedStart = snapToTargets(snap.s + dt, snap.s);
+      if (snappedStart !== null) dt = snappedStart;
       dt=Math.max(mxL,Math.min(mxR,dt));
 
       word.startMs=snap.s+dt;
@@ -1215,6 +1378,8 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
       line.endMs = word.endMs;
       posWord(el, word, line);
     }
+
+    updateTrackAudioEndMarker(tc, line);
     
     // Live update waveform if it's a boundary change (rAF-throttled)
     if (audioBuffer && (!prev || !next)) {
@@ -1541,6 +1706,8 @@ audio.addEventListener('loadedmetadata',()=>{
         saveSession();
         waveformCache.clear();
         renderTimeline();
+    } else if (duration > 0) {
+        lines.forEach(l => { const r = trackEls[l.id]; if (r && r.tc) updateTrackAudioEndMarker(r.tc, l); });
     }
     updateDisplay();
 });
@@ -1555,6 +1722,8 @@ audio.addEventListener('durationchange',()=>{
             saveSession();
             waveformCache.clear();
             renderTimeline();
+        } else {
+            lines.forEach(l => { const r = trackEls[l.id]; if (r && r.tc) updateTrackAudioEndMarker(r.tc, l); });
         }
         updateDisplay();
     }
@@ -9295,13 +9464,21 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
   blankBtn.setAttribute('aria-label', 'Add blank word here');
   blankBtn.innerHTML = '<i class="fas fa-ghost"></i>';
 
+  const snapAudioBtn = document.createElement('button');
+  snapAudioBtn.type = 'button';
+  snapAudioBtn.className = 'quick-split-btn quick-snap-audio-btn';
+  snapAudioBtn.setAttribute('aria-label', 'Snap line end to audio end');
+  snapAudioBtn.innerHTML = '<i class="fas fa-magnet"></i>';
+  snapAudioBtn.style.display = 'none';
+
   actions.appendChild(btn);
   actions.appendChild(blankBtn);
+  actions.appendChild(snapAudioBtn);
 
   document.body.appendChild(guide);
   document.body.appendChild(actions);
 
-  let activePlan = null; // { lineId, leftWordId, rightWordId, splitMs, splitIdx, isMixed, canInsertBlank, blankUnavailableReason, gapMs }
+  let activePlan = null; // { lineId, leftWordId, rightWordId, splitMs, splitIdx, isMixed, canInsertBlank, blankUnavailableReason, gapMs, isAudioEnd, audioEndMs }
   let activeHitRect = null; // { left, right, top, bottom } for seamless upward hover toward bubbles
   let isHoveringActions = false;
 
@@ -9309,7 +9486,7 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
     activePlan = null;
     activeHitRect = null;
     isHoveringActions = false;
-    guide.classList.remove('visible', 'armed', 'armed-blank');
+    guide.classList.remove('visible', 'armed', 'armed-blank', 'audio-end', 'armed-snap-audio');
     actions.classList.remove('visible');
   }
 
@@ -9322,6 +9499,7 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
     actions.classList.toggle('compact', isCompact);
     btn.classList.toggle('compact', isCompact);
     blankBtn.classList.toggle('compact', isCompact);
+    snapAudioBtn.classList.toggle('compact', isCompact);
 
     // Position the bubble group cleanly above the word-block boundary;
     // clamp inside the timeline viewport if the top track is flush with the header.
@@ -9341,27 +9519,41 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
     guide.style.left = `${x}px`;
     guide.style.top = `${tcRect.top}px`;
     guide.style.height = `${tcRect.height}px`;
+    guide.classList.toggle('audio-end', !!plan.isAudioEnd);
     guide.classList.add('visible');
 
     actions.style.left = `${clampedX}px`;
     actions.style.top = `${btnTop}px`;
-    const shortL = (leftLabel || '...').trim().slice(0, 18) || 'blank';
-    const shortR = (rightLabel || '...').trim().slice(0, 18) || 'blank';
-    btn.title = `Split line: "${shortL}" | "${shortR}"`;
-    btn.setAttribute('aria-label', `Split line between ${shortL} and ${shortR}`);
 
-    if (!plan.canInsertBlank) {
-      blankBtn.classList.add('unavailable');
-      blankBtn.setAttribute('aria-disabled', 'true');
-      const reason = plan.blankUnavailableReason || 'Not enough space between these blocks to add a blank word.';
-      blankBtn.title = reason;
-      blankBtn.setAttribute('aria-label', reason);
+    if (plan.isAudioEnd) {
+      const endLabel = fmt(plan.audioEndMs / 1000);
+      btn.title = `Split line at audio end (${endLabel})`;
+      btn.setAttribute('aria-label', `Split line at audio end (${endLabel})`);
+      blankBtn.style.display = 'none';
+      snapAudioBtn.style.display = '';
+      snapAudioBtn.title = `Snap line end to audio end (${endLabel})`;
+      snapAudioBtn.setAttribute('aria-label', `Snap line end to audio end (${endLabel})`);
     } else {
-      blankBtn.classList.remove('unavailable');
-      blankBtn.removeAttribute('aria-disabled');
-      const gapInfo = plan.gapMs >= MIN_BLANK_MS ? ` (fill ${plan.gapMs}ms gap)` : '';
-      blankBtn.title = `Add blank word${gapInfo}: "${shortL}" | "${shortR}"`;
-      blankBtn.setAttribute('aria-label', `Add blank word${gapInfo} between ${shortL} and ${shortR}`);
+      const shortL = (leftLabel || '...').trim().slice(0, 18) || 'blank';
+      const shortR = (rightLabel || '...').trim().slice(0, 18) || 'blank';
+      btn.title = `Split line: "${shortL}" | "${shortR}"`;
+      btn.setAttribute('aria-label', `Split line between ${shortL} and ${shortR}`);
+      snapAudioBtn.style.display = 'none';
+      blankBtn.style.display = '';
+
+      if (!plan.canInsertBlank) {
+        blankBtn.classList.add('unavailable');
+        blankBtn.setAttribute('aria-disabled', 'true');
+        const reason = plan.blankUnavailableReason || 'Not enough space between these blocks to add a blank word.';
+        blankBtn.title = reason;
+        blankBtn.setAttribute('aria-label', reason);
+      } else {
+        blankBtn.classList.remove('unavailable');
+        blankBtn.removeAttribute('aria-disabled');
+        const gapInfo = plan.gapMs >= MIN_BLANK_MS ? ` (fill ${plan.gapMs}ms gap)` : '';
+        blankBtn.title = `Add blank word${gapInfo}: "${shortL}" | "${shortR}"`;
+        blankBtn.setAttribute('aria-label', `Add blank word${gapInfo} between ${shortL} and ${shortR}`);
+      }
     }
 
     actions.classList.add('visible');
@@ -9443,14 +9635,37 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
   }
 
   function findBestBoundary(tc, line, clientX) {
-    const data = getSplitCandidates(line);
-    if (!data || data.seq.length < 2) return null;
-
-    const { seq, isMixed } = data;
+    if (!line) return null;
     const tcRect = tc.getBoundingClientRect();
     const innerLeft = tcRect.left + (tc.clientLeft || 0);
     const innerWidth = tc.clientWidth || tcRect.width;
     let best = null;
+
+    // Check audio end-time boundary when this line extends past audio duration
+    const audioEndMs = getAudioEndMs();
+    if (audioEndMs > 0 && line.startMs < audioEndMs && line.endMs > audioEndMs) {
+      const audioEndX = msToTrackX(innerLeft, innerWidth, line, audioEndMs);
+      const dist = Math.abs(clientX - audioEndX);
+      if (dist <= 16) {
+        best = {
+          dist,
+          x: Math.max(tcRect.left + 1, Math.min(tcRect.right - 1, audioEndX)),
+          tcRect,
+          leftLabel: '',
+          rightLabel: '',
+          plan: {
+            lineId: line.id,
+            isAudioEnd: true,
+            audioEndMs
+          }
+        };
+      }
+    }
+
+    const data = getSplitCandidates(line);
+    if (!data || data.seq.length < 2) return best;
+
+    const { seq, isMixed } = data;
 
     const trackRef = trackEls[line.id];
     for (let i = 0; i < seq.length - 1; i++) {
@@ -9709,11 +9924,11 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
 
   actions.addEventListener('pointerleave', () => {
     isHoveringActions = false;
-    guide.classList.remove('armed', 'armed-blank');
+    guide.classList.remove('armed', 'armed-blank', 'armed-snap-audio');
   });
 
   btn.addEventListener('pointerenter', () => {
-    guide.classList.remove('armed-blank');
+    guide.classList.remove('armed-blank', 'armed-snap-audio');
     guide.classList.add('armed');
   });
 
@@ -9722,7 +9937,7 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
   });
 
   blankBtn.addEventListener('pointerenter', () => {
-    guide.classList.remove('armed');
+    guide.classList.remove('armed', 'armed-snap-audio');
     if (!blankBtn.classList.contains('unavailable')) {
       guide.classList.add('armed-blank');
     }
@@ -9730,6 +9945,15 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
 
   blankBtn.addEventListener('pointerleave', () => {
     guide.classList.remove('armed-blank');
+  });
+
+  snapAudioBtn.addEventListener('pointerenter', () => {
+    guide.classList.remove('armed', 'armed-blank');
+    guide.classList.add('armed-snap-audio');
+  });
+
+  snapAudioBtn.addEventListener('pointerleave', () => {
+    guide.classList.remove('armed-snap-audio');
   });
 
   actions.addEventListener('pointerdown', (e) => {
@@ -9743,13 +9967,37 @@ if ($('bulk-bg-toggle')) $('bulk-bg-toggle').onclick = () => applyBulkBgVoice('t
   btn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (activePlan) performQuickSplit(activePlan);
+    if (!activePlan) return;
+    if (activePlan.isAudioEnd) {
+      const res = splitLineAtAudioEnd(lines, activePlan.lineId, activePlan.audioEndMs);
+      if (res) {
+        hideQuickSplit();
+        pushHistory();
+        renderTimeline();
+        showToast(`Split line at audio end (${fmt(res.cutMs / 1000)})`, 'success', 2000);
+      }
+      return;
+    }
+    performQuickSplit(activePlan);
   });
 
   blankBtn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
-    if (activePlan) performInsertBlankWord(activePlan);
+    if (activePlan && !activePlan.isAudioEnd) performInsertBlankWord(activePlan);
+  });
+
+  snapAudioBtn.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!activePlan || !activePlan.isAudioEnd) return;
+    const endMs = activePlan.audioEndMs;
+    if (snapLineToAudioEnd(lines, activePlan.lineId, endMs)) {
+      hideQuickSplit();
+      pushHistory();
+      renderTimeline();
+      showToast(`Snapped line end to audio end (${fmt(endMs / 1000)})`, 'success', 2000);
+    }
   });
 
   document.addEventListener('pointermove', (e) => {

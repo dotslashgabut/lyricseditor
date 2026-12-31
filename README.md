@@ -29,7 +29,8 @@ A professional-grade, browser-based word-level lyrics and subtitle editor. Desig
     - Interactive waveform-style word blocks.
     - **Real-Time Waveform Background**: Visualizes audio peaks directly behind word blocks for ultra-precise timing.
     - Drag edges to resize or drag the center to move words.
-    - **Quick Split Line**: Hover between word blocks to split a line at that boundary with an inline scissors button.
+    - **Quick Split Line & Insert Blank Word**: Hover between word blocks to split a line at that boundary with an inline scissors button or insert a blank/ghost word.
+    - **Audio-End Marker, Quick-Split & Snap**: Tracks extending past the loaded audio's end time show a dashed audio-end marker with overflow shading; hover the marker to **Split line at audio end** or **Snap line end to audio end**, and drag/resize word blocks to magnetically snap to the audio end time.
     - **Quick Merge Lines**: Hover between two consecutive lines and click the inline merge button next to **+** to merge them together.
     - **Horizontal Auto-Follow**: When expanded (`1x`–`4x` via **A**), the timeline smoothly follows active word blocks and the playhead during playback.
     - Automatic gap filling and overlapping prevention, with an **Overlap Mode** toggle for when lines are meant to overlap (e.g. duets and background vocals).
@@ -308,13 +309,17 @@ audiocpp_server.exe --config server.json
   - Marked synthesized fallback end durations (`+3000ms` / `+2000ms`) in `parseLRC`, `parseTTML`, `parseLyricsFile`, and `parseContent` (`_estimatedEnd`) and automatically clamped them to the actual audio duration when audio is already loaded or finishes loading (`loadedmetadata`, `durationchange`, and `decodeAudioForWaveform`), while leaving explicit end timestamps and manual edits untouched.
   - Added `[length:...]` header parsing in `parseLRCAndExtractMetadata` and updated LRC/ELRC (`[length:MM:SS.mmm]`) and ASS (`; Duration: HH:MM:SS.mmm`) exports to preserve millisecond precision in duration tags alongside TTML, VTT, LyricsFile, and JSON.
   - Fixed `parseLRC` handling of simultaneous duet / background lines sharing the same `startMs` (including terminal duet lines at the end of a file) so earlier simultaneous cues look ahead to the next distinct `startMs` instead of collapsing their last word to `0ms`.
+- **Timeline Audio-End Marker, Quick-Split & Snap**:
+  - Added a visual dashed audio-end marker (`.audio-end-marker`) with overflow shading on timeline tracks whose duration extends past the loaded audio's end time (including newly added lines).
+  - Hovering over the audio-end boundary on a crossing track now displays **Split line at audio end** (`fa-scissors`) and **Snap line end to audio end** (`fa-magnet`) quick-action bubbles.
+  - Added magnetic snapping to the audio end time when dragging or resizing word blocks / line edges (`bindDrag`).
 - **Playback, Looping & Display Guards**:
   - Fixed **Line Repeat** and **Word Repeat** when a line or word's `endMs` exceeds the audio duration: capped the effective loop boundary at `duration` in `repeatJumpTarget` and handled repeat looping on the audio `ended` event.
   - Clamped progress bar and track playhead percentages to `0–100%` and guarded against zero/negative line spans.
 - **Local API Transcribe — `audio.cpp` Improvements**:
   - Improved `audio.cpp` `/v1/audio/transcriptions/details` parsing in `transcribe.js` and `parser.js` to assign top-level `words` (`start_sample`/`end_sample` using `sample_rate`) onto segments that omit inline `seg.words`, hardened numeric span checks, and suppressed placeholder `confidence: 0` values when a model does not report real confidence scores.
 - **Automated Regression Tests**:
-  - Added tests in `tests/audit.test.js` covering ELRC without end/duration tags, `[length:...]` metadata extraction, terminal simultaneous duet lines, 1:1 waveform rendering past audio end, out-of-bounds waveform clearing, `repeatJumpTarget` looping when `endMs > duration`, and `audio.cpp` top-level word + segment preservation.
+  - Added tests in `tests/audit.test.js` covering ELRC without end/duration tags, `[length:...]` metadata extraction, millisecond duration export across LRC/ELRC/ASS/VTT/TTML/JSON, terminal simultaneous duet lines, 1:1 waveform rendering past audio end, out-of-bounds waveform clearing, `splitLineAtAudioEnd` / `snapLineToAudioEnd`, `repeatJumpTarget` looping when `endMs > duration`, and `audio.cpp` top-level word + segment preservation.
 
 ### v0.1.8
 

@@ -699,6 +699,28 @@ html, body {
     box-shadow: 0 0 6px rgba(255, 0, 0, 0.6);
 }
 
+.audio-end-marker {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    right: 0;
+    border-left: 1.5px dashed rgba(239, 68, 68, 0.85);
+    background: repeating-linear-gradient(
+        -45deg,
+        rgba(239, 68, 68, 0.08),
+        rgba(239, 68, 68, 0.08) 6px,
+        rgba(239, 68, 68, 0.03) 6px,
+        rgba(239, 68, 68, 0.03) 12px
+    );
+    pointer-events: none;
+    z-index: 12;
+}
+
+.audio-end-marker.full-overflow {
+    left: 0;
+    border-left: none;
+}
+
 .track-end-time {
     font-family: 'JetBrains Mono', monospace;
     font-size: 11px;
@@ -2396,6 +2418,15 @@ body.show-drop-overlay .drop-overlay {
     filter: drop-shadow(0 0 4px rgba(203, 213, 225, 0.55));
 }
 
+.quick-split-guide.audio-end {
+    border-left-color: rgba(239, 68, 68, 0.9);
+}
+
+.quick-split-guide.armed-snap-audio {
+    border-left-color: #ef4444;
+    filter: drop-shadow(0 0 5px rgba(239, 68, 68, 0.75));
+}
+
 .quick-split-actions {
     position: fixed;
     display: flex;
@@ -2480,6 +2511,20 @@ body.show-drop-overlay .drop-overlay {
     border-color: rgba(203, 213, 225, 0.72);
     transform: none;
     box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(203, 213, 225, 0.12);
+}
+
+.quick-split-btn.quick-snap-audio-btn {
+    border: 1px solid rgba(239, 68, 68, 0.85);
+    color: #f87171;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(239, 68, 68, 0.2);
+}
+
+.quick-split-btn.quick-snap-audio-btn:hover,
+.quick-split-btn.quick-snap-audio-btn:focus-visible {
+    background: #dc2626;
+    border-color: #f87171;
+    color: #fff;
+    box-shadow: 0 4px 14px rgba(239, 68, 68, 0.55);
 }
 
 .quick-split-btn.compact {
