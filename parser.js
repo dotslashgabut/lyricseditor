@@ -1949,7 +1949,7 @@ function parseMetadata(content, format) {
         continue;
       }
       if (!inScriptInfo && !trimmed.startsWith(';')) continue;
-      const commentKv = trimmed.match(/^;\s*(Artist|Album|Language|Lyricist|Author|Created By)\s*:\s*(.+)$/i);
+      const commentKv = trimmed.match(/^;\s*(Artist|Album|Language|Lyricist|Author|Created By|Duration)\s*:\s*(.+)$/i);
       if (commentKv) {
         const k = commentKv[1].toLowerCase();
         const v = commentKv[2].trim();
@@ -1959,6 +1959,10 @@ function parseMetadata(content, format) {
         else if (k === 'lyricist' && !metadata.lyricist) metadata.lyricist = v;
         else if (k === 'author' && !metadata.author) metadata.author = v;
         else if (k === 'created by' && !metadata.by) metadata.by = v;
+        else if (k === 'duration' && !metadata.durationMs) {
+          const ms = timeToMs(v);
+          if (ms > 0) metadata.durationMs = ms;
+        }
         continue;
       }
       if (inScriptInfo && !trimmed.startsWith(';')) {
@@ -3236,11 +3240,8 @@ function buildLrcMetadataHeaders(metadata, durationMs) {
   if (metadata.language) out.push(`[la:${sanitizeLrcHeaderVal(metadata.language)}]`);
   if (metadata.offset) out.push(`[offset:${sanitizeLrcHeaderVal(metadata.offset)}]`);
   if (metadata.copyright) out.push(`[re:${sanitizeLrcHeaderVal(metadata.copyright)}]`);
-  if (durationMs) {
-    const totalSecs = Math.round(durationMs / 1000);
-    const m = Math.floor(totalSecs / 60);
-    const s = totalSecs % 60;
-    out.push(`[length:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}]`);
+  if (Number(durationMs) > 0) {
+    out.push(`[length:${msToLrc(durationMs)}]`);
   }
   return out;
 }
@@ -3482,6 +3483,7 @@ function stringifyASS(cues, karaoke, durationMs, options = {}) {
   if (metadata.album) lines.push(`; Album: ${cleanHeaderVal(metadata.album)}`);
   if (metadata.language) lines.push(`; Language: ${cleanHeaderVal(metadata.language)}`);
   if (metadata.lyricist) lines.push(`; Lyricist: ${cleanHeaderVal(metadata.lyricist)}`);
+  if (Number(durationMs) > 0) lines.push(`; Duration: ${msToVtt(durationMs)}`);
   if (metadata.author || metadata.by) lines.push(`Original Script: ${cleanHeaderVal(metadata.author || metadata.by)}`);
   lines.push(
     'ScriptType: v4.00+',
@@ -3748,7 +3750,7 @@ function exportAs(cues, format, durationMs, options = {}) {
     case 'srv3_karaoke': return stringifySRV3Karaoke(exportCues);
     case 'audacity_karaoke': return stringifyAudacity(exportCues, true);
     case 'json': return JSON.stringify({ 
-      metadata: { title: metadata.title, artist: metadata.artist, album: metadata.album, language: metadata.language, duration_ms: durationMs, ...metadata },
+      metadata: { title: metadata.title, artist: metadata.artist, album: metadata.album, language: metadata.language, ...metadata, duration_ms: Math.round(Number(durationMs) || 0) },
       cues: exportCues.map(c => ({
         ...(c.id !== undefined ? { id: c.id } : {}),
         startMs: c.startMs,
