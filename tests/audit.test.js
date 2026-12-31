@@ -1371,3 +1371,90 @@ test('ELRC without end duration tag clamps estimated endMs and drawWaveformForLi
     const exportedJson = JSON.parse(p.exportAs(sampleCue, 'json', 5842.4, {}));
     assert.equal(exportedJson.metadata.duration_ms, 5842);
 });
+
+test('splitLineAtAudioEnd and snapLineToAudioEnd handle overflow words, straddling words, and wordless lines', () => {
+    const scriptCode = fs.readFileSync(path.join(ROOT, 'script.js'), 'utf8');
+    const splitMatch = scriptCode.match(/function splitLineAtAudioEnd\([\s\S]*?\n\}/);
+    const snapMatch = scriptCode.match(/function snapLineToAudioEnd\([\s\S]*?\n\}/);
+    assert.ok(splitMatch && snapMatch, 'splitLineAtAudioEnd and snapLineToAudioEnd should exist in script.js');
+
+    const sb = { Math, Number, Array };
+    vm.createContext(sb);
+    vm.runInContext(splitMatch[0] + '\n' + snapMatch[0], sb);
+
+    // 1) Split a line where a word straddles audio end and another word lies past audio end
+    const linesA = [{
+        id: 1,
+        startMs: 3000,
+        endMs: 8500,
+        text: 'Hello quiet world',
+        words: [
+            { id: 1, text: 'Hello', startMs: 3000, endMs: 5000 },
+            { id: 2, text: 'quiet', startMs: 5000, endMs: 6500 },
+            { id: 3, text: 'world', startMs: 6500, endMs: 8500 },
+        ],
+    }];
+    const resA = sb.splitLineAtAudioEnd(linesA, 1, 6000);
+    assert.ok(resA);
+    assert.equal(linesA.length, 2);
+    assert.equal(linesA[0].startMs, 3000);
+    assert.equal(linesA[0].endMs, 6000);
+    assert.equal(linesA[0].text, 'Hello quiet');
+    assert.equal(linesA[0].words[1].endMs, 6000);
+    assert.equal(linesA[1].startMs, 6000);
+    assert.equal(linesA[1].endMs, 8500);
+    assert.equal(linesA[1].text, 'world');
+
+    // 2) Split a line where the last word overflows past audio end (creates blank overflow tail line)
+    const linesB = [{
+        id: 1,
+        startMs: 3000,
+        endMs: 8000,
+        text: 'Only end',
+        words: [
+            { id: 1, text: 'Only', startMs: 3000, endMs: 5000 },
+            { id: 2, text: 'end', startMs: 5000, endMs: 8000 },
+        ],
+    }];
+    const resB = sb.splitLineAtAudioEnd(linesB, 1, 6000);
+    assert.ok(resB);
+    assert.equal(linesB.length, 2);
+    assert.equal(linesB[0].endMs, 6000);
+    assert.equal(linesB[0].words[1].endMs, 6000);
+    assert.equal(linesB[1].startMs, 6000);
+    assert.equal(linesB[1].endMs, 8000);
+    assert.equal(linesB[1].text, '');
+
+    // 3) Snap a line whose last word extends past audio end (trims cleanly without shifting earlier words)
+    const linesC = [{
+        id: 1,
+        startMs: 3000,
+        endMs: 8000,
+        text: 'Only end',
+        words: [
+            { id: 1, text: 'Only', startMs: 3000, endMs: 5000 },
+            { id: 2, text: 'end', startMs: 5000, endMs: 8000 },
+        ],
+    }];
+    assert.equal(sb.snapLineToAudioEnd(linesC, 1, 6000), true);
+    assert.equal(linesC[0].endMs, 6000);
+    assert.equal(linesC[0].words[0].endMs, 5000);
+    assert.equal(linesC[0].words[1].endMs, 6000);
+
+    // 4) Snap a line with words starting past audio end (compresses words proportionally into [startMs, audioEndMs])
+    const linesD = [{
+        id: 1,
+        startMs: 3000,
+        endMs: 9000,
+        text: 'A B C',
+        words: [
+            { id: 1, text: 'A', startMs: 3000, endMs: 5000 },
+            { id: 2, text: 'B', startMs: 5000, endMs: 7000 },
+            { id: 3, text: 'C', startMs: 7000, endMs: 9000 },
+        ],
+    }];
+    assert.equal(sb.snapLineToAudioEnd(linesD, 1, 6000), true);
+    assert.equal(linesD[0].endMs, 6000);
+    assert.equal(linesD[0].words.length, 3);
+    assert.ok(linesD[0].words.every(w => w.startMs >= 3000 && w.endMs <= 6000 && w.endMs > w.startMs));
+});
