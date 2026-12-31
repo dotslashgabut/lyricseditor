@@ -306,7 +306,7 @@ audiocpp_server.exe --config server.json
 - **Timeline Waveform & Duration Alignment Fixes**:
   - Fixed timeline waveform stretching/misalignment when a line's `endMs` extends past the audio duration (e.g. ELRC files without trailing end timestamps or `[length:...]` tags): `drawWaveformForLine` now maintains exact 1:1 time-to-pixel mapping across `[line.startMs, line.endMs]` and leaves out-of-audio regions empty.
   - Marked synthesized fallback end durations (`+3000ms` / `+2000ms`) in `parseLRC`, `parseTTML`, `parseLyricsFile`, and `parseContent` (`_estimatedEnd`) and automatically clamped them to the actual audio duration when audio is already loaded or finishes loading (`loadedmetadata`, `durationchange`, and `decodeAudioForWaveform`), while leaving explicit end timestamps and manual edits untouched.
-  - Added `[length:...]` header parsing in `parseLRCAndExtractMetadata` to extract `durationMs`.
+  - Added `[length:...]` header parsing in `parseLRCAndExtractMetadata` and updated LRC/ELRC (`[length:MM:SS.mmm]`) and ASS (`; Duration: HH:MM:SS.mmm`) exports to preserve millisecond precision in duration tags alongside TTML, VTT, LyricsFile, and JSON.
   - Fixed `parseLRC` handling of simultaneous duet / background lines sharing the same `startMs` (including terminal duet lines at the end of a file) so earlier simultaneous cues look ahead to the next distinct `startMs` instead of collapsing their last word to `0ms`.
 - **Playback, Looping & Display Guards**:
   - Fixed **Line Repeat** and **Word Repeat** when a line or word's `endMs` exceeds the audio duration: capped the effective loop boundary at `duration` in `repeatJumpTarget` and handled repeat looping on the audio `ended` event.

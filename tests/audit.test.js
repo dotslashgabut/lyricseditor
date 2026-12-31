@@ -1350,4 +1350,24 @@ test('ELRC without end duration tag clamps estimated endMs and drawWaveformForLi
     loopSandbox.isWordRepeat = true;
     loopSandbox.lockedWord = loopSandbox.lines[0].words[0];
     assert.equal(loopSandbox.repeatJumpTarget(5990), 5000, 'Word repeat should loop at audio duration when word.endMs > duration');
+
+    // Duration tag export includes milliseconds across LRC/ELRC, ASS, VTT, TTML, LyricsFile, and JSON
+    const sampleCue = [{ id: 1, startMs: 40, endMs: 1600, text: 'Hello', words: [{ id: 1, text: 'Hello', startMs: 40, endMs: 1600 }] }];
+    const durMs = 5842;
+    const exportedLrc = p.exportAs(sampleCue, 'lrc_enhanced', durMs, {});
+    assert.ok(exportedLrc.includes('[length:00:05.842]'), `Expected millisecond [length] in LRC export, got:\n${exportedLrc}`);
+    assert.equal(p.parseMetadata(exportedLrc, 'lrc').durationMs, 5842);
+
+    const exportedAss = p.exportAs(sampleCue, 'ass', durMs, {});
+    assert.ok(exportedAss.includes('; Duration: 00:00:05.842'), `Expected millisecond Duration comment in ASS export, got:\n${exportedAss}`);
+    assert.equal(p.parseMetadata(exportedAss, 'ass').durationMs, 5842);
+
+    const exportedVtt = p.exportAs(sampleCue, 'vtt', durMs, {});
+    assert.ok(exportedVtt.includes('NOTE Duration: 00:00:05.842'));
+
+    const exportedTtml = p.exportAs(sampleCue, 'ttml', durMs, {});
+    assert.ok(exportedTtml.includes('dur="00:00:05.842"'));
+
+    const exportedJson = JSON.parse(p.exportAs(sampleCue, 'json', 5842.4, {}));
+    assert.equal(exportedJson.metadata.duration_ms, 5842);
 });
