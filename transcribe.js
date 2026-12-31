@@ -2464,20 +2464,21 @@
     // ── audio.cpp Payload Helpers & Runner ──
     function audioCppSpanToSeconds(item, sampleRate) {
         const sr = Number(sampleRate) > 0 ? Number(sampleRate) : 16000;
+        const isNum = (v) => v !== undefined && v !== null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v));
         let s = NaN;
         let e = NaN;
-        if (item.start !== undefined && Number.isFinite(Number(item.start))) {
+        if (isNum(item.start)) {
             s = Number(item.start);
-        } else if (item.start_sample !== undefined && Number.isFinite(Number(item.start_sample))) {
+        } else if (isNum(item.start_sample)) {
             s = Number(item.start_sample) / sr;
-        } else if (item.start_ms !== undefined && Number.isFinite(Number(item.start_ms))) {
+        } else if (isNum(item.start_ms)) {
             s = Number(item.start_ms) / 1000;
         }
-        if (item.end !== undefined && Number.isFinite(Number(item.end))) {
+        if (isNum(item.end)) {
             e = Number(item.end);
-        } else if (item.end_sample !== undefined && Number.isFinite(Number(item.end_sample))) {
+        } else if (isNum(item.end_sample)) {
             e = Number(item.end_sample) / sr;
-        } else if (item.end_ms !== undefined && Number.isFinite(Number(item.end_ms))) {
+        } else if (isNum(item.end_ms)) {
             e = Number(item.end_ms) / 1000;
         }
         if (!Number.isFinite(s)) s = 0;
@@ -2515,8 +2516,12 @@
             : (Array.isArray(safe.alignment)
                 ? safe.alignment.filter(isPlainObj)
                 : (Array.isArray(safe.alignments) ? safe.alignments.filter(isPlainObj) : []));
+        const rawSegments = Array.isArray(safe.segments) ? safe.segments.filter(isPlainObj) : [];
+        const allRawWordsForConf = rawWords.length
+            ? rawWords
+            : rawSegments.flatMap((seg) => (Array.isArray(seg.words) ? seg.words.filter(isPlainObj) : []));
         // audio.cpp emits confidence: 0 as a placeholder when the model does not report word confidence
-        const hasMeaningfulConf = rawWords.some((w) => {
+        const hasMeaningfulConf = allRawWordsForConf.some((w) => {
             const c = typeof w.confidence === 'number' && Number.isFinite(w.confidence)
                 ? w.confidence
                 : (typeof w.score === 'number' && Number.isFinite(w.score) ? w.score : 0);
@@ -2539,7 +2544,7 @@
             flatWords.push(obj);
         }
 
-        const rawSegments = Array.isArray(safe.segments) ? safe.segments.filter(isPlainObj) : [];
+        const hadTopLevelWords = flatWords.length > 0;
         const normSegments = [];
         for (const seg of rawSegments) {
             const span = audioCppSpanToSeconds(seg, seg.sample_rate || sr);
@@ -2553,15 +2558,42 @@
                     const obj = { word: text, start: ws.start + offsetSec, end: ws.end + offsetSec };
                     const spk = String(w.speaker_id || w.speaker || '').trim() || findTurnSpeaker(obj.start, obj.end);
                     if (spk) obj.speaker = spk;
-                    if (typeof w.confidence === 'number' && Number.isFinite(w.confidence)) obj.score = w.confidence;
+                    const rawScore = typeof w.confidence === 'number' && Number.isFinite(w.confidence)
+                        ? w.confidence
+                        : (typeof w.score === 'number' && Number.isFinite(w.score) ? w.score : null);
+                    if (hasMeaningfulConf && rawScore !== null) obj.score = rawScore;
                     return obj;
                 }).filter(Boolean)
                 : [];
             const text = typeof seg.text === 'string' ? seg.text.trim() : segWords.map((w) => w.word).join(' ');
             const spk = String(seg.speaker_id || seg.speaker || '').trim() || findTurnSpeaker(start, end);
             normSegments.push({ start, end, text, words: segWords, speaker: spk });
-            if (!flatWords.length && segWords.length) {
+            if (!hadTopLevelWords && segWords.length) {
                 flatWords.push(...segWords);
+            }
+        }
+
+        // Assign top-level words to segments that omit inline `seg.words` (e.g. audio.cpp /details output)
+        if (hadTopLevelWords && normSegments.length) {
+            const flatSortedWords = flatWords.slice().sort((a, b) => a.start - b.start);
+            let flatCursor = 0;
+            for (let idx = 0; idx < normSegments.length; idx++) {
+                const seg = normSegments[idx];
+                if (seg.words.length) continue;
+                const nextSeg = normSegments[idx + 1];
+                const nextStart = nextSeg ? nextSeg.start : Infinity;
+                const upper = idx === normSegments.length - 1 ? Infinity : Math.min(seg.end, nextStart);
+                const assigned = [];
+                while (flatCursor < flatSortedWords.length) {
+                    const w = flatSortedWords[flatCursor];
+                    if (w.start < upper || (idx === normSegments.length - 1 && w.start <= seg.end + 0.001)) {
+                        assigned.push(seg.speaker && !w.speaker ? { ...w, speaker: seg.speaker } : w);
+                        flatCursor++;
+                    } else {
+                        break;
+                    }
+                }
+                seg.words = assigned;
             }
         }
 

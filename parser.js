@@ -535,10 +535,14 @@ function parseLRC(content) {
 
       let cueStart = start;
       let cueEnd = start + 3000;
+      let cueEstimatedEnd = true;
       if (cueWords && cueWords.length > 0) {
         cueStart = Math.min(cueStart, minOf(cueWords.map(w => w.startMs), cueStart));
         const maxEnd = maxOf(cueWords.map(w => w.endMs), cueStart);
-        if (maxEnd > cueStart) cueEnd = maxEnd;
+        if (maxEnd > cueStart) {
+          cueEnd = maxEnd;
+          cueEstimatedEnd = false;
+        }
       }
 
       cues.push({ 
@@ -550,6 +554,7 @@ function parseLRC(content) {
         isBackground: isBgLine,
         role: isBgLine ? 'x-bg' : null,
         agent: lineAgent || null,
+        ...(cueEstimatedEnd ? { _estimatedEnd: true } : {}),
         ...(linePart ? { songPart: linePart } : {})
       });
     });
@@ -557,17 +562,25 @@ function parseLRC(content) {
   
   cues.sort((a,b) => a.startMs - b.startMs);
   cues.forEach((c, idx) => { c.id = idx + 1; });
-  for (let i = 0; i < cues.length - 1; i++) {
-    // Do not collapse simultaneous duet/BG lines sharing the same startMs
-    if (cues[i+1].startMs > cues[i].startMs) {
-      cues[i].endMs = cues[i+1].startMs;
+  const isTerminalCue = new Array(cues.length).fill(false);
+  for (let i = 0; i < cues.length; i++) {
+    // Find next cue with a strictly later startMs so simultaneous duet/BG lines share the same deadline
+    let nextDistinctStart = null;
+    for (let j = i + 1; j < cues.length; j++) {
+      if (cues[j].startMs > cues[i].startMs) {
+        nextDistinctStart = cues[j].startMs;
+        break;
+      }
     }
-  }
-  
-  if (cues.length > 0) {
-    const last = cues[cues.length - 1];
-    if (last.endMs <= last.startMs) {
-      last.endMs = last.startMs + 3000;
+    if (nextDistinctStart !== null) {
+      cues[i].endMs = nextDistinctStart;
+      delete cues[i]._estimatedEnd;
+    } else {
+      isTerminalCue[i] = true;
+      if (cues[i].endMs <= cues[i].startMs) {
+        cues[i].endMs = cues[i].startMs + 3000;
+        cues[i]._estimatedEnd = true;
+      }
     }
   }
 
@@ -576,10 +589,11 @@ function parseLRC(content) {
     if (c.words && c.words.length) {
       const lastW = c.words[c.words.length-1];
       
-      if (idx === cues.length - 1) {
-        // Very last line in the file: give the last word 3s from ITS start time if missing
+      if (isTerminalCue[idx]) {
+        // Terminal line(s) in the file: give the last word 3s from ITS start time if missing
         if (lastW.endMs <= lastW.startMs) {
           lastW.endMs = lastW.startMs + 3000;
+          c._estimatedEnd = true;
         }
         // Ensure the line covers this extended word
         c.endMs = Math.max(c.endMs, lastW.endMs);
@@ -1065,10 +1079,11 @@ function isTranscriptionJSON(raw) {
   if (!p || typeof p !== 'object' || Array.isArray(p)) return false;
   if (Array.isArray(p.cues) || Array.isArray(p.events)) return false;
 
-  // WhisperX / speech.cpp segments array (v1 verbose_json, diarized_json, v2 result, or CLI json)
+  // WhisperX / speech.cpp / audio.cpp segments array (v1 verbose_json, diarized_json, v2 result, CLI json, or sample-offset JSON)
   if (Array.isArray(p.segments) && p.segments.length > 0) {
     const s0 = p.segments[0];
-    if (s0 && typeof s0 === 'object' && s0.start !== undefined &&
+    if (s0 && typeof s0 === 'object' &&
+        (s0.start !== undefined || s0.start_sample !== undefined || s0.start_ms !== undefined) &&
         (s0.text !== undefined || Array.isArray(s0.words))) {
       return true;
     }
@@ -1199,15 +1214,44 @@ function parseTranscriptionJSON(raw) {
     ? p.words
     : ((Array.isArray(p.tokens) && p.tokens.length) ? speechCppTokensToWords(p.tokens) : []);
 
-  // Case 1: WhisperX / speech.cpp segments array (preferred when present)
+  // Case 1: WhisperX / speech.cpp / audio.cpp segments array (preferred when present)
   if (Array.isArray(p.segments) && p.segments.length > 0) {
+    const audioCppSampleRate = Number.isFinite(Number(p.sample_rate)) && Number(p.sample_rate) > 0
+      ? Number(p.sample_rate)
+      : 16000;
+    const isNumVal = (v) => v !== undefined && v !== null && v !== '' && typeof v !== 'boolean' && Number.isFinite(Number(v));
+    const itemSpanSec = (item, fallbackSr) => {
+      const sr = isNumVal(item.sample_rate) && Number(item.sample_rate) > 0 ? Number(item.sample_rate) : fallbackSr;
+      let s = NaN;
+      let e = NaN;
+      if (isNumVal(item.start)) s = Number(item.start);
+      else if (isNumVal(item.start_sample)) s = Number(item.start_sample) / sr;
+      else if (isNumVal(item.start_ms)) s = Number(item.start_ms) / 1000;
+      if (isNumVal(item.end)) e = Number(item.end);
+      else if (isNumVal(item.end_sample)) e = Number(item.end_sample) / sr;
+      else if (isNumVal(item.end_ms)) e = Number(item.end_ms) / 1000;
+      return { hasStart: Number.isFinite(s), start: Number.isFinite(s) ? s : 0, hasEnd: Number.isFinite(e), end: Number.isFinite(e) ? e : (Number.isFinite(s) ? s : 0) };
+    };
+    const isAudioCppSamples = p.segments.some((s) => s && typeof s === 'object' && ('start_sample' in s || 'end_sample' in s)) ||
+      rawFlatWords.some((w) => w && typeof w === 'object' && ('start_sample' in w || 'end_sample' in w));
+    const allSegRawWords = rawFlatWords.length
+      ? rawFlatWords
+      : p.segments.flatMap((seg) => (seg && Array.isArray(seg.words) ? seg.words : []));
+    const hasMeaningfulConf = !isAudioCppSamples || allSegRawWords.some((w) => {
+      if (!w || typeof w !== 'object') return false;
+      const c = isNumVal(w.score) ? Number(w.score) : (isNumVal(w.confidence) ? Number(w.confidence) : 0);
+      return c > 0;
+    });
+
     let nextWid = 1;
     const cues = [];
     // Pre-sort flat words once to assign boundary words cleanly in O(n + m)
     const flatSortedWords = rawFlatWords.length
-      ? rawFlatWords.filter(w => w && typeof w === 'object' && Number.isFinite(Number(w.start)))
-          .slice()
-          .sort((a, b) => Number(a.start) - Number(b.start))
+      ? rawFlatWords.map((w) => {
+          if (!w || typeof w !== 'object') return null;
+          const sp = itemSpanSec(w, audioCppSampleRate);
+          return sp.hasStart ? { raw: w, start: sp.start, end: sp.end, hasEnd: sp.hasEnd } : null;
+        }).filter(Boolean).sort((a, b) => a.start - b.start)
       : [];
     let flatCursor = 0;
 
@@ -1221,10 +1265,13 @@ function parseTranscriptionJSON(raw) {
       }
     });
 
+    const segSpans = p.segments.map((seg) => (seg && typeof seg === 'object') ? itemSpanSec(seg, audioCppSampleRate) : { hasStart: false, start: 0, hasEnd: false, end: 0 });
+
     p.segments.forEach((seg, idx) => {
       if (!seg || typeof seg !== 'object') return;
-      const segStartMs = Math.max(0, Math.round((Number(seg.start) || 0) * 1000));
-      const segEndMs = Math.max(segStartMs + 20, Math.round((Number(seg.end) || Number(seg.start) || 0) * 1000));
+      const segSpan = segSpans[idx];
+      const segStartMs = Math.max(0, Math.round(segSpan.start * 1000));
+      const segEndMs = Math.max(segStartMs + 20, Math.round(segSpan.end * 1000));
       let speaker = '';
       if (typeof seg.speaker === 'string') {
         speaker = seg.speaker.trim();
@@ -1236,15 +1283,15 @@ function parseTranscriptionJSON(raw) {
       let segWords = Array.isArray(seg.words) ? seg.words : [];
 
       if (!segWords.length && flatSortedWords.length) {
-        const eSec = Number(seg.end) || (Number(seg.start) || 0);
-        const nextSeg = p.segments[idx + 1];
-        const nextStartSec = (nextSeg && nextSeg.start !== undefined && Number.isFinite(Number(nextSeg.start))) ? Number(nextSeg.start) : Infinity;
+        const eSec = segSpan.end;
+        const nextSpan = segSpans[idx + 1];
+        const nextStartSec = (nextSpan && nextSpan.hasStart) ? nextSpan.start : Infinity;
         const upperSec = idx === p.segments.length - 1 ? Infinity : Math.min(eSec, nextStartSec);
         const assigned = [];
         while (flatCursor < flatSortedWords.length) {
-          const at = Number(flatSortedWords[flatCursor].start);
+          const at = flatSortedWords[flatCursor].start;
           if (at < upperSec || (idx === p.segments.length - 1 && at <= eSec + 0.001)) {
-            assigned.push(flatSortedWords[flatCursor++]);
+            assigned.push(flatSortedWords[flatCursor++].raw);
           } else {
             break;
           }
@@ -1252,25 +1299,25 @@ function parseTranscriptionJSON(raw) {
         segWords = assigned;
       }
 
+      const segSr = isNumVal(seg.sample_rate) && Number(seg.sample_rate) > 0 ? Number(seg.sample_rate) : audioCppSampleRate;
       const normWords = [];
       segWords.forEach((w) => {
         if (!w || typeof w !== 'object') return;
         const wt = String(w.word !== undefined ? w.word : (w.text || '')).trim();
         if (!wt) return;
-        const wsMs = (w.start !== undefined && w.start !== null && typeof w.start !== 'boolean' && Number.isFinite(Number(w.start)))
-          ? Math.max(0, Math.round(Number(w.start) * 1000))
-          : segStartMs;
-        const weMs = (w.end !== undefined && w.end !== null && typeof w.end !== 'boolean' && Number.isFinite(Number(w.end)))
-          ? Math.max(wsMs + 20, Math.round(Number(w.end) * 1000))
-          : Math.max(wsMs + 20, segEndMs);
+        const wSpan = itemSpanSec(w, segSr);
+        const wsMs = wSpan.hasStart ? Math.max(0, Math.round(wSpan.start * 1000)) : segStartMs;
+        const weMs = wSpan.hasEnd ? Math.max(wsMs + 20, Math.round(wSpan.end * 1000)) : Math.max(wsMs + 20, segEndMs);
         const wObj = { id: nextWid++, text: wt, startMs: wsMs, endMs: weMs };
-        const hasScore = w.score !== undefined && w.score !== null && w.score !== '' && typeof w.score !== 'boolean' && Number.isFinite(Number(w.score));
-        const hasConf = w.confidence !== undefined && w.confidence !== null && w.confidence !== '' && typeof w.confidence !== 'boolean' && Number.isFinite(Number(w.confidence));
-        if (hasScore) {
-          wObj.score = Number(w.score);
-          wObj.confidence = Math.round(Number(w.score) * 100);
-        } else if (hasConf) {
-          wObj.confidence = Number(w.confidence);
+        if (hasMeaningfulConf) {
+          const hasScore = isNumVal(w.score);
+          const hasConf = isNumVal(w.confidence);
+          if (hasScore) {
+            wObj.score = Number(w.score);
+            wObj.confidence = Math.round(Number(w.score) * 100);
+          } else if (hasConf) {
+            wObj.confidence = Number(w.confidence);
+          }
         }
         normWords.push(wObj);
       });
@@ -1801,6 +1848,10 @@ function parseLRCAndExtractMetadata(content) {
       else if (key === 'by') metadata.by = val;
       else if (key === 'au') metadata.author = val;
       else if (key === 'offset') metadata.offset = parseInt(val) || 0;
+      else if (key === 'length') {
+        const ms = lrcTimeToMs(val);
+        if (ms > 0) metadata.durationMs = ms;
+      }
       else if (key === 'la') metadata.language = val;
       else if (key === 're') metadata.copyright = val;
     }
@@ -2102,7 +2153,10 @@ function parseContent(content, format) {
   // Safety pass: ensure the very last cue has a duration if missing
   if (cues.length > 0) {
     const last = cues[cues.length - 1];
-    if (last.endMs <= last.startMs) last.endMs = last.startMs + 3000;
+    if (last.endMs <= last.startMs) {
+      last.endMs = last.startMs + 3000;
+      last._estimatedEnd = true;
+    }
     
     // Ensure all other cues have at least some minimal duration to prevent UI bugs
     cues.forEach(c => {
@@ -2130,9 +2184,13 @@ function parseTTML(content) {
     const durAttr = p.getAttribute('dur');
     let startMs = beginAttr ? timeToMs(beginAttr) : 0;
     let endMs = 0;
+    let estimatedEnd = false;
     if (endAttr) endMs = timeToMs(endAttr);
     else if (durAttr) endMs = startMs + timeToMs(durAttr);
-    else endMs = startMs + 2000;
+    else {
+      endMs = startMs + 2000;
+      estimatedEnd = true;
+    }
 
     const pRole = getRole(p);
     const pAgent = getAgent(p);
@@ -2283,9 +2341,18 @@ function parseTTML(content) {
 
     if (pWords.length > 0) {
       if (!beginAttr) startMs = minOf(pWords.map(w => w.startMs), startMs);
-      if (!endAttr && !durAttr) endMs = maxOf(pWords.map(w => w.endMs), endMs);
+      if (!endAttr && !durAttr) {
+        const maxWordEnd = maxOf(pWords.map(w => w.endMs), 0);
+        if (maxWordEnd > startMs) {
+          endMs = maxWordEnd;
+          estimatedEnd = false;
+        }
+      }
     }
-    if (endMs <= startMs) endMs = startMs + 2000;
+    if (endMs <= startMs) {
+      endMs = startMs + 2000;
+      estimatedEnd = true;
+    }
 
     let text = '';
     if (pWords.length > 0) {
@@ -2303,6 +2370,7 @@ function parseTTML(content) {
       endMs,
       text,
       words: pWords.length ? pWords : null,
+      ...(estimatedEnd ? { _estimatedEnd: true } : {}),
       role: pRole || null,
       agent: pAgent || null,
       isBackground: pIsBg,
@@ -2554,10 +2622,14 @@ function parseLyricsFile(content) {
       }
       if (endMs <= startMs) {
         endMs = Math.max(lastW.endMs, startMs + 3000);
+        l._estimatedEnd = true;
       }
       lastW.endMs = Math.min(lastW.endMs, endMs);
     } else {
-      if (endMs <= startMs) endMs = startMs + 3000;
+      if (endMs <= startMs) {
+        endMs = startMs + 3000;
+        l._estimatedEnd = true;
+      }
     }
 
     return {
@@ -2566,6 +2638,7 @@ function parseLyricsFile(content) {
       startMs,
       endMs,
       words,
+      ...(l._estimatedEnd ? { _estimatedEnd: true } : {}),
       ...(l.isBackground ? { isBackground: true, role: 'x-bg' } : {}),
       ...(l.agent ? { agent: l.agent } : {}),
       ...(l.songPart ? { songPart: l.songPart } : {})

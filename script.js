@@ -696,7 +696,7 @@ function renderTimeline() {
             <a href="https://github.com/dotslashgabut/lyricseditor" target="_blank" rel="noopener noreferrer" class="github-link">
                 <i class="fab fa-github" style="font-size: 16px;"></i> github.com/dotslashgabut/lyricseditor
             </a><br>
-            v0.1.8
+            v0.1.9
         </div>
       </div>`;
     statL.textContent=0;statW.textContent=0;
@@ -1253,6 +1253,7 @@ function bindDrag(el, word, line, tc, isPl = false, wordElMap = null) {
       const tr = el.closest('.timeline-track');
       if (tr) tr.classList.remove('is-dragging');
       if(hasDragged){
+        delete line._estimatedEnd;
         pushHistory();
       }else if(endedMode){
         seekMs(word.startMs, line.id, word);
@@ -1310,9 +1311,12 @@ function repeatJumpTarget(t) {
       lockedWord = (l && l.words) ? (l.words.find(w => t >= w.startMs && t < w.endMs) || null) : null;
     }
     if (lockedWord) {
-      const dur = lockedWord.endMs - lockedWord.startMs;
+      const effectiveEnd = (duration > 0 && lockedWord.startMs < duration)
+        ? Math.min(lockedWord.endMs, duration)
+        : lockedWord.endMs;
+      const dur = effectiveEnd - lockedWord.startMs;
       const la = Math.min(15, Math.max(1, dur * 0.25));
-      if (dur > 5 && t >= lockedWord.endMs - la) return lockedWord.startMs;
+      if (dur > 5 && t >= effectiveEnd - la) return lockedWord.startMs;
     }
     return null;
   }
@@ -1320,9 +1324,12 @@ function repeatJumpTarget(t) {
     let l = focusLineId != null ? lines.find(x => x.id === focusLineId) : null;
     if (!l) { l = pickLineAt(t); focusLineId = l ? l.id : null; }
     if (l) {
-      const dur = l.endMs - l.startMs;
+      const effectiveEnd = (duration > 0 && l.startMs < duration)
+        ? Math.min(l.endMs, duration)
+        : l.endMs;
+      const dur = effectiveEnd - l.startMs;
       const la = Math.min(15, Math.max(1, dur * 0.25));
-      if (dur > 5 && t >= l.endMs - la) return l.startMs;
+      if (dur > 5 && t >= effectiveEnd - la) return l.startMs;
     }
   }
   return null;
@@ -1374,7 +1381,7 @@ function seekMs(ms, lineId = null, word = null){
 function updateDisplay(allowAutoScroll = true){
   const cs=currentTime/1000, ds=duration/1000;
   timeDisp.textContent=`${fmt(cs)} / ${fmt(ds)}`;
-  const pct = duration>0 ? (currentTime/duration*100) : 0;
+  const pct = duration>0 ? Math.max(0, Math.min(100, currentTime/duration*100)) : 0;
   progFill.style.width=pct+'%';
   const knob = $('progress-knob');
   if (knob) knob.style.left = pct+'%';
@@ -1408,7 +1415,8 @@ function updateDisplay(allowAutoScroll = true){
       }
       if (refs.pi) {
         refs.pi.style.display='block';
-        refs.pi.style.left=((currentTime-line.startMs)/(line.endMs-line.startMs)*100)+'%';
+        const lineSpan = Math.max(1, line.endMs - line.startMs);
+        refs.pi.style.left=Math.max(0, Math.min(100, (currentTime-line.startMs)/lineSpan*100))+'%';
       }
       if (line.words) {
         for (const w of line.words) {
@@ -1523,9 +1531,44 @@ function updateDisplay(allowAutoScroll = true){
 audio.addEventListener('timeupdate',()=>{currentTime=audio.currentTime*1000;updateDisplay();});
 audio.addEventListener('play',()=>{isPlaying=true;playBtn.innerHTML='<i class="fas fa-pause"></i>';playBtn.setAttribute('aria-label','Pause');startAudioTick();centerActiveLine();});
 audio.addEventListener('pause',()=>{isPlaying=false;playBtn.innerHTML='<i class="fas fa-play"></i>';playBtn.setAttribute('aria-label','Play');cancelAnimationFrame(rafId);});
-audio.addEventListener('loadedmetadata',()=>{duration=(Number.isFinite(audio.duration)&&audio.duration>0)?audio.duration*1000:0;updateDisplay();});
-audio.addEventListener('durationchange',()=>{if(Number.isFinite(audio.duration)&&audio.duration>0){duration=audio.duration*1000;updateDisplay();}});
+audio.addEventListener('loadedmetadata',()=>{
+    duration=(Number.isFinite(audio.duration)&&audio.duration>0)?audio.duration*1000:0;
+    if (duration > 0 && clampEstimatedEndToAudioDuration(lines, duration)) {
+        if (history[histIdx]) {
+            history[histIdx].lines = JSON.parse(JSON.stringify(lines));
+            history[histIdx].duration = duration;
+        }
+        saveSession();
+        waveformCache.clear();
+        renderTimeline();
+    }
+    updateDisplay();
+});
+audio.addEventListener('durationchange',()=>{
+    if(Number.isFinite(audio.duration)&&audio.duration>0){
+        duration=audio.duration*1000;
+        if (clampEstimatedEndToAudioDuration(lines, duration)) {
+            if (history[histIdx]) {
+                history[histIdx].lines = JSON.parse(JSON.stringify(lines));
+                history[histIdx].duration = duration;
+            }
+            saveSession();
+            waveformCache.clear();
+            renderTimeline();
+        }
+        updateDisplay();
+    }
+});
 audio.addEventListener('ended',()=>{
+    if (isWordRepeat || isRepeat) {
+        const jumpTo = repeatJumpTarget(duration > 0 ? duration : audio.currentTime * 1000);
+        if (jumpTo !== null && jumpTo < (duration > 0 ? duration : Infinity)) {
+            audio.currentTime = jumpTo / 1000;
+            const p = audio.play();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+            return;
+        }
+    }
     if(isSongRepeat){
         audio.currentTime=0;
         const p = audio.play();
@@ -2034,6 +2077,14 @@ function processImportedContent(content, fmt, fileObj = null) {
             window.saveAppMetadata();
         }
     }
+    const knownAudioMs = audioBuffer && Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0
+      ? audioBuffer.duration * 1000
+      : (audio.src && Number.isFinite(duration) && duration > 0 ? duration : 0);
+    const clampTargetMs = knownAudioMs > 0 ? knownAudioMs : (meta.durationMs > 0 ? meta.durationMs : 0);
+    if (clampTargetMs > 0) {
+      clampEstimatedEndToAudioDuration(lines, clampTargetMs);
+    }
+
     autoFillWords(lines);
     normalizeLines(lines);
     let wid=1; lines.forEach(l=>{if(l.words)l.words.forEach(w=>w.id=wid++);});
@@ -7627,6 +7678,7 @@ $('et-apply').onclick = () => {
     editingLine.startMs = Math.min(...allStarts);
     editingLine.endMs = Math.max(...allEnds);
   }
+  delete editingLine._estimatedEnd;
 
   editingLine.isBackground = mainIsPureBg;
   editingLine.role = mainIsPureBg ? 'x-bg' : null;
@@ -8766,6 +8818,39 @@ function resolveTimingOverlaps(newLines) {
   }
 }
 
+function clampEstimatedEndToAudioDuration(targetLines, audioDurationMs) {
+    if (!Array.isArray(targetLines) || !targetLines.length) return false;
+    const targetMs = Math.round(Number(audioDurationMs));
+    if (!Number.isFinite(targetMs) || targetMs <= 0) return false;
+
+    let changed = false;
+    for (let i = 0; i < targetLines.length; i++) {
+        const line = targetLines[i];
+        if (!line || !line._estimatedEnd) continue;
+
+        const minEnd = (line.words && line.words.length)
+            ? line.words.reduce((m, w) => Math.max(m, Number(w.startMs) || 0), Number(line.startMs) || 0)
+            : (Number(line.startMs) || 0);
+
+        if (line.endMs > targetMs && targetMs > minEnd) {
+            const prevEnd = line.endMs;
+            line.endMs = targetMs;
+            if (line.words && line.words.length) {
+                line.words.forEach(w => {
+                    if (w.endMs > targetMs) w.endMs = targetMs;
+                });
+                const lastW = line.words[line.words.length - 1];
+                if (lastW && lastW.endMs === prevEnd) {
+                    lastW.endMs = targetMs;
+                }
+            }
+            changed = true;
+        }
+        delete line._estimatedEnd;
+    }
+    return changed;
+}
+
 async function decodeAudioForWaveform(arrayBuffer, seq = audioLoadSeq) {
     const AudioContext = window.AudioContext || window.webkitAudioContext;
     if (!AudioContext) return;
@@ -8776,9 +8861,20 @@ async function decodeAudioForWaveform(arrayBuffer, seq = audioLoadSeq) {
         const decoded = await ctx.decodeAudioData(bufferCopy);
         if (seq !== audioLoadSeq) return;
         audioBuffer = decoded;
-        if ((!Number.isFinite(duration) || duration <= 0) && Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0) {
-            duration = audioBuffer.duration * 1000;
+        const decodedDurationMs = (Number.isFinite(audioBuffer.duration) && audioBuffer.duration > 0)
+            ? audioBuffer.duration * 1000
+            : 0;
+        const hasAudioElDuration = Number.isFinite(audio.duration) && audio.duration > 0;
+        if ((!hasAudioElDuration || !Number.isFinite(duration) || duration <= 0) && decodedDurationMs > 0) {
+            duration = decodedDurationMs;
             updateDisplay();
+        }
+        if (decodedDurationMs > 0 && clampEstimatedEndToAudioDuration(lines, decodedDurationMs)) {
+            if (history[histIdx]) {
+                history[histIdx].lines = JSON.parse(JSON.stringify(lines));
+                history[histIdx].duration = duration;
+            }
+            saveSession();
         }
         waveformCache.clear();
         renderTimeline();
@@ -8816,21 +8912,25 @@ function drawWaveformForLine(container, line) {
     
     const ctx = canvas.getContext('2d');
     const data = audioBuffer.getChannelData(0);
-    const startIdx = Math.max(0, Math.floor((line.startMs / 1000) * audioBuffer.sampleRate));
-    const endIdx = Math.min(data.length, Math.floor((line.endMs / 1000) * audioBuffer.sampleRate));
-    const sampleDuration = endIdx - startIdx;
+    // Keep exact 1:1 time-to-pixel mapping across [line.startMs, line.endMs]
+    // even when line.endMs extends past audioBuffer.duration (avoid stretching).
+    const rawStartIdx = (line.startMs / 1000) * audioBuffer.sampleRate;
+    const rawEndIdx = (line.endMs / 1000) * audioBuffer.sampleRate;
+    const sampleDuration = rawEndIdx - rawStartIdx;
     
-    if (sampleDuration <= 0) {
+    if (sampleDuration <= 0 || rawStartIdx >= data.length || rawEndIdx <= 0) {
         container.style.backgroundImage = 'none';
-        return false;
+        return true;
     }
     
     const amp = height / 2;
+    const step = sampleDuration / width;
     
-    // Find local max for normalization within this line
+    // Find local max for normalization within the in-bounds audio portion of this line
     let localMax = 0.01;
     for (let i = 0; i < width; i++) {
-        const idx = startIdx + Math.floor(i * (sampleDuration / width));
+        const idx = Math.floor(rawStartIdx + i * step);
+        if (idx < 0) continue;
         if (idx >= data.length) break;
         const v = Math.abs(data[idx]);
         if (v > localMax) localMax = v;
@@ -8839,21 +8939,23 @@ function drawWaveformForLine(container, line) {
     // Modern Waveform Style
     ctx.fillStyle = 'rgba(255, 107, 0, 0.45)';
     
-    const step = sampleDuration / width;
     for (let i = 0; i < width; i += 2) {
-        let min = 1.0, max = -1.0;
-        const bucketStart = startIdx + Math.floor(i * step);
-        const bucketEnd = startIdx + Math.floor((i + 2) * step);
-        
+        const rawBucketStart = Math.floor(rawStartIdx + i * step);
+        const rawBucketEnd = Math.floor(rawStartIdx + (i + 2) * step);
+        if (rawBucketStart >= data.length || rawBucketEnd <= 0) continue;
+
+        const bucketStart = Math.max(0, rawBucketStart);
+        const bucketEnd = Math.min(data.length, Math.max(bucketStart + 1, rawBucketEnd));
+        let min = Infinity, max = -Infinity;
         for (let j = bucketStart; j < bucketEnd; j++) {
-            if (j >= data.length) break;
             const datum = data[j];
             if (datum < min) min = datum;
             if (datum > max) max = datum;
         }
+        if (min === Infinity) continue;
         
         const peak = Math.max(Math.abs(min), Math.abs(max));
-        const normPeak = peak / localMax;
+        const normPeak = Math.min(1, peak / localMax);
         const h = Math.max(2, normPeak * height);
         const y = (height - h) / 2;
         ctx.fillRect(i, y, 2, h);
